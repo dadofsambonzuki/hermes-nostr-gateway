@@ -100,8 +100,9 @@ All optional. A value set here beats the setting of the same name.
   catalogue file or `NOSTR_GATEWAY_SOCKET` moves the default beside that socket. Each write stages
   a `*.tmp` beside its target and renames it into place, so a reader never sees half a file. No
   other path is written.
-- **It runs one command**: `nak decode` when a destination is given as an `npub` rather than hex.
-  Without `nak` on `PATH`, give destinations as hex.
+- **It runs no commands and needs no binary.** An `npub` destination is decoded to hex in this
+  process (bech32, checksum verified), so `NOSTR_HOME_CHANNEL` and `NOSTR_CONTROL_CHANNEL` take
+  either form on any host, with nothing extra installed.
 - **No background processes** of its own: the adapter runs inside the Hermes gateway, and the
   daemon is a service the operator runs and owns.
 - **Trust is not decided here.** `NOSTR_ALLOWED_USERS` and `NOSTR_ALLOW_ALL_USERS` are handed to

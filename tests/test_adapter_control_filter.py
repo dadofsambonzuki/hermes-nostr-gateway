@@ -149,6 +149,24 @@ def test_a_nominated_control_channel_receives_control_text(monkeypatch):
     assert result.success is True
 
 
+def test_a_control_channel_named_as_an_npub_receives_control_text(monkeypatch):
+    """The npub form is decoded in-process, so it works with no `nak` on the host."""
+    monkeypatch.setenv("NOSTR_CONTROL_CHANNEL",
+                       "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts")
+    inst = _bare_adapter()
+    sent = []
+
+    async def _request(payload, timeout=30.0):
+        sent.append(payload)
+        return {"type": "delivery", "ok": True, "message_id": "x"}
+
+    inst._request = _request
+    import asyncio
+    result = asyncio.run(inst.send("ab" * 32, "[interrupt: no assistant output for this turn]"))
+    assert [p.get("to") for p in sent] == ["ab" * 32]
+    assert result.success is True
+
+
 def test_the_home_channel_gets_chat_not_status(monkeypatch):
     """Home is for conversation: even as home, it must never receive a control notice."""
     monkeypatch.setenv("NOSTR_HOME_CHANNEL", "9" * 64)

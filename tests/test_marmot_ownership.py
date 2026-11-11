@@ -67,7 +67,7 @@ def hermes_config(tmp_path, *, marmot: dict | None = None) -> str:
 
 
 @pytest.fixture
-def no_nak(monkeypatch):
+def no_follows(monkeypatch):
     monkeypatch.setattr(Gateway, "_load_follows", lambda self: ())
 
 
@@ -94,7 +94,7 @@ def test_auto_reads_hermes_own_config_and_refuses(tmp_path):
     assert str(tmp_path / "hermes-config.yaml") in str(caught.value)
 
 
-def test_auto_with_the_plugin_off_lets_the_gateway_own_it(tmp_path, no_nak):
+def test_auto_with_the_plugin_off_lets_the_gateway_own_it(tmp_path, no_follows):
     """The flip: plugin off, `marmot.enabled: true` — one config line, no other edit."""
     cfg = config_for(tmp_path, marmot={
         "enabled": True, "hermes_config": hermes_config(tmp_path, marmot={"enabled": False}),
@@ -105,7 +105,7 @@ def test_auto_with_the_plugin_off_lets_the_gateway_own_it(tmp_path, no_nak):
     assert "no wn-agent control socket" in gateway.marmot_idle
 
 
-def test_auto_without_a_hermes_config_is_unknown_not_a_refusal(tmp_path, no_nak):
+def test_auto_without_a_hermes_config_is_unknown_not_a_refusal(tmp_path, no_follows):
     """A container has no Hermes config at all; that is not a second subscriber."""
     cfg = config_for(tmp_path, marmot={
         "enabled": True, "hermes_config": str(tmp_path / "nothing-here.yaml"),
@@ -124,7 +124,7 @@ def test_a_hermes_config_without_the_platform_block_is_off(tmp_path):
     assert state == {"enabled": False, "source": str(path)}
 
 
-def test_the_plugin_alone_is_todays_arrangement_not_a_conflict(tmp_path, no_nak):
+def test_the_plugin_alone_is_todays_arrangement_not_a_conflict(tmp_path, no_follows):
     """Until the flip the plugin is the carrier, so this must keep starting."""
     cfg = config_for(tmp_path, marmot={"enabled": False, "hermes_platform": True})
     gateway = Gateway(cfg)
@@ -133,7 +133,7 @@ def test_the_plugin_alone_is_todays_arrangement_not_a_conflict(tmp_path, no_nak)
     assert gateway.hermes_marmot == {"enabled": True, "source": "marmot.hermes_platform"}
 
 
-def test_the_flag_can_be_pinned_against_a_stale_hermes_config(tmp_path, no_nak):
+def test_the_flag_can_be_pinned_against_a_stale_hermes_config(tmp_path, no_follows):
     cfg = config_for(tmp_path, marmot={
         "enabled": True, "hermes_platform": False,
         "hermes_config": hermes_config(tmp_path, marmot={"enabled": True}),
@@ -156,7 +156,7 @@ def test_hermes_home_is_the_default_lookup(monkeypatch, tmp_path):
     assert hermes_config_path({"hermes_config": "~/custom.yaml"}).name == "custom.yaml"
 
 
-async def test_status_reports_the_other_reader(tmp_path, no_nak):
+async def test_status_reports_the_other_reader(tmp_path, no_follows):
     agent = await FakeWnAgent(tmp_path / "wn-agent.sock").start()
     gateway = Gateway(config_for(tmp_path, marmot={
         "enabled": True, "hermes_platform": False, "socket": str(agent.path)}))
@@ -190,7 +190,7 @@ def test_serve_refuses_with_a_usable_message_and_a_non_zero_exit(tmp_path, capsy
     assert "platforms.marmot.enabled" in said and "docs/marmot-ownership.md" in said
 
 
-async def test_a_group_message_still_reaches_the_agent_after_the_flip(tmp_path, no_nak):
+async def test_a_group_message_still_reaches_the_agent_after_the_flip(tmp_path, no_follows):
     """The flip's whole risk is that the plane stops working: prove it still delivers."""
     from test_marmot import wait_until
 

@@ -66,11 +66,11 @@ def wn_agent_home(tmp_path, account_id_hex: str, *, label: str = "hermes-agent")
 
 
 @pytest.fixture
-def no_nak(monkeypatch):
+def no_follows(monkeypatch):
     monkeypatch.setattr(Gateway, "_load_follows", lambda self: ())
 
 
-async def test_a_mismatched_account_disables_the_plane_and_names_both_keys(tmp_path, no_nak):
+async def test_a_mismatched_account_disables_the_plane_and_names_both_keys(tmp_path, no_follows):
     """The whole point: one key file replaced and not the other must not sign quietly."""
     agent = await FakeWnAgent(tmp_path / "wn-agent.sock").start()
     try:
@@ -102,7 +102,7 @@ async def test_a_mismatched_account_disables_the_plane_and_names_both_keys(tmp_p
         await agent.stop()
 
 
-async def test_the_account_file_agreeing_attaches_the_plane(tmp_path, no_nak):
+async def test_the_account_file_agreeing_attaches_the_plane(tmp_path, no_follows):
     agent = await FakeWnAgent(tmp_path / "wn-agent.sock").start()
     try:
         cfg, me = config_for(
@@ -121,7 +121,7 @@ async def test_the_account_file_agreeing_attaches_the_plane(tmp_path, no_nak):
         await agent.stop()
 
 
-async def test_a_configured_account_id_cannot_stand_in_for_wn_agents_file(tmp_path, no_nak):
+async def test_a_configured_account_id_cannot_stand_in_for_wn_agents_file(tmp_path, no_follows):
     """The override must not narrow the guard.
 
     `marmot.account_id_hex` copied across from Hermes' `platforms.marmot.extra` is the
@@ -153,7 +153,7 @@ async def test_a_configured_account_id_cannot_stand_in_for_wn_agents_file(tmp_pa
         await agent.stop()
 
 
-async def test_a_configured_account_id_that_matches_the_file_is_harmless(tmp_path, no_nak):
+async def test_a_configured_account_id_that_matches_the_file_is_harmless(tmp_path, no_follows):
     """An id that agrees with wn-agent's own file must not turn into a refusal."""
     agent = await FakeWnAgent(tmp_path / "wn-agent.sock").start()
     try:
@@ -172,7 +172,7 @@ async def test_a_configured_account_id_that_matches_the_file_is_harmless(tmp_pat
         await agent.stop()
 
 
-async def test_the_compare_is_hex_not_text(tmp_path, no_nak):
+async def test_the_compare_is_hex_not_text(tmp_path, no_follows):
     """Hex is case-insensitive, and both sources are normalised before they are compared.
 
     `account.json` and the config key can each be written in upper case by a hand edit;
@@ -197,7 +197,7 @@ async def test_the_compare_is_hex_not_text(tmp_path, no_nak):
         await agent.stop()
 
 
-async def test_the_health_note_carries_the_refusal(tmp_path, no_nak):
+async def test_the_health_note_carries_the_refusal(tmp_path, no_follows):
     """`health` is where an operator looks first; the reason has to be in the notes."""
     agent = await FakeWnAgent(tmp_path / "wn-agent.sock").start()
     try:
@@ -219,7 +219,7 @@ async def test_the_health_note_carries_the_refusal(tmp_path, no_nak):
 
 
 async def test_a_corrupt_account_file_is_not_patched_over_by_the_config_value(
-        tmp_path, no_nak):
+        tmp_path, no_follows):
     """A file that exists but cannot be read is drift, not an install in progress.
 
     `resolve_account_id` reports both as `no_account`, and only the absent case may fall
@@ -247,7 +247,7 @@ async def test_a_corrupt_account_file_is_not_patched_over_by_the_config_value(
 
 
 async def test_a_configured_id_is_the_fallback_when_the_home_has_no_account_file(
-        tmp_path, no_nak):
+        tmp_path, no_follows):
     """A home with no account file is an install in progress, not a disagreement.
 
     This is the only case the config key exists for, so it has to keep working: the plane
@@ -273,7 +273,7 @@ async def test_a_configured_id_is_the_fallback_when_the_home_has_no_account_file
         await agent.stop()
 
 
-async def test_a_missing_account_file_stays_an_install_error_not_a_mismatch(tmp_path, no_nak):
+async def test_a_missing_account_file_stays_an_install_error_not_a_mismatch(tmp_path, no_follows):
     """Mid-install must keep working: no account file is not a disagreement about a key."""
     agent = await FakeWnAgent(tmp_path / "wn-agent.sock").start()
     try:

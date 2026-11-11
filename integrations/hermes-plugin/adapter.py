@@ -197,16 +197,6 @@ def accepts_keyword(fn: Callable[..., Any], keyword: str) -> bool:
         return False
 
 
-def _nak_env() -> dict[str, str]:
-    """The environment `nak decode` gets: PATH and nothing else.
-
-    The child is a third-party binary asked to decode one string in this process; handing it
-    the gateway's whole environment would pass every provider key the host holds to a program
-    that needs none of them (catalog rule 11).
-    """
-    return {"PATH": os.environ.get("PATH", "")}
-
-
 #: Reactions that are answers: a person confirming or refusing the thing just asked, with an
 #: emoji instead of a sentence. A reaction outside these is an opinion about a message, not a
 #: decision about a question, and must never become an agent turn.
@@ -280,6 +270,54 @@ def parse_target_ref(target_ref: str) -> Optional[tuple[str, Optional[str]]]:
     return None
 
 
+#: Bech32's alphabet and checksum generator (BIP-173). NIP-19 keys use bech32, not bech32m.
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_BECH32_GENERATOR = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+
+
+def _npub_bytes(value: str) -> bytes:
+    """The 32 bytes an ``npub1…`` carries, or ``b""`` when the string is not a valid npub.
+
+    Decoded here, not by a program: this adapter is a copy loaded into Hermes, whose
+    environment carries neither the gateway's bindings nor a `nak` binary, so shelling out
+    made a missing `nak` read as an unusable destination — a configured control channel
+    silently received nothing. bech32 is forty lines and needs nothing installed; the
+    checksum is verified, so a mistyped npub is refused rather than decoded into another
+    peer's key.
+    """
+    text = (value or "").strip().lower()
+    hrp, sep, data = text.rpartition("1")
+    if sep != "1" or hrp != "npub" or not 6 < len(data) <= 84:
+        return b""
+    try:
+        symbols = [_BECH32_CHARSET.index(char) for char in data]
+    except ValueError:  # a character outside the alphabet
+        return b""
+    expanded = [ord(char) >> 5 for char in hrp] + [0] + [ord(char) & 31 for char in hrp]
+    accumulator, shift = 1, 0
+    for number in expanded + symbols:
+        top = accumulator >> 25
+        accumulator = ((accumulator & 0x1FFFFFF) << 5) ^ number
+        for bit in range(5):
+            if (top >> bit) & 1:
+                accumulator ^= _BECH32_GENERATOR[bit]
+    if accumulator != 1:  # bech32's constant; bech32m's 0x2bc830a3 is not NIP-19
+        return b""
+    out = bytearray()
+    accumulator = 0
+    shift = 0
+    for number in symbols[:-6]:
+        shift += 5
+        accumulator = (accumulator << 5) | number
+        while shift >= 8:
+            shift -= 8
+            out.append((accumulator >> shift) & 0xFF)
+    if shift >= 5 or (accumulator & ((1 << shift) - 1)):
+        return b""  # padding that could not come from 32 bytes
+    payload = bytes(out)
+    return payload if len(payload) == 32 else b""
+
+
 def _as_hex(value: str) -> str:
     """*value* as a lower-cased hex pubkey: an npub is decoded, anything else is returned as-is.
 
@@ -287,15 +325,10 @@ def _as_hex(value: str) -> str:
     comparison never accidentally matches the un-decoded spelling.
     """
     value = (value or "").strip()
-    if not value.startswith("npub"):
+    if not value.lower().startswith("npub1"):
         return value.lower()
-    try:
-        import subprocess
-        out = subprocess.run(["nak", "decode", value], capture_output=True, text=True,
-                             timeout=10, env=_nak_env())
-        return (out.stdout or "").strip().lower()
-    except Exception:  # noqa: BLE001 - an undecodable npub is an unusable destination
-        return ""
+    decoded = _npub_bytes(value)
+    return decoded.hex()
 
 
 def control_allowed(chat_id: str, config: Any) -> bool:
@@ -1142,7 +1175,7 @@ class NostrGatewayAdapter(BasePlatformAdapter):
                or _extra(getattr(self, "_config", None)).get("home_channel") or "").strip()
         if not raw:
             return ""
-        if not raw.startswith("npub"):
+        if not raw.lower().startswith("npub1"):
             return raw.lower()
         cached = getattr(self, "_home_hex", "")
         if cached:
@@ -1199,7 +1232,7 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         if not raw:
             return ""
         first = raw.split(",")[0].strip()
-        if not first.startswith("npub"):
+        if not first.lower().startswith("npub1"):
             return first.lower()
         cached = getattr(self, "_control_hex", "")
         if cached:

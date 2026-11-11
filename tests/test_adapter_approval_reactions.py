@@ -506,28 +506,38 @@ async def test_an_approver_check_that_cannot_run_refuses(approvals, approver, mo
     assert approvals.cards == []
 
 
-def test_nak_decode_runs_with_path_only(monkeypatch):
-    """`nak` is a third-party child: it gets PATH, never the gateway's environment."""
-    import os
+#: A real bech32 pair — `ab`×32 and the npub the SDK's encoder writes for it.
+NPUB = "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts"
+NPUB_HEX = "ab" * 32
+
+
+def test_an_npub_destination_is_decoded_without_a_child(monkeypatch):
+    """bech32 is decoded here: a plugin cannot assume `nak`, or any binary, is installed."""
     import subprocess
 
-    seen = {}
+    def no_child(*args, **_kwargs):
+        raise AssertionError(f"the adapter spawned a process: {args!r}")
 
-    class Done:
-        stdout = "ab" * 32
+    monkeypatch.setattr(subprocess, "run", no_child)
+    monkeypatch.setattr(subprocess, "Popen", no_child)
+    monkeypatch.setenv("NOSTR_HOME_CHANNEL", NPUB)
 
-    def run(argv, **kwargs):
-        seen["argv"] = argv
-        seen["env"] = kwargs.get("env")
-        return Done()
+    assert _adapter()._home_chat() == NPUB_HEX
 
-    monkeypatch.setenv("NOSTR_HOME_CHANNEL", "npub1example")
-    monkeypatch.setattr(subprocess, "run", run)
-    inst = _adapter()
 
-    assert inst._home_chat() == "ab" * 32
-    assert seen["argv"] == ["nak", "decode", "npub1example"]
-    assert seen["env"] == {"PATH": os.environ.get("PATH", "")}
+def test_an_npub_with_a_broken_checksum_is_no_destination(monkeypatch):
+    """Not "some key": a mistyped npub must never match a hex destination."""
+    bad = NPUB[:-1] + ("q" if NPUB[-1] != "q" else "p")
+    monkeypatch.setenv("NOSTR_HOME_CHANNEL", bad)
+
+    assert _adapter()._home_chat() == ""
+
+
+def test_an_upper_case_npub_decodes_too(monkeypatch):
+    """bech32 is defined as all-lower or all-upper, and a client may paste either."""
+    monkeypatch.setenv("NOSTR_CONTROL_CHANNEL", NPUB.upper())
+
+    assert _adapter()._control_chat() == NPUB_HEX
 
 
 async def test_a_prompt_is_bound_to_its_own_request_id(approvals):

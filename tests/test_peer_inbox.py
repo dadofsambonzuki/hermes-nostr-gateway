@@ -62,7 +62,7 @@ def gateway_config(tmp_path, *, read=(), publish=(), groups=None, peer_inbox=Non
 
 
 def build_gateway(monkeypatch, tmp_path, cfg, *, resolver=None) -> Gateway:
-    # `_load_follows` shells out to nak; tests never touch a live relay.
+    # `_load_follows` reads our kind-3 list over the network; tests never touch a live relay.
     monkeypatch.setattr(Gateway, "_load_follows", lambda self: ())
     return Gateway(cfg, socket_path=tmp_path / "gateway.sock", peer_resolver=resolver)
 

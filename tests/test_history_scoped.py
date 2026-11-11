@@ -38,8 +38,9 @@ def _gateway(tmp_path) -> Gateway:
 
 
 @pytest.fixture
-def no_nak(monkeypatch):
-    # Contact-list discovery shells out to nak; this file tests one read op.
+def no_follows(monkeypatch):
+    # Feed bootstrap reads our kind-3 contact list over the network; this file tests one
+    # read op, so it is stubbed out.
     monkeypatch.setattr(Gateway, "_load_follows", lambda self: ())
 
 
@@ -64,7 +65,7 @@ def _add(store, ident: str, *, at: int, content: str, conversation: str = ROOM,
 
 
 @pytest.fixture
-def room(tmp_path, no_nak):
+def room(tmp_path, no_follows):
     gateway = _gateway(tmp_path)
     _add(gateway.store, "b1" * 32, at=ANCHOR_AT - 300, content="first")
     _add(gateway.store, "b2" * 32, at=ANCHOR_AT - 200, content="second")

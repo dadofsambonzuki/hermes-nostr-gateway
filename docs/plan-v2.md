@@ -42,7 +42,7 @@ client; per-relay results are recorded per relay, and retries resend the *same* 
 (never re-wrap). Delete the `nak event --auth` path.
 
 - Acceptance: a DM reaches all publish relays with zero subprocesses; a failed relay is
-  retried with a byte-identical event id; `nak` is only used by `hng` ad-hoc commands.
+  retried with a byte-identical event id; nothing in the tree calls `nak` (`hng` included).
 - Risk: medium; rollback is a config flag selecting the old publisher.
 
 ## P3 — Make drops first-class

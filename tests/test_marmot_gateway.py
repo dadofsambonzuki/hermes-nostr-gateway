@@ -81,13 +81,13 @@ async def next_message(reader: asyncio.StreamReader) -> dict:
 
 
 @pytest.fixture
-def no_nak(monkeypatch):
-    # Contact-list discovery shells out to nak; this file tests the plane, not the
-    # feed bootstrap, and a missing binary must not fail it.
+def no_follows(monkeypatch):
+    # Feed bootstrap reads our kind-3 contact list over the network; this file tests the
+    # plane, not the bootstrap, so it is stubbed out.
     monkeypatch.setattr(Gateway, "_load_follows", lambda self: ())
 
 
-async def test_a_marmot_message_reaches_a_socket_subscriber(tmp_path, no_nak):
+async def test_a_marmot_message_reaches_a_socket_subscriber(tmp_path, no_follows):
     agent = await FakeWnAgent(tmp_path / "wn-agent.sock").start()
     gateway = Gateway(config_for(tmp_path, marmot={"enabled": True,
                                                    "socket": str(agent.path)}))
@@ -116,7 +116,7 @@ async def test_a_marmot_message_reaches_a_socket_subscriber(tmp_path, no_nak):
         await agent.stop()
 
 
-async def test_send_op_routes_a_marmot_target_through_wn_agent(tmp_path, no_nak):
+async def test_send_op_routes_a_marmot_target_through_wn_agent(tmp_path, no_follows):
     agent = await FakeWnAgent(tmp_path / "wn-agent.sock").start()
     gateway = Gateway(config_for(tmp_path, marmot={"enabled": True,
                                                    "socket": str(agent.path)}))
@@ -144,7 +144,7 @@ async def test_send_op_routes_a_marmot_target_through_wn_agent(tmp_path, no_nak)
         await agent.stop()
 
 
-async def test_a_repeated_correlation_id_publishes_nothing_new(tmp_path, no_nak):
+async def test_a_repeated_correlation_id_publishes_nothing_new(tmp_path, no_follows):
     """A lost acknowledgement must not become a second message.
 
     The ngit bridge sends a notice with a stable id; if the reply is lost to a timeout it
@@ -170,7 +170,7 @@ async def test_a_repeated_correlation_id_publishes_nothing_new(tmp_path, no_nak)
         await agent.stop()
 
 
-async def test_a_bare_group_id_is_also_a_marmot_target(tmp_path, no_nak):
+async def test_a_bare_group_id_is_also_a_marmot_target(tmp_path, no_follows):
     agent = await FakeWnAgent(tmp_path / "wn-agent.sock").start()
     gateway = Gateway(config_for(tmp_path, marmot={"enabled": True,
                                                    "socket": str(agent.path)}))
@@ -184,7 +184,7 @@ async def test_a_bare_group_id_is_also_a_marmot_target(tmp_path, no_nak):
         await agent.stop()
 
 
-async def test_group_and_timeline_ops_read_through_the_plane(tmp_path, no_nak):
+async def test_group_and_timeline_ops_read_through_the_plane(tmp_path, no_follows):
     agent = await FakeWnAgent(tmp_path / "wn-agent.sock").start()
     agent.timeline_rows = [{
         "message_id_hex": "88" * 32,
@@ -210,7 +210,7 @@ async def test_group_and_timeline_ops_read_through_the_plane(tmp_path, no_nak):
         await agent.stop()
 
 
-async def test_an_unknown_group_is_a_readable_error_not_a_silent_send(tmp_path, no_nak):
+async def test_an_unknown_group_is_a_readable_error_not_a_silent_send(tmp_path, no_follows):
     agent = await FakeWnAgent(tmp_path / "wn-agent.sock").start()
     agent.group_info_fail = True
     gateway = Gateway(config_for(tmp_path, marmot={"enabled": True,
@@ -226,7 +226,7 @@ async def test_an_unknown_group_is_a_readable_error_not_a_silent_send(tmp_path, 
         await agent.stop()
 
 
-async def test_without_a_socket_the_plane_is_disabled_and_says_so(tmp_path, no_nak):
+async def test_without_a_socket_the_plane_is_disabled_and_says_so(tmp_path, no_follows):
     gateway = Gateway(config_for(
         tmp_path, marmot={"enabled": True, "socket": str(tmp_path / "absent.sock"),
                           "home": str(tmp_path / "nowhere")}))
@@ -241,7 +241,7 @@ async def test_without_a_socket_the_plane_is_disabled_and_says_so(tmp_path, no_n
         await gateway.stop()
 
 
-async def test_a_configured_but_unusable_plane_is_reported_not_hidden(tmp_path, no_nak):
+async def test_a_configured_but_unusable_plane_is_reported_not_hidden(tmp_path, no_follows):
     # Socket file present, but no wn-agent account to attribute requests to: the
     # plane must disable itself *loudly* and leave the other planes alone.
     socket = tmp_path / "wn-agent.sock"
@@ -259,7 +259,7 @@ async def test_a_configured_but_unusable_plane_is_reported_not_hidden(tmp_path, 
         await gateway.stop()
 
 
-async def test_the_plane_stays_idle_unless_the_config_opt_in_is_true(tmp_path, no_nak,
+async def test_the_plane_stays_idle_unless_the_config_opt_in_is_true(tmp_path, no_follows,
                                                                      caplog):
     """Default off, even with a live wn-agent socket.
 
@@ -296,7 +296,7 @@ async def test_the_plane_stays_idle_unless_the_config_opt_in_is_true(tmp_path, n
         await agent.stop()
 
 
-async def test_enabled_true_is_what_attaches_the_same_socket(tmp_path, no_nak):
+async def test_enabled_true_is_what_attaches_the_same_socket(tmp_path, no_follows):
     """The other side of the guard: one explicit flag and the plane is attached."""
     agent = await FakeWnAgent(tmp_path / "wn-agent.sock").start()
     gateway = Gateway(config_for(tmp_path, marmot={"enabled": True,
@@ -313,7 +313,7 @@ async def test_enabled_true_is_what_attaches_the_same_socket(tmp_path, no_nak):
         await agent.stop()
 
 
-async def test_a_restarted_gateway_reports_the_chat_before_any_new_event(tmp_path, no_nak):
+async def test_a_restarted_gateway_reports_the_chat_before_any_new_event(tmp_path, no_follows):
     """The queue item: `conversations: []` after a restart, until something arrives.
 
     A restart throws away every in-memory resolution, but not the messages. The

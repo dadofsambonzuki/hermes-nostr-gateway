@@ -1642,3 +1642,25 @@ arrived after its cursor, which is exactly how a hole can sit in it for days. `h
 was pending when a pass began and still is when it ends is counted once in the pass output
 (`stale:`), with the oldest age and how many have no queued notice — the difference between a
 queue that is waiting and one nothing will ever advance.
+## The adapter decodes an npub itself, and `nak` is a dependency nowhere
+
+The Hermes plugin ran `nak decode` for one job -- turning a configured npub destination into hex
+-- and that made a third-party binary a requirement of a Hermes install. This project installs
+`nak` nowhere, a Hermes environment does not put it on `PATH`, and the failure was silent:
+`_as_hex` answered `""`, so a control channel named as an npub looked configured and received
+nothing. It also forked a child on the send path for every control text. NIP-19 keys are bech32:
+a checksum and a base-32 conversion, about forty lines with no dependency at all. The decode is
+now in `adapter.py`, verified against the SDK's own encoder, and a mistyped npub is refused
+rather than decoded into another peer's key.
+
+**The line is the process, not the language.** Code that runs inside the gateway uses the
+bindings, and `control.as_hex` and `fetch.hex_of` stay on `sdk.PublicKey.parse`: that process
+already depends on `nostr-sdk`. The adapter is a copy loaded into Hermes -- another process, with
+its own environment and no `nostr_sdk` in it -- and the pinned wheel is a linux-x86_64 build, so
+importing it there would make the plugin's platform the gateway's. Anything that runs in the host
+must not need the bindings, a binary, or a child process.
+
+Nothing else shells out to `nak`. Reads and publishes are the pool and the publisher,
+contact-list discovery is a client read, and what is left of `nak` in `docs/` is the transport
+that was deleted (`transport-pool.md`, `publish.md`) or a manual diagnostic a reader can run
+(`ngit-bridge.md`), never a dependency of this code.
