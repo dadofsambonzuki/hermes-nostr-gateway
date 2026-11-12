@@ -136,19 +136,22 @@ def _checked_secret(secret: str, source: str) -> str:
 
 
 def reviewer_keys(ngit_cfg: Any) -> tuple[str, ...]:
-    """The keys whose verdict comments count, from the explicit list or the review key.
+    """The review identities configuration names: `ngit.reviewers`, and the review role.
 
-    An explicit `ngit.reviewers` wins. When it is empty and `ngit.review_secret_file` names
-    the review role's key, the public half is derived from it -- one source of truth, the
-    same key the reviewer signs with, rather than a second list someone must keep in step.
+    Additive in both directions. `ngit.reviewers` adds keys that are not maintainers -- an
+    outside reviewer -- and it no longer *replaces* the review role: when
+    `ngit.review_secret_file` names the review role's key, the public half is always in the
+    list, because that key signs the verdict the pass publishes and a pass that cannot read
+    its own verdict back opens a review it can never close. One source of truth for the role,
+    rather than a second list someone must keep in step.
     A key file that cannot be read is a warning, not a dead pass: no reviewers means no
     verdict is accepted, which is the safe direction.
     """
-    keys = [str(who) for who in getattr(ngit_cfg, "reviewers", ()) if str(who or "").strip()]
     if not getattr(ngit_cfg, "verdicts", True):
         return ()
+    keys = [str(who) for who in getattr(ngit_cfg, "reviewers", ()) if str(who or "").strip()]
     path = str(getattr(ngit_cfg, "review_secret_file", "") or "").strip()
-    if not keys and path:
+    if path:
         try:
             secret = _checked_secret(read_secret_file(os.path.expanduser(path)),
                                      f"ngit.review_secret_file {path}")
@@ -157,6 +160,22 @@ def reviewer_keys(ngit_cfg: Any) -> tuple[str, ...]:
             print(f"ngit: reviewers unavailable ({exc}); no verdict will be applied",
                   file=sys.stderr)
     return tuple(dict.fromkeys(keys))
+
+
+def review_allowlist(ngit_cfg: Any, maintainers: Sequence[str] = ()) -> tuple[str, ...]:
+    """Who may state a verdict: the repository's maintainers, then the configured reviewers.
+
+    A maintainer already owns the repository -- they push to it and publish its merge and
+    close statuses -- so their word on one of its PRs is the same word as a merge. The verdict
+    allowlist is therefore inherited from the maintainers (`ngit.maintainers` unioned with the
+    repository announcement's own list, passed in) rather than copied into `ngit.reviewers` and
+    kept in step by hand. `ngit.reviewers` stays what it says: additional keys that are not
+    maintainers, plus the review role's own key. `verdicts: false` is still nobody.
+    """
+    if not getattr(ngit_cfg, "verdicts", True):
+        return ()
+    return tuple(dict.fromkeys(
+        (*maintainers, *getattr(ngit_cfg, "maintainers", ()), *reviewer_keys(ngit_cfg))))
 
 
 def secret_from(cfg: dict[str, Any]) -> str:
@@ -1479,9 +1498,15 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
         raise
     # The allowlists come from configuration, and the repository's own announcement adds
     # its maintainers. Both are normalised to npub/hex by BridgeConfig; dedupe on the
-    # read so a key named in both places is not a second entry.
+    # read so a key named in both places is not a second entry. A verdict is inherited from
+    # the maintainers -- whoever may push to a repository owns its PRs' word too -- and
+    # `ngit.reviewers` adds the keys that are not maintainers, so the label filter, `Sync`
+    # and the merge guard all read one resolved list.
     maintainers = tuple(dict.fromkeys((*ngit_cfg.maintainers, *repository.maintainers)))
-    reviewers = reviewer_keys(ngit_cfg)
+    reviewers = review_allowlist(ngit_cfg, maintainers)
+    # The roles are narrower on purpose: a bot a comment can be addressed to is a configured
+    # key, and a maintainer is a reviewer whose verdict counts, not a second review bot.
+    review_roles = reviewer_keys(ngit_cfg)
     ngit_cfg = replace(ngit_cfg, assignee=assignee, maintainers=maintainers,
                        reviewers=reviewers)
     prs = None
@@ -1547,7 +1572,7 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
     # bots come from the keys config already names -- the review role through the same
     # reviewer derivation the verdict gate uses, the Deps Bot through `deps.signer`. A plane
     # does not keep its own list: it resolves against this one.
-    roles = roles_from_config(cfg, self_npub=crypto.our_pubkey(), reviewers=reviewers)
+    roles = roles_from_config(cfg, self_npub=crypto.our_pubkey(), reviewers=review_roles)
     # The pass may write one thing about a merge it did not make: the record that resolves
     # the issue a card came from, when the merge was made off-box (GitWorkshop's button) and
     # nothing here published one. It is signed by the gateway identity, which is a maintainer

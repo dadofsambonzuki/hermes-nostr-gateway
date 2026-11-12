@@ -197,8 +197,9 @@ re-granting access changes nothing.
 - **Merge a PR with `scripts/merge_pr.sh <pr-id>`**, not with `git merge`: an ngit fetch prunes
   `pr/*` refs to `master`, so the branch is not there to merge. The script applies the PR to a
   fresh worktree, runs the gates on the merged tree and pushes, in one command. It refuses exit 9
-  unless the PR carries an **approving** verdict from a key `ngit.reviewers` names that **names
-  the tip it covers** (`Tip: <sha>`) and that tip is the branch's current head — a self-review, a
+  unless the PR carries an **approving** verdict from a key in the verdict allowlist — the
+  repository's maintainers, `ngit.reviewers`, or the review role — that **names the tip it
+  covers** (`Tip: <sha>`) and that tip is the branch's current head — a self-review, a
   stranger's approval, a changes request, or an approval of an earlier revision all stop it. It
   also refuses a PR whose commits carry no card trailer — none at all, or one that names
   something that is not a card (exit 6) — and one whose card is not finished (exit 7: `review` or

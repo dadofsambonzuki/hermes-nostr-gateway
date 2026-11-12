@@ -196,10 +196,13 @@ permits the merge is the next section's question, answered from the PR's own rec
 Before it applies anything `scripts/merge_pr.sh` answers three questions about the PR's newest
 kind-1111 verdict, and refuses with exit 9 unless all three hold:
 
-- **who signed it.** The signer must be a key `ngit.reviewers` names — the same list, resolved
-  by the same function (`cli.reviewer_keys`) that the label pass filters verdicts with, so the
-  pair cannot drift into two answers. A self-authored change lands only with a second party's
-  signature; a stranger's signature is not a review role's. The refusal names the npub it saw.
+- **who signed it.** The signer must be a key the verdict allowlist names — the repository's
+  maintainers (the announcement's own list, read from the checkout the merge runs in, unioned
+  with `ngit.maintainers`), `ngit.reviewers` for the reviewers who are not maintainers, and the
+  review role's own key. One function (`cli.review_allowlist`) resolves it for both the label
+  pass and this guard, so the pair cannot drift into two answers. A self-authored change lands
+  only with a second party's signature; a stranger's signature is not a review role's. The
+  refusal names the npub it saw.
 - **what it says.** An approval, not a changes request: a merge does not overrule a reviewer who
   asked for work.
 - **which revision it covers.** The published verdict carries a `Tip: <sha>` line (see

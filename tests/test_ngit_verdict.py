@@ -450,6 +450,8 @@ def merge_route(tmp_path: Path) -> SimpleNamespace:
     fake.write_text(
         "#!/bin/sh\n"
         "case \"$*\" in\n"
+        "  repo*) if [ -n \"$FAKE_REPO_JSON\" ]; then cat \"$FAKE_REPO_JSON\";"
+        " else printf '{\"is_nostr_repo\": false}\\n'; fi ;;\n"
         "  *--json*) cat \"$FAKE_PR_JSON\" ;;\n"
         "  *apply*) exit 9 ;;\n"
         "  *) printf 'Status: open\\nBranch: %s\\n' \"${FAKE_PR_BRANCH:-pr/test}\" ;;\n"
@@ -491,6 +493,28 @@ def test_the_merge_route_refuses_a_verdict_from_outside_the_allowlist(merge_rout
     assert "not a configured reviewer" in refused.stdout
 
 
+def test_the_merge_route_lets_a_maintainer_s_approval_through(merge_route, tmp_path):
+    """Inheritance, on the route itself: the maintainers come from the checkout's announcement.
+
+    The fake `ngit repo` answers with the repository's confirmed maintainers and the approval
+    is signed by one of them -- a key `ngit.reviewers` does not name. The merge reaches the
+    apply step (which the fake refuses, as the marker) instead of stopping at exit 9.
+    """
+    announced = tmp_path / "repo.json"
+    announced.write_text(json.dumps({
+        "is_nostr_repo": True,
+        "confirmed_maintainers": [STRANGER.public_key().to_bech32()],
+        "selected_maintainer": key(STRANGER),
+        "identifier": "guard-test",
+    }), encoding="utf-8")
+
+    past = run_merge(merge_route, a_view(AUTHOR, an_approval(STRANGER, tip=merge_route.tip)),
+                     FAKE_REPO_JSON=str(announced))
+
+    assert "REFUSED" not in past.stdout, past.stdout + past.stderr
+    assert past.returncode == 1 and "CONFLICT" in past.stdout
+
+
 def test_the_merge_route_refuses_an_approval_of_an_earlier_tip(merge_route):
     refused = run_merge(merge_route, a_view(AUTHOR, an_approval(REVIEWER, tip=EARLIER)))
 
@@ -524,10 +548,11 @@ def test_the_merge_route_finds_the_head_behind_a_decorated_branch_name(merge_rou
 
 
 def guard_env(monkeypatch, reviewers=(REVIEWER,)) -> None:
-    """The check's two external reads: the config, and the allowlist resolved from it."""
+    """The check's external reads: the config, the checkout, and the allowlist resolved from it."""
     monkeypatch.setattr("hermes_nostr_gateway.cli.load_config", lambda path=None: {})
+    monkeypatch.setattr(verdicts, "repository_maintainers", lambda repo: ())
     monkeypatch.setattr(verdicts, "permitted_reviewers",
-                        lambda config: tuple(key(who) for who in reviewers))
+                        lambda config, maintainers=(): tuple(key(who) for who in reviewers))
 
 
 def test_the_check_exits_three_when_the_pr_cannot_be_read(monkeypatch, capsys):
@@ -584,9 +609,9 @@ def test_the_check_exits_nine_for_an_unpermitted_reviewer(monkeypatch, capsys):
 
 
 def test_the_merge_guard_reads_the_allowlist_the_label_pass_reads(monkeypatch, tmp_path):
-    """One allowlist, one place: the guard resolves `ngit.reviewers` through `cli.reviewer_keys`.
+    """One allowlist, one place: the guard resolves the reviewers through `cli.review_allowlist`.
 
-    That function is what `cmd_ngit_sync` puts into `BridgeConfig.reviewers` before `Sync` is
+    That function is what `_ngit_pass` puts into `BridgeConfig.reviewers` before `Sync` is
     built, so the list the label pass filters verdicts with and the list the merge route
     checks them against cannot be two different answers.
     """
@@ -601,12 +626,77 @@ def test_the_merge_guard_reads_the_allowlist_the_label_pass_reads(monkeypatch, t
               "ngit": {"review_secret_file": str(keyfile)}}
 
     guard = verdicts.permitted_reviewers(config)
-    labels = cli.reviewer_keys(ngit.BridgeConfig.from_config(config["ngit"]))
+    labels = cli.review_allowlist(ngit.BridgeConfig.from_config(config["ngit"]))
 
     assert guard == labels == (key(REVIEWER),)
     # And that resolved list is exactly what the label pass is constructed from.
     bridged = ngit.BridgeConfig(reviewers=labels)
     assert {as_hex(who) for who in bridged.reviewers} == {key(REVIEWER)}
+
+
+def test_a_maintainer_may_approve_without_a_second_reviewers_list():
+    """The allowlist is inherited: a repository's maintainer is a reviewer already.
+
+    `ngit.reviewers` names the keys that are *not* maintainers; the maintainers come from the
+    repository's own announcement (or `ngit.maintainers`), so a deployment whose owner reviews
+    its PRs needs no reviewer entry to say so.
+    """
+    from hermes_nostr_gateway import cli, ngit
+
+    config = {"ngit": {"maintainers": [STRANGER.public_key().to_bech32()]}}
+    guard = verdicts.permitted_reviewers(config)
+    labels = cli.review_allowlist(ngit.BridgeConfig.from_config(config["ngit"]))
+
+    assert guard == labels == (STRANGER.public_key().to_bech32(),)
+    found = verdicts.check_authorship(a_view(AUTHOR, an_approval(STRANGER)), reviewers=guard,
+                                      tip=TIP)
+    assert found.ok, found.why
+
+
+def test_an_explicit_reviewers_list_adds_to_the_review_role_instead_of_replacing_it(tmp_path):
+    """Naming a second reviewer must not cost the review role its own verdicts.
+
+    The role signs the verdict it publishes; if the explicit list replaced its key, the pass
+    would publish verdicts it could never read back and its review cards would never close.
+    """
+    from hermes_nostr_gateway import cli, ngit
+
+    keyfile = tmp_path / "review.hex"
+    keyfile.write_text(REVIEWER.secret_key().to_hex() + "\n", encoding="utf-8")
+    cfg = ngit.BridgeConfig(reviewers=(STRANGER.public_key().to_bech32(),),
+                            review_secret_file=str(keyfile))
+
+    assert cli.reviewer_keys(cfg) == (STRANGER.public_key().to_bech32(), key(REVIEWER))
+
+
+def test_verdicts_off_accepts_no_reviewer_even_a_maintainer():
+    from hermes_nostr_gateway import cli, ngit
+
+    cfg = ngit.BridgeConfig(maintainers=(key(STRANGER),), verdicts=False)
+
+    assert cli.review_allowlist(cfg, maintainers=(key(AUTHOR),)) == ()
+
+
+def test_the_check_reads_the_announced_maintainers_from_the_checkout_it_is_given(monkeypatch):
+    """`--repo` is what makes inheritance work on the merge route: the announced checkout's
+    maintainers, not whatever directory the guard happened to start in."""
+    monkeypatch.setattr("hermes_nostr_gateway.cli.load_config", lambda path=None: {})
+    asked: list[str] = []
+    monkeypatch.setattr(verdicts, "repository_maintainers",
+                        lambda repo: asked.append(str(repo)) or (key(STRANGER),))
+    seen: dict[str, tuple] = {}
+
+    def resolved(config, *, maintainers=()):
+        seen["maintainers"] = tuple(maintainers)
+        return tuple(maintainers)
+
+    monkeypatch.setattr(verdicts, "permitted_reviewers", resolved)
+    monkeypatch.setattr(verdicts, "read_view",
+                        lambda pr: a_view(AUTHOR, an_approval(STRANGER)))
+
+    assert verdicts.main([PR, "--tip", TIP, "--repo", "/srv/checkout"]) == 0
+    assert asked == ["/srv/checkout"]
+    assert seen["maintainers"] == (key(STRANGER),)
 
 
 def test_a_review_key_that_cannot_be_read_is_an_empty_allowlist_and_a_named_reason(

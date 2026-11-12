@@ -33,10 +33,10 @@ ngit:
   max_prs: 10              # PR messages per poll; the rest wait for the next one
   maintainers: [npub1...] # keys whose 1631/1632 status events are accepted; the repo
                            # announcement's maintainers are added, and empty accepts none
-  reviewers: [npub1...]   # keys whose `Verdict:` comment may finish a card AND permit a
-                           # merge; empty with review_secret_file derives the review key,
-                           # else none (see "A merge needs a second signature" in
-                           # working-on-this-repo.md)
+  reviewers: [npub1...]   # extra keys whose `Verdict:` comment may finish a card AND permit a
+                           # merge, in addition to the repository's maintainers (who always
+                           # count) and the review key (see "A merge needs a second signature"
+                           # in working-on-this-repo.md)
   verdicts: true           # false = read no verdict and finish no card by one
   labels: true             # publish each PR's review state as a NIP-34 label (see below)
   ready_label: ready       # an issue is queued only when a trusted npub labels it this
@@ -61,8 +61,11 @@ is guessed: every issue is held, and a PR is held unless its author is also a ma
 repository (the announcement's own list, unioned with `ngit.maintainers`). The other two
 allowlists are per event type, because a repository tag is not an author: `maintainers` (the
 announcement's own maintainers are unioned in) own kind-1631/1632 statuses, and `reviewers`
-own kind-1111 verdicts. Both are applied in the relay filter and again on the parsed event;
-an empty list trusts nobody. A revision is accepted only from the PR's own author.
+own kind-1111 verdicts — with the verdict list *inherited from the maintainers*, because whoever
+may push to a repository owns its PRs' word too. `ngit.reviewers` names the reviewers who are not
+maintainers, and the review role's own key is always in the list. Both are applied in the relay
+filter and again on the parsed event; `verdicts: false` trusts nobody. A revision is accepted only
+from the PR's own author.
 
 The repository address is read from the checkout itself (`ngit repo --json`, the kind-30617
 coordinate). Nothing about a particular box is compiled in.

@@ -33,8 +33,9 @@ it -- the refusal is correct, and a re-review of the tip that is there is the an
 
 The merge guard uses the other half of the same read: `check_authorship` takes
 `ngit pr view <pr> --json --comments` and answers with the same rules the label pass applies
-— the newest verdict must come from a key in `ngit.reviewers` (or the review identity derived
-from `review_secret_file`), it must approve rather than ask for changes, and it must cover the
+— the newest verdict must come from a key in `ngit.reviewers` or the repository's own
+maintainers (or the review identity derived from `review_secret_file`), it must approve rather
+than ask for changes, and it must cover the
 tip the merge would land. A review the author wrote about their own work is not a second
 signature, a stranger's approval is not a review role's, and an approval of an earlier
 revision is not an approval of this one.
@@ -49,11 +50,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 import nostr_sdk as sdk
@@ -450,9 +453,11 @@ def check_authorship(view: Mapping[str, Any], *, reviewers: Sequence[str] = (),
     asked four questions in the order a reader would: who signed it, whether that key is a
     permitted reviewer, whether they approved, and which revision they approved.
 
-    `reviewers` is `ngit.reviewers` -- the same list, resolved by the same function, that the
-    label pass and `Sync.reviewers` read. It defaults to empty on purpose: no configured
-    reviewer means **no verdict permits a merge**, never "anyone who tags the PR".
+    `reviewers` is the resolved verdict allowlist -- the repository's maintainers, then
+    `ngit.reviewers`, then the review role -- resolved by one function (`cli.review_allowlist`)
+    that the label pass, `Sync.reviewers` and this guard all read, so there is one answer to
+    "whose word counts". It defaults to empty on purpose: nothing resolved means **no verdict
+    permits a merge**, never "anyone who tags the PR".
 
     Falling back to "the author looked at it", to a stranger's approval, or to an approval of
     whatever used to be on the branch is the direction that lands unreviewed work, so none of
@@ -478,14 +483,14 @@ def check_authorship(view: Mapping[str, Any], *, reviewers: Sequence[str] = (),
                           author=author, verdict=newest, event=newest.event_id, tip=tip,
                           reviewers=len(allowed))
     if not allowed:
-        return Authorship(why="no reviewer is configured (`ngit.reviewers`), so no verdict"
-                              " permits a merge",
+        return Authorship(why="no reviewer is configured (`ngit.reviewers`, or a maintainer of"
+                              " the repository), so no verdict permits a merge",
                           author=author, verdict=newest, event=newest.event_id, tip=tip)
     if who not in allowed:
         return Authorship(
             why=(f"the newest verdict was signed by {_npub(newest.author)}, which is not a"
-                 " configured reviewer (`ngit.reviewers`); a merge needs a verdict from a"
-                 " permitted reviewer"),
+                 " configured reviewer (`ngit.reviewers`) and not a maintainer of the"
+                 " repository; a merge needs a verdict from a permitted reviewer"),
             author=author, verdict=newest, event=newest.event_id, tip=tip,
             reviewers=len(allowed))
     if newest.label != APPROVED:
@@ -559,18 +564,45 @@ def read_view(pr: str, *, runner: Callable[..., Any] = subprocess.run) -> Mappin
     return data
 
 
-def permitted_reviewers(config: Mapping[str, Any]) -> tuple[str, ...]:
+def permitted_reviewers(config: Mapping[str, Any], *,
+                        maintainers: Sequence[str] = ()) -> tuple[str, ...]:
     """The keys whose verdict permits a merge, from the one resolver the pass uses.
 
-    `ngit.reviewers`, or the review identity's public half when only `review_secret_file`
-    names it. That rule lives in `cli.reviewer_keys`, and this function exists so the merge
-    guard cannot answer the same question a second way: the label pass resolves the list
-    there before it builds `Sync`, and the guard resolves it there before it reads a verdict.
+    `cli.review_allowlist`: the repository's maintainers (the announcement's own list, read
+    from the checkout by the caller, unioned with `ngit.maintainers`), then `ngit.reviewers`
+    as the additional keys that are not maintainers, then the review identity's public half
+    when `review_secret_file` names it. That rule lives in `cli.review_allowlist`, and this
+    function exists so the merge guard cannot answer the same question a second way: the label
+    pass resolves the list there before it builds `Sync`, and the guard resolves it there
+    before it reads a verdict.
     """
-    from .cli import reviewer_keys  # noqa: PLC0415 - cli imports this module's publisher
+    from .cli import review_allowlist  # noqa: PLC0415 - cli imports this module's publisher
     from .ngit import BridgeConfig  # noqa: PLC0415 - same reason, one level down
 
-    return reviewer_keys(BridgeConfig.from_config((config or {}).get("ngit")))
+    return review_allowlist(BridgeConfig.from_config((config or {}).get("ngit")), maintainers)
+
+
+def repository_maintainers(repo: str | Path) -> tuple[str, ...]:
+    """The maintainers the checkout's own repository announcement names, best effort.
+
+    The guard runs on the operator's clone, which is the announced checkout, and its
+    maintainers are the base of the verdict allowlist. A checkout that cannot answer -- no
+    `ngit`, an unannounced repository, a read that failed -- contributes none. That narrows
+    the allowlist and refuses more rather than less, which is the safe direction for a merge
+    guard; the warning names the checkout so an operator whose own approval was refused is
+    not left guessing why.
+    """
+    from .ngit import Ngit  # noqa: PLC0415 - same reason, one level down
+
+    path = str(repo or ".")
+    try:
+        found = Ngit(Path(path)).repository().maintainers
+    except Exception as exc:  # noqa: BLE001 - narrower is safe; a crash here is not
+        print(f"note: the repository's maintainers could not be read from {path}"
+              f" ({type(exc).__name__}: {exc}); only configured reviewers count",
+              file=sys.stderr)
+        return ()
+    return tuple(found)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -590,6 +622,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("pr", help="the PR's event id or nevent")
     parser.add_argument("--tip", default="",
                         help="the PR's current head (merge_pr.sh reads it from origin)")
+    parser.add_argument("--repo", default="",
+                        help="checkout whose repository announcement lists the maintainers"
+                             " (default: the current directory)")
     parser.add_argument("--json", action="store_true", help="machine-readable answer")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -603,7 +638,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except OSError as exc:
         print(f"FAIL the config cannot be read: {exc}", file=sys.stderr)
         return EXIT_UNREADABLE
-    reviewers = permitted_reviewers(config)
+    # The allowlist is inherited from whoever owns the repository, read from the checkout the
+    # merge is running in, plus the keys configuration adds: a maintainer's approval and the
+    # review role's are both a verdict, and the guard must read them the way the pass does.
+    reviewers = permitted_reviewers(
+        config, maintainers=repository_maintainers(args.repo or os.getcwd()))
     if not args.tip:
         # Not a refusal: with no tip there is nothing to compare the approval against, and
         # calling that "ask a reviewer" would send the operator to the wrong person.
@@ -627,7 +666,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         print(f"REFUSED: {found.why}", file=sys.stderr)
         print("  A merge needs an approving verdict from a permitted reviewer"
-              " (`ngit.reviewers`) that names the tip it covers.", file=sys.stderr)
+              " (`ngit.reviewers`, or a maintainer of the repository) that names the tip it"
+              " covers.", file=sys.stderr)
     return 0 if found.ok else EXIT_REFUSED
 
 

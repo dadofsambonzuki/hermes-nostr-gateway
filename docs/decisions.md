@@ -1589,3 +1589,24 @@ inside that window is still the same refusal and still escalates the backoff, wh
 0.2 s-storm fix depends on: a relay that accepts and immediately closes must not be re-REQed for
 ever. The distinction is the age of the subscription, not the wording of the CLOSED, because
 both relays word it identically.
+## A verdict is inherited from the maintainers, and `reviewers` names what they are not
+
+A repository's maintainers already own it: they push to it, and their kind-1631/1632 status
+events are the record of a merge or a close. Their word on one of its PRs is the same word, so the
+verdict allowlist is inherited from them — the announcement's own maintainers, unioned with
+`ngit.maintainers` — instead of being copied into `ngit.reviewers` and kept in step by hand.
+`ngit.reviewers` keeps a job, and it is additive: it names the reviewers who are not maintainers.
+The review role's own key is always in the list, whether or not an explicit one exists.
+
+Both reads resolve through one function (`cli.review_allowlist`), and the merge guard reads the
+maintainers from the checkout it is given (`--repo`, which `merge_pr.sh` passes as the live
+clone), so the label pass, `Sync.reviewers` and the merge route cannot answer "whose word counts"
+differently. A checkout the guard cannot read contributes no maintainers, which narrows the list
+and refuses more, never less.
+
+Why: the two lists asked an operator the same question twice and disagreed the moment one was
+edited. A box whose owner reviews its own PRs had to name itself as a reviewer or be refused by
+its own merge route, and a deployment that did name a second reviewer silently dropped the review
+role's key — publishing verdicts it could never read back, so the card it opened could never
+close. Inheritance makes the default the person who already holds the authority; the explicit
+list exists for the key that does not.

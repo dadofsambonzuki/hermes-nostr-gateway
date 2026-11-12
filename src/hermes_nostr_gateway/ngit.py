@@ -669,14 +669,17 @@ class BridgeConfig:
     #: entry is unioned with the repository announcement's own maintainers, which is where
     #: the bridge normally gets them.
     maintainers: tuple[str, ...] = ()
-    #: Keys whose kind-1111 comment can state a verdict. Empty accepts none: a verdict is
-    #: the review role's word, and "anyone who tags the PR" is the vulnerability this key
-    #: removes.
+    #: Keys whose kind-1111 comment can state a verdict, *in addition* to the repository's
+    #: maintainers. `cli.review_allowlist` inherits the allowlist from whoever owns the
+    #: repository and adds this list, so it names the reviewers who are not maintainers;
+    #: empty adds nobody, never nobody-at-all -- the maintainers and the review role's own
+    #: key still count. "Anyone who tags the PR" is the vulnerability this key removes.
     reviewers: tuple[str, ...] = ()
-    #: The review role's signing key, when it is stored where the bridge can read it. It
-    #: derives `reviewers` when that list is empty, so one source of truth, and it is the
-    #: key a published verdict is signed with: a path outside every checkout (mode 0600),
-    #: never a value, because this config is tracked.
+    #: The review role's signing key, when it is stored where the bridge can read it. Its
+    #: public half is always part of the allowlist -- the role signs the verdicts it
+    #: publishes, so a pass that could not read them back would open a review it cannot
+    #: close -- and it is the key a published verdict is signed with: a path outside every
+    #: checkout (mode 0600), never a value, because this config is tracked.
     review_secret_file: str = ""
     #: Whether a verdict is read and published at all. False is the same posture as an empty
     #: reviewer list, and it keeps a deployment that wants labels only from acting on a
@@ -2662,8 +2665,9 @@ class Sync:
                     "ngit.maintainers or announce the repository with maintainers)")
             if not self.reviewers:
                 report.notes.append(
-                    "no reviewers configured: verdicts are read from nobody and no card is "
-                    "finished by one (set ngit.reviewers)")
+                    "no reviewers known: verdicts are read from nobody and no card is "
+                    "finished by one (add ngit.reviewers, or announce the repository with "
+                    "maintainers)")
             try:
                 self._read_prs(report, since=since, dry_run=dry_run)
             except NgitError as exc:

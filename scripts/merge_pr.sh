@@ -120,12 +120,14 @@ fi
 
 # The verdict: a merge needs an approval that permits *this* tip. Three questions, one answer,
 # and every one of them read from the PR's own record rather than from the bridge's cache:
-# who signed it (`ngit.reviewers` -- the same list the label pass resolves), what it says (an
-# approval, not a changes request), and which revision it covers (the `Tip:` line the pass
-# publishes with the verdict, compared against the branch head read above). The check is one
-# module, so the merge route and the labels cannot answer the same question differently.
+# who signed it (`ngit.reviewers`, the repository's maintainers and the review role -- the same
+# list the label pass resolves), what it says (an approval, not a changes request), and which
+# revision it covers (the `Tip:` line the pass publishes with the verdict, compared against the
+# branch head read above). The check is one module, so the merge route and the labels cannot
+# answer the same question differently. `--repo` is where the announce's maintainers are read
+# from: this clone, which is the announced checkout.
 verdict_check=$(PYTHONPATH="${PYTHONPATH:-$REPO/src}" "$PYTHON" \
-  -m hermes_nostr_gateway.ngit_verdict "$pr" --tip "$tip" 2>&1)
+  -m hermes_nostr_gateway.ngit_verdict "$pr" --tip "$tip" --repo "$REPO" 2>&1)
 case $? in
   0) ;;
   9) echo "$verdict_check"; exit 9 ;;
