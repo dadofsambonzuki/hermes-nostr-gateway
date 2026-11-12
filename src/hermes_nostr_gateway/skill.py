@@ -349,4 +349,3 @@ def status(profile: str | None = None, *, installed: str | Path | None = None) -
             files.append(File(name, hashes["bundled"], hashes["installed"]))
     return Status(installed=target, bundled=source, files=tuple(files),
                   problems=tuple(problems))
-

@@ -173,4 +173,3 @@ def test_status_compares_the_copy_it_is_pointed_at(tmp_path, monkeypatch, capsys
     assert cli.main(["skill", "status", "--installed", str(elsewhere), "--json"]) == 1
     state = json.loads(capsys.readouterr().out)
     assert state["differing"] == ["SKILL.md"]
-
