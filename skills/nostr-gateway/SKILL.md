@@ -13,8 +13,8 @@ every failing check names its own fix.
 
 This file is installed, not read from the checkout, so the words here can be older than the
 build you are driving. Ask `hng skill status` (`--json` for the facts; exit 1 when the copy
-differs or is missing a file) and `hng skill install` to write this build's. An edited copy
-needs `--force`, and an install never deletes a file the build no longer ships.
+differs, is missing a file, or cannot be read) and `hng skill install` to write this build's.
+An edited copy needs `--force`, and an install never deletes a file the build no longer ships.
 
 ## Two engines, two kinds of failure
 

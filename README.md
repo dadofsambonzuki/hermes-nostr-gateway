@@ -289,8 +289,9 @@ the verbs, the failure vocabulary and the traps — into `$HERMES_HOME/skills/no
 agent on a fresh host does not have to rediscover them. `--print` writes the same text to stdout
 and `--profile <name>` installs into that profile's tree instead of the shared one.
 `hng skill status` proves the copy an agent is reading is this build's — both trees, every file's
-SHA-256, `--json` for a script — and exits 1 when a file differs or is missing, the skill's half
-of the question `hng adapter status` asks of the plugin copy.
+SHA-256, `--json` for a script — and exits 1 when a file differs or is missing, or when the copy
+cannot be read at all, the skill's half of the question `hng adapter status` asks of the plugin
+copy.
 
 The Hermes plugin is a **hand copy**: `integrations/hermes-plugin/adapter.py` is canonical, and
 Hermes loads a copy of it from its plugins directory, so a merged adapter change reaches a running

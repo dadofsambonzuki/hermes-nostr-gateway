@@ -164,16 +164,22 @@ class Status:
     def fix(self) -> str:
         """What to type, in the order that matters; empty when there is nothing to do."""
         if not self.applicable:
+            # `ok` is True here (there is no copy to be wrong) while this line names the
+            # real fault, a build without its bundled skill. Left as it is -- a built tree
+            # always ships it -- but exit 0 and this advice do not agree.
             return ("reinstall hermes-nostr-gateway: this build carries no bundled skill "
                     "to install")
         if self.problems:
-            return ("make the copy readable (the problem names it), then re-run "
-                    "`hng skill status`")
+            return "fix what each problem names, then re-run `hng skill status`"
         steps: list[str] = []
-        if self.differing:
+        if self.differing and self.missing:
+            steps.append("run `hng skill install --force` once: it writes this build's copy "
+                         "over the differing file(s), writes the missing ones, and refuses "
+                         "an edited file without the flag")
+        elif self.differing:
             steps.append("run `hng skill install --force` to write this build's copy over "
                          "the differing file(s) -- install refuses an edited copy without it")
-        if self.missing:
+        elif self.missing:
             steps.append("run `hng skill install` to write the missing file(s)")
         if self.extra:
             steps.append("`hng skill install` never removes a file, so delete any it no "
@@ -226,6 +232,9 @@ class Status:
         if self.ok:
             out.append(f"verdict: the installed skill is this build's "
                        f"({len(self.files)} file(s))")
+        elif self.problems:
+            out.append("verdict: the installed skill cannot be proven this build's -- "
+                       + self.fix())
         else:
             out.append(f"verdict: the installed skill is not this build's -- {self.fix()}")
         return out
@@ -250,6 +259,44 @@ class Status:
 def _files(root: Path) -> list[Path]:
     return sorted((path for path in root.rglob("*") if path.is_file()),
                   key=lambda path: str(path.relative_to(root)))
+
+
+def _link(path: Path) -> str:
+    """Where a symlink points, for a problem line.
+
+    A link whose target cannot even be read is still a link this build did not write, so
+    say that much rather than raising: the caller is reporting a problem, not diagnosing one.
+    """
+    try:
+        return str(os.readlink(path))
+    except OSError as exc:
+        return f"an unreadable target ({exc.strerror or exc})"
+
+
+def _walk(root: Path) -> tuple[set[str] | None, list[str]]:
+    """The files under `root` by relative name, and what could not be read.
+
+    `None` for the names means the tree itself could not be listed (a copy owned by another
+    user, permissions tightened under it): the caller reports that instead of calling every
+    path in it `missing`, which is a claim about a tree nobody can look into. `pathlib`'s
+    walk swallows a listing error, so the root is probed first rather than inferred. A tree
+    that lists but holds a path that cannot be inspected keeps its other names and carries
+    the path in the problems.
+    """
+    try:
+        with os.scandir(root):
+            pass
+    except OSError as exc:
+        return None, [f"{root} cannot be listed ({exc.strerror or exc})"]
+    names: set[str] = set()
+    problems: list[str] = []
+    for path in root.rglob("*"):
+        try:
+            if path.is_file():
+                names.add(str(path.relative_to(root)))
+        except OSError as exc:
+            problems.append(f"{path} cannot be inspected ({exc.strerror or exc})")
+    return names, problems
 
 
 def install(profile: str | None = None, *, force: bool = False) -> Install:
@@ -306,9 +353,11 @@ def status(profile: str | None = None, *, installed: str | Path | None = None) -
 
     Every path this build ships is looked for in the install, and every path the install
     carries is looked for in this build, so a file only one side has is named rather than
-    missed. A copy that exists but cannot be read -- one owned by another user, a broken
-    symlink -- is a `problems` entry, because a copy that cannot be read cannot be proven
-    equal and a status that raises reports nothing at all.
+    missed. A copy that exists but cannot be read -- one owned by another user, a symlink
+    that resolves nowhere -- is a `problems` entry, because a copy that cannot be read
+    cannot be proven equal and a status that raises reports nothing at all. A tree that
+    cannot be listed at all is one problem for the tree, not a `missing` claim for each
+    path that may well be there.
 
     `installed` overrides the destination (the `--installed` flag); without it the answer is
     about the same tree `install` would write, so the two commands cannot disagree.
@@ -324,22 +373,38 @@ def status(profile: str | None = None, *, installed: str | Path | None = None) -
     problems: list[str] = []
     if target.exists() and not target.is_dir():
         problems.append(f"{target} exists and is not a directory")
-    names = {str(path.relative_to(source)) for path in _files(source)}
+    shipped, unreadable = _walk(source)
+    problems.extend(unreadable)
+    present: set[str] = set()
     if target.is_dir():
-        names |= {str(path.relative_to(target)) for path in _files(target)}
+        listed, unreadable = _walk(target)
+        problems.extend(unreadable)
+        if listed is None:
+            # Not one file can be named in the copy, so every shipped path would read as
+            # `missing` -- a claim about a tree nobody can look into, and the install that
+            # would clear it cannot read the tree either.
+            return Status(installed=target, bundled=source, problems=tuple(problems))
+        present = listed
     files: list[File] = []
-    for name in sorted(names):
-        hashes: dict[str, str] = {}
+    for name in sorted((shipped or set()) | present):
+        hashes: dict[str, str] = {"bundled": "", "installed": ""}
         readable = True
         for side, root in (("bundled", source), ("installed", target)):
             path = root / name
-            if not path.is_file():
-                hashes[side] = ""
-                continue
             try:
-                hashes[side] = _digest(path)
+                # A link that resolves to nothing (or to a directory) reads as a missing
+                # file, and the `install` that fixes a missing file would open the link's
+                # target and raise. It is a problem rather than an absence, and install
+                # cannot repair it: the link has to go first.
+                if side == "installed" and path.is_symlink() and not path.is_file():
+                    readable = False
+                    problems.append(f"the installed {path} is a symlink to {_link(path)}, "
+                                    "which is not a file; remove it, then re-run "
+                                    "`hng skill install`")
+                    continue
+                if path.is_file():
+                    hashes[side] = _digest(path)
             except OSError as exc:
-                hashes[side] = ""
                 readable = False
                 problems.append(f"the {side} {path} is unreadable "
                                 f"({exc.strerror or exc})")

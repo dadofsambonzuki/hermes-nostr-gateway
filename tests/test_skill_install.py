@@ -6,7 +6,10 @@ repository, so it must carry placeholders and none of this deployment's facts.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+import pytest
 
 from hermes_nostr_gateway import cli
 
@@ -173,3 +176,116 @@ def test_status_compares_the_copy_it_is_pointed_at(tmp_path, monkeypatch, capsys
     assert cli.main(["skill", "status", "--installed", str(elsewhere), "--json"]) == 1
     state = json.loads(capsys.readouterr().out)
     assert state["differing"] == ["SKILL.md"]
+
+
+def test_status_reports_an_unreadable_copy_instead_of_raising(tmp_path, monkeypatch, capsys):
+    """A copy that cannot be read is a verdict, not a traceback.
+
+    A directory whose permissions were tightened under it is exactly the copy `status` exists
+    to describe, and a status that raises reports nothing at all -- the module's own contract.
+    """
+    import json
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    assert cli.main(["skill", "install"]) == 0
+    target = tmp_path / "hermes" / "skills" / "nostr-gateway"
+    target.chmod(0o000)
+    if os.access(target, os.R_OK):
+        target.chmod(0o755)
+        pytest.skip("this process can list a 000 directory, so the listing cannot fail")
+    capsys.readouterr()
+    try:
+        assert cli.main(["skill", "status"]) == 1
+        out = capsys.readouterr().out
+        assert "problem:" in out and "cannot be listed" in out
+        assert "SKILL.md  missing" not in out, "a tree it cannot see into is not a tree of gaps"
+        assert "verdict: the installed skill cannot be proven this build's" in out
+        assert cli.main(["skill", "status", "--json"]) == 1
+    finally:
+        target.chmod(0o755)  # so the tmp tree can be cleaned up afterwards
+    state = json.loads(capsys.readouterr().out)
+    assert state["ok"] is False
+    assert len(state["problems"]) == 1 and "cannot be listed" in state["problems"][0]
+    assert state["missing"] == [] and state["differing"] == []
+    assert "hng skill install" not in state["fix"], "the fix names no command that cannot work"
+
+
+def test_status_reports_a_symlink_that_resolves_to_nothing(tmp_path, monkeypatch, capsys):
+    """The install fix `status` printed for a broken link died inside `shutil`.
+
+    `install` opens the destination *through* the link, so a shipped path that is a link to
+    nowhere is a problem with its own remedy -- remove the link -- and not a missing file.
+    """
+    import json
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    assert cli.main(["skill", "install"]) == 0
+    target = tmp_path / "hermes" / "skills" / "nostr-gateway" / "SKILL.md"
+    target.unlink()
+    target.symlink_to(tmp_path / "gone")
+    capsys.readouterr()
+
+    assert cli.main(["skill", "status"]) == 1
+    out = capsys.readouterr().out
+    assert "symlink" in out and str(tmp_path / "gone") in out
+    assert "SKILL.md  missing" not in out, "a link to nowhere is not an absent file"
+    assert "verdict: the installed skill cannot be proven this build's" in out
+
+    assert cli.main(["skill", "status", "--json"]) == 1
+    state = json.loads(capsys.readouterr().out)
+    assert state["problems"] and "symlink" in state["problems"][0]
+    assert state["missing"] == [] and state["differing"] == []
+    assert "hng skill install" not in state["fix"], "the printed fix must be one that works"
+
+    # ...and the remedy the problem line names does work once the link is gone.
+    target.unlink()
+    assert cli.main(["skill", "install"]) == 0
+    assert cli.main(["skill", "status"]) == 0
+
+
+def test_status_compares_the_profile_copy_it_names(tmp_path, monkeypatch, capsys):
+    """`--profile` is the tree `install --profile` wrote, so the two cannot disagree."""
+    import json
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    assert cli.main(["skill", "install", "--profile", "work"]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["skill", "status", "--profile", "work", "--json"]) == 0
+    state = json.loads(capsys.readouterr().out)
+    assert state["installed"] == str(tmp_path / "hermes" / "profiles" / "work" / "skills"
+                                    / "nostr-gateway")
+    assert state["ok"] is True and state["equal"] is True
+
+    assert cli.main(["skill", "status", "--json"]) == 1, "the shared tree was never written"
+    state = json.loads(capsys.readouterr().out)
+    assert state["missing"] == ["SKILL.md"]
+
+
+def test_one_install_covers_a_differing_and_a_missing_file(tmp_path, monkeypatch, capsys):
+    """An edited file and an absent one are one `install --force`, so the advice names one.
+
+    The repository ships a single file, so the case needs a build that ships two.
+    """
+    import json
+
+    from hermes_nostr_gateway import skill as skill_module
+
+    build = tmp_path / "build" / "nostr-gateway"
+    build.mkdir(parents=True)
+    (build / "SKILL.md").write_text("this build's\n", encoding="utf-8")
+    (build / "new.md").write_text("added this build\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setattr(skill_module, "bundled_dir", lambda: build)
+
+    assert cli.main(["skill", "install"]) == 0
+    root = tmp_path / "hermes" / "skills" / "nostr-gateway"
+    (root / "SKILL.md").write_text("edited by hand\n", encoding="utf-8")
+    (root / "new.md").unlink()
+    capsys.readouterr()
+
+    assert cli.main(["skill", "status", "--json"]) == 1
+    state = json.loads(capsys.readouterr().out)
+    assert state["differing"] == ["SKILL.md"] and state["missing"] == ["new.md"]
+    assert state["fix"].count("hng skill install") == 1, state["fix"]
+    assert "--force" in state["fix"]
