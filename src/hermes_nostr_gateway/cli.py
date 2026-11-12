@@ -989,8 +989,11 @@ def cmd_profile(args) -> int:
         store.close()
 
     if args.json:
+        from . import advice
+
         print(json.dumps({"identity": npub, "relays": relays, "warnings": warnings,
-                          "reports": [report.as_dict() for report in reports]}, indent=2))
+                          "reports": [report.as_dict() for report in reports],
+                          "next": advice.publish_next(reports)}, indent=2))
     else:
         print(f"identity:  {npub}")
         for warning in warnings:
@@ -1553,6 +1556,8 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
 
 def _ngit_command(cfg: dict[str, Any], args, work) -> int:
     """Run one wired bridge command and print what it did; exit 1 on any error it reported."""
+    from . import advice
+
     try:
         board, sync, note = _ngit_pass(cfg, args, reader=args.ngit_cmd == "reconcile")
     except _PassRefused as exc:
@@ -1565,7 +1570,11 @@ def _ngit_command(cfg: dict[str, Any], args, work) -> int:
     if note:
         report.notes.append(note)
     if args.json:
-        print(json.dumps(report.as_dict(), indent=2))
+        # `next` is attached here rather than in `ngit.Report`: the bridge's record is what
+        # happened, and turning it into an instruction is this layer's job.
+        payload = report.as_dict()
+        payload["next"] = advice.pass_next(report)
+        print(json.dumps(payload, indent=2))
     else:
         for line in report.lines():
             print(line)
@@ -2072,8 +2081,16 @@ async def _concord_channels(communities: list[Any]) -> tuple[list[dict[str, Any]
 
 
 def cmd_drops(args) -> int:
-    """Refused messages: what policy dropped, why, and when — the `drops` op's client."""
+    """Refused messages: what policy dropped, why, and when — the `drops` op's client.
+
+    A refusal is final for its frame, so the row is evidence rather than work; `--json` carries
+    a `fix` on every row and one `next` line for the live ones, because the reason decides
+    whether the remedy is configuration (the `route_*` class, which is re-offered), a bound
+    that resets (a rate limit, a bot cap), or nothing at all (an echo).
+    """
     import datetime
+
+    from . import advice
 
     cfg = load_config(args.config)
     _crypto, store, _policy, _plane = build(cfg)
@@ -2084,7 +2101,11 @@ def cmd_drops(args) -> int:
     result = store.drops(plane=args.plane, reason=args.reason, since=since,
                          limit=args.limit, ttl_s=ttl_s)
     if args.json:
-        print(json.dumps(result, indent=2))
+        payload = dict(result)
+        payload["drops"] = [dict(row, fix=advice.drop_fix(str(row.get("reason") or "")))
+                            for row in result["drops"]]
+        payload["next"] = advice.drops_next(result)
+        print(json.dumps(payload, indent=2))
         return 0
     print(f"{result['total']} drop(s): {result['live']} live, {result['expired']} expired"
           f" (ttl {ttl_s // 3600}h)")

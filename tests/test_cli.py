@@ -118,6 +118,35 @@ def test_drops_command_shows_why_and_when_and_filters(tmp_path, capsys):
     assert "rate_limited" not in filtered
 
 
+def test_drops_json_carries_the_remedy_for_each_live_refusal(tmp_path, capsys):
+    """`--json` is what a cron reads, so the reason has to arrive with what to do about it."""
+    import json
+
+    path, _ = make_config(tmp_path)
+    now = int(time.time())
+    peer = "aa" * 32
+    store = Store(tmp_path / "cli.db")
+    for ident, reason, why in (
+        ("r1", "route_key_missing", "the route's key variable is not set"),
+        ("r2", None, "no rule matched"),
+    ):
+        assert store.add(Inbound(
+            id=ident, wrapper_id="w" + ident, sender=peer, kind=14, created_at=now,
+            content=f"refused {ident}", conversation=peer, reply_to=None, plane="nip17",
+            reach="drop", authority="none", rule="defaults", why=why,
+            blocked_reason=reason,
+        ), now=now)
+    store.close()
+
+    assert cli.main(["--config", path, "drops", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["next"].startswith("2 live refusal(s): ")
+    assert "not final" in payload["next"], "a route gap is re-offered, not final"
+    by_reason = {row["reason"]: row for row in payload["drops"]}
+    assert "not final" in by_reason["route_key_missing"]["fix"]
+    assert "add a rule" in by_reason["not_allowlisted"]["fix"]
+
+
 def test_send_publishes_with_the_identity_secret(tmp_path, monkeypatch):
     path, secret = make_config(tmp_path)
     peer = sdk.Keys.generate().public_key().to_hex()
