@@ -3,6 +3,26 @@
 Notes for whoever is driving the checkout — an agent or a person. The gateway's own behaviour is
 in the [README](../README.md); this is about changing it without burning a context window.
 
+## Opening a PR
+
+```sh
+scripts/open_pr.sh start <slug> --card t_xxxxxxxx | --operator
+scripts/open_pr.sh push [<slug>] [--revision] [--check]
+```
+
+`start` adds a worktree under `.worktrees/` on a new `pr/<slug>` branch from `origin/master` —
+never by switching the clone, which the daemon serves — and prints the commit line and the push.
+`push` checks what the merge route will check: a `pr/` branch that is not `master`, a clean tree,
+and a `Card:` trailer on every commit (`git commit --trailer 'Card: operator'`, or the id the hook
+writes from a card worktree's path), then pushes — the push *is* the publish — and reads the
+proposal back with `ngit pr list`. `--check` stops before the push.
+
+Its refusals are the merge route's words, early enough to fix them: exit 1 nothing to propose,
+2 not a proposal branch, 4 the proposal already exists (a second push re-tips it, so it needs
+`--revision` and a fresh verdict), 5 pushed but no proposal read back, 6 a commit carries no
+`Card:` trailer, 7 uncommitted changes. A branch name is a proposal's identity, so a slug is
+unique per proposal: two pushes on one name are folded onto the first root by the bridge.
+
 ## Merging a PR
 
 ```sh
