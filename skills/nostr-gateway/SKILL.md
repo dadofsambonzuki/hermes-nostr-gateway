@@ -11,6 +11,11 @@ goes before the verb (`hng --config <path> doctor`) when the file is not `config
 `$HNG_CONFIG`. Start with `hng doctor --json`; it is the preflight for everything below and
 every failing check names its own fix.
 
+This file is installed, not read from the checkout, so the words here can be older than the
+build you are driving. Ask `hng skill status` (`--json` for the facts; exit 1 when the copy
+differs or is missing a file) and `hng skill install` to write this build's. An edited copy
+needs `--force`, and an install never deletes a file the build no longer ships.
+
 ## Two engines, two kinds of failure
 
 The daemon (`hng serve`) decides **per message**: policy gives one event exactly one reach,

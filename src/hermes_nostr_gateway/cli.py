@@ -2168,14 +2168,23 @@ def cmd_policy_test(args) -> int:
 
 
 def cmd_skill(args) -> int:
-    """The repository's own skill: print it, or install it where Hermes reads skills.
+    """The repository's own skill: print it, install it, or prove the install is this build's.
 
     `--print` is the acceptance path for a clean checkout: the file's text and nothing else,
     so a reader can pipe it. An install is idempotent (a matching file is left alone) and
-    refuses to replace an edited copy without `--force`.
+    refuses to replace an edited copy without `--force`. `status` exits 1 when the installed
+    copy differs from, or is missing files of, this build -- the same question, and the same
+    exit code, as `hng adapter status` for the plugin copy.
     """
     from . import skill
 
+    if getattr(args, "skill_cmd", "install") == "status":
+        state = skill.status(args.profile, installed=getattr(args, "installed", None))
+        if getattr(args, "json", False):
+            print(json.dumps(state.as_dict(), indent=2))
+        else:
+            print("\n".join(state.lines()))
+        return 0 if state.ok else 1
     if getattr(args, "print_", False):
         try:
             sys.stdout.write(skill.content())
@@ -2457,6 +2466,16 @@ def main(argv: list[str] | None = None) -> int:
     p_skill_install.add_argument("--force", action="store_true",
                                  help="replace an existing, different copy")
     p_skill_install.set_defaults(func=cmd_skill)
+    p_skill_status = skill_sub.add_parser(
+        "status", help="is the installed skill this build's? (exit 1 when it is not)")
+    p_skill_status.add_argument("--profile", default=None,
+                                help="compare this Hermes profile's copy instead of the "
+                                     "shared skills tree")
+    p_skill_status.add_argument("--installed", default=None,
+                                help="compare this copy instead of the default location")
+    p_skill_status.add_argument("--json", action="store_true",
+                                help="both trees and every file's hashes, machine-readable")
+    p_skill_status.set_defaults(func=cmd_skill)
 
     p_adapter = sub.add_parser(
         "adapter", help="the live Hermes plugin copy: does it match this build's adapter?")
