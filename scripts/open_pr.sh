@@ -25,7 +25,16 @@
 set -uo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-VENV=${VENV:-$REPO/.venv}
+# The venv lives in the clone, and a worktree has none of its own: ask git where the shared
+# git directory is, because a card worktree is where `push` normally runs.
+common=$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
+  || common=""
+main=${common%/.git}
+if [ -n "$main" ] && [ -x "$main/.venv/bin/python" ]; then
+  VENV=${VENV:-$main/.venv}
+else
+  VENV=${VENV:-$REPO/.venv}
+fi
 PYTHON=${PYTHON:-$VENV/bin/python}
 GUARD="$REPO/scripts/live_checkout_guard.sh"
 export PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}"
