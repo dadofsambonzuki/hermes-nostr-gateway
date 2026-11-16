@@ -49,6 +49,13 @@ CONNECT_TIMEOUT = dt.timedelta(seconds=15)
 #: is re-requested after this pause, rather than waiting for a reconnect event.
 RESUBSCRIBE_DELAY = 5.0
 
+#: How long a subscription must hold before a later auth-required close is read as a new
+#: event rather than a continuation of the refusal streak. Relays that reject the filter
+#: close it within a second of accepting the REQ; a close that arrives long after the REQ
+#: was accepted is the relay expiring the authorisation, and the re-REQ that follows is
+#: the normal cycle, not a refusal of this key.
+AUTH_REFUSAL_WINDOW_S = 30.0
+
 #: How long one REQ may take before the worker treats it as failed and retries. Without
 #: this a wedged subscribe leaves the relay reporting "authenticating" forever.
 REQUEST_TIMEOUT_S = 20.0
@@ -174,6 +181,9 @@ class PoolWorker:
         #: name it instead of reporting "authenticating" for ever.
         self.auth_refusals = 0
         self.auth_refused_at: float | None = None
+        #: When the REQ was last accepted. A close long after it is the relay expiring
+        #: the authorisation, not refusing the filter it just accepted.
+        self.subscribed_at: float | None = None
         self.last_event_at: float | None = None
         self.last_stderr: str | None = None
         self.rate_limited_at: float | None = None
@@ -248,7 +258,17 @@ class PoolWorker:
         backoff escalate; stamping it lets `health` say "refused" rather than
         "authenticating" — which is what a permanent refusal used to look like, because
         every retry produced a fresh challenge and refreshed `auth_at`.
+
+        The count is a *streak*, so it only grows while re-REQs keep failing. A relay
+        that accepted the REQ, held it, and then closed it is either expiring the
+        authorisation or restarting: the retry that follows is the normal cycle, and
+        letting it inherit the streak made a recovered relay report `refused` for ever
+        (only a delivered event cleared the count, and a quiet relay delivers none).
         """
+        if (self.subscribed_at is not None
+                and time.time() - self.subscribed_at > AUTH_REFUSAL_WINDOW_S):
+            self.auth_refusals = 0
+            self.auth_refused_at = None
         self.auth_refusals += 1
         self.auth_refused_at = time.time()
         self.auth_at = None
@@ -399,6 +419,7 @@ class RelayPool:
                           (getattr(output, "failed", None) or {}).items()}
                 if not failed:
                     worker.connected_at = worker.connected_at or time.time()
+                    worker.subscribed_at = time.time()
                     worker.last_error = None
                     worker._resubscribe_delay = 0.0
                     self.subscriptions[worker.subscription_id] = worker

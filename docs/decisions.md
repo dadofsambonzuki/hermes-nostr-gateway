@@ -1566,3 +1566,26 @@ that benefit opt in and the rest are unchanged. The card that asked for this wro
 `planes: concord:`; this repository's config has every Concord setting at the top level
 (`concord.projects`, `concord.solo_max_members`), so the block lives at `concord.threads` and
 `hng doctor` reads `concord` as it always has.
+## A refusal streak ends when the relay accepts us again
+
+**The counter is evidence, not a verdict.** `auth_refusals` exists because a relay that answers
+NIP-42 and closes the REQ anyway is deciding something about the key, and the escalation that
+follows is right for that relay. But it is a *streak*, and it was cleared only by a delivered
+event. A relay that accepts the re-REQ and then holds it — while delivering nothing, because
+nothing is addressed to us — therefore stayed `refused` for ever, and `health` reported
+`auth-required after NIP-42 (100x)` about a subscription that had been up for hours.
+
+**What the wire actually shows, on auth.nostr1.com.** It closes the unauthenticated REQ
+(`auth-required: you must auth`), accepts our AUTH (`["OK", id, true, ""]`), and serves the
+re-REQ. Measured rather than inferred: the same handshake succeeds with a throwaway key, so the
+refusal was never about our npub, and all four filters the daemon sends come back `EOSE` under
+an authenticated session. What the relay does do is expire the authorisation later, and close
+again — tens of minutes after the subscribe, not a fraction of a second — so the re-REQ that
+follows is the normal cycle.
+
+**So the streak resets on a subscription that held.** `subscribed_at` is stamped when the REQ is
+accepted, and a close more than `AUTH_REFUSAL_WINDOW_S` later starts a new streak at one. A close
+inside that window is still the same refusal and still escalates the backoff, which is what the
+0.2 s-storm fix depends on: a relay that accepts and immediately closes must not be re-REQed for
+ever. The distinction is the age of the subscription, not the wording of the CLOSED, because
+both relays word it identically.

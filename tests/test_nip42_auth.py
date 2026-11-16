@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any, Callable
 
 import nostr_sdk as sdk
@@ -29,6 +30,7 @@ from hermes_nostr_gateway import sdkloop
 from hermes_nostr_gateway.fetch import fetch_first_blocking
 from hermes_nostr_gateway.gateway import Gateway
 from hermes_nostr_gateway.pool import (
+    AUTH_REFUSAL_WINDOW_S,
     RESUBSCRIBE_DELAY,
     PoolWorker,
     RelayPool,
@@ -328,6 +330,39 @@ def test_the_streak_backoff_is_capped_at_five_minutes():
     worker.auth_refusals = 20
 
     assert resubscribe_delay(worker) == 300.0
+
+
+def test_a_close_after_the_subscription_held_starts_a_new_streak():
+    """auth.nostr1.com accepts the REQ, expiring the auth later, and closes it.
+
+    The re-REQ that follows is the normal cycle, not a refusal of this key. Letting it
+    inherit the streak is what made a recovered relay report `refused` for ever: only a
+    delivered event ever cleared the count, and a quiet relay delivers none.
+    """
+    pool = RelayPool(sdk.Keys.generate().secret_key().to_hex())
+    worker = PoolWorker(pool, "wss://relay.example", ME, kinds=(1059,), p_tag=ME)
+    worker.auth_refusals = 5
+    worker.auth_refused_at = time.time() - 900
+    worker.subscribed_at = time.time() - AUTH_REFUSAL_WINDOW_S - 1
+
+    worker.note_auth_refusal(AUTH_CLOSED)
+
+    assert worker.auth_refusals == 1, "a held subscription's close is not a refusal streak"
+    assert resubscribe_delay(worker) == pytest.approx(RESUBSCRIBE_DELAY), (
+        "the retry after a held subscription must not inherit the old backoff")
+
+
+def test_a_close_immediately_after_the_subscribe_keeps_the_streak():
+    """The relay accepts the REQ and then closes it: the same refusal, so the streak grows."""
+    pool = RelayPool(sdk.Keys.generate().secret_key().to_hex())
+    worker = PoolWorker(pool, "wss://relay.example", ME, kinds=(1059,), p_tag=ME)
+    worker.subscribed_at = time.time()
+    worker.auth_refusals = 2
+
+    worker.note_auth_refusal(AUTH_CLOSED)
+
+    assert worker.auth_refusals == 3
+    assert resubscribe_delay(worker) == pytest.approx(RESUBSCRIBE_DELAY * 2)
 
 
 async def test_a_closed_after_auth_is_counted_named_and_rescheduled():
