@@ -324,8 +324,9 @@ A scheduled send may also address any conversation that has written to the adapt
 is **kept on disk** (`$HERMES_HOME/state/nostr-adapter-peers.json`, or `NOSTR_PEERS_FILE`): a
 refusal is decided once and not retried, so a memory-only set meant a cron report to a channel
 nobody had posted in since the last restart was dropped with the job still reporting `ok`. Entries
-expire after 30 days and the file is capped at the newest 500, so the rule stays "this wrote to
-us", not "this may always be addressed".
+older than 30 days are dropped when the file is loaded, and the file keeps the newest 500 — on a
+long-running daemon a destination stays addressable until the next restart, so the rule stays
+"this wrote to us", not "this may always be addressed".
 
 The work half queues onto a **kanban board**, so the install is not finished until Hermes has the
 plugin that renders it. `plugins.enabled` in `~/.hermes/config.yaml` must include `kanban`; a

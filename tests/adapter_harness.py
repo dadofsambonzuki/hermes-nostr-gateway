@@ -137,15 +137,53 @@ class ApprovalPrompt:
         return [choice for _label, choice, _style in self.actions]
 
 
+class Platform:
+    """Stand-in for Hermes' ``Platform`` enum: the name this adapter serves.
+
+    The real value is an enum member and the adapter only stores it on the events it builds,
+    so a name that compares and prints as ``nostr`` is the whole contract a test needs.
+    """
+
+    def __init__(self, value: str = "") -> None:
+        self.value = value
+
+    def __str__(self) -> str:
+        return self.value
+
+    def __repr__(self) -> str:
+        return f"Platform({self.value!r})"
+
+    def __eq__(self, other: object) -> bool:
+        return str(self) == str(other)
+
+    def __hash__(self) -> int:
+        return hash(self.value)
+
+
+class BasePlatformAdapter:
+    """Hermes' adapter base, in the shape ``NostrGatewayAdapter.__init__`` uses.
+
+    The real base keeps the config and the platform and starts no work; the adapter calls
+    ``super().__init__(config, Platform(...))`` and owns everything else itself. Accepting
+    those two arguments is what lets a test build the *real* adapter -- including its
+    ``__init__`` wiring -- instead of hand-wiring one with ``object.__new__``.
+    """
+
+    def __init__(self, config: object = None, platform: object = None) -> None:
+        self.config = config
+        self.platform = platform
+
+
 def load_adapter(name: str = "nostr_adapter"):
     """Import the plugin module against the stubs and return it.
 
     *name* keeps each test module's copy distinct in ``sys.modules``.
     """
     _stub("gateway")
-    _stub("gateway.config", Platform=object, PlatformConfig=object)
+    _stub("gateway.config", Platform=Platform, PlatformConfig=object)
     _stub("gateway.platforms")
-    _stub("gateway.platforms.base", BasePlatformAdapter=object, SendResult=SendResult,
+    _stub("gateway.platforms.base", BasePlatformAdapter=BasePlatformAdapter,
+          SendResult=SendResult,
           SessionSource=Kw, CachedMedia=CachedMedia,
           cache_media_bytes_async=cache_media_bytes_async,
           validate_inbound_media_size=validate_inbound_media_size)

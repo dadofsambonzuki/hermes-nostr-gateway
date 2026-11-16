@@ -58,6 +58,30 @@ def test_an_adapter_addresses_a_room_restored_from_disk(path):
     assert inst._may_address(ROOM) is True
 
 
+class _Config:
+    """The platform config the adapter reads. Only ``extra`` matters to these paths."""
+
+    extra: dict = {}
+
+
+def test_a_booted_adapter_reads_the_peer_file(path, monkeypatch):
+    """The wiring itself: ``__init__`` seeds ``_peers`` from the file on disk.
+
+    The tests above hand-wire ``_peer_memory``/``_peers`` onto ``object.__new__`` instances,
+    so none of them executes the seeding line and a booted adapter that never read the file
+    would still pass them. This one builds the real adapter, which is the half of the fix a
+    restart actually exercises.
+    """
+    memory(path).add(ROOM)  # what the previous process left behind
+    monkeypatch.setenv("NOSTR_PEERS_FILE", str(path))
+
+    inst = adapter.NostrGatewayAdapter(_Config())
+
+    assert inst._peers == {ROOM}
+    assert inst._may_address(ROOM) is True
+    assert inst._may_address(PEER) is False
+
+
 def test_a_destination_that_never_wrote_is_still_refused(path):
     memory(path).add(PEER)
 

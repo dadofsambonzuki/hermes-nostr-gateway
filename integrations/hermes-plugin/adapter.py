@@ -371,9 +371,13 @@ PEERS_LIMIT = 500
 def peers_state_path(config: Any) -> Path:
     """The file that keeps `_may_address`'s peer set across a restart.
 
-    The profile-scoped read comes first (a multiplexed profile must not inherit a sibling's
-    file), then the platform's `extra`, then `os.environ` — a plain path, not a secret, and
-    the fallback is what lets a test or a one-shot point it somewhere writable.
+    The profile-scoped read comes first, then the platform's `extra`, then `os.environ` — a
+    plain path, not a secret, and the fallback is what lets a test or a one-shot point it
+    somewhere writable. With none of them set the file is one per `HERMES_HOME`, which is the
+    scope the rule already has: `_peers` is a single set on the adapter and a frame routed to
+    another profile is remembered in the same one, so a shared file preserves that set across
+    a restart rather than inventing a narrower rule the process does not apply. A multiplexed
+    profile that wants its own file sets `NOSTR_PEERS_FILE` in its profile environment.
     """
     raw = (env_setting(PEERS_FILE_ENV)
            or str(_extra(config).get("peers_file") or "")
@@ -396,9 +400,12 @@ class PeerMemory:
 
     The file is a JSON object of ``chat id -> last seen (unix seconds)``. It is pruned on
     load (age and size) and written atomically at mode 0600, so a reader never sees a
-    half-written map and another account cannot enumerate who talks to this agent. A
-    corrupt, unreadable or absent file reads as empty and logs one warning: a bad state
-    file must not stop the adapter from starting, and must never be read as permission.
+    half-written map and another account cannot enumerate who talks to this agent. Age is
+    judged only when the file is loaded: a long-lived process keeps addressing a peer it has
+    heard from, which is the rule it has always had, and the size cap is re-applied on each
+    write so the file itself stays bounded. A corrupt, unreadable or absent file reads as
+    empty and logs one warning: a bad state file must not stop the adapter from starting, and
+    must never be read as permission.
     """
 
     def __init__(self, path: Path, *, ttl_s: int = PEERS_TTL_S, limit: int = PEERS_LIMIT,
