@@ -158,6 +158,8 @@ def test_an_unreadable_state_file_reads_as_empty(path, caplog):
     path.write_text(json.dumps({"version": 1, "peers": {ROOM: 1.0}}))
     os.chmod(path, 0o000)
     try:
+        if os.access(path, os.R_OK):  # root opens a 000 file regardless; nothing to prove here
+            pytest.skip("this process can read a 000 file, so the read cannot fail")
         with caplog.at_level(logging.WARNING):
             restored = memory(path)
     finally:
@@ -183,6 +185,8 @@ def test_a_read_only_state_directory_does_not_break_sending(path, caplog):
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o500)
     try:
+        if os.access(path.parent, os.W_OK):  # root writes into a 0o500 directory regardless
+            pytest.skip("this process can write into a read-only directory, so the write cannot fail")
         restored = memory(path)
         with caplog.at_level(logging.WARNING):
             assert restored.add(PEER) is True
