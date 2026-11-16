@@ -26,6 +26,19 @@ _BASELINE = (sdkloop.current(), sdkloop._HOME)
 
 
 @pytest.fixture(autouse=True)
+def _peer_memory_isolation(tmp_path, monkeypatch):
+    """Keep the adapter's durable peer set out of this box's live state file.
+
+    ``PeerMemory`` writes ``$HERMES_HOME/state/nostr-adapter-peers.json`` by default, and
+    the adapter tests deliver frames from fake senders — without this, a test run would
+    teach the live send guard that ``peer`` is an addressable destination. The environment
+    fallback is the route a test can reach: inside Hermes the profile-scoped read answers
+    first, and outside it (this suite) the adapter falls back to ``os.environ``.
+    """
+    monkeypatch.setenv("NOSTR_PEERS_FILE", str(tmp_path / "nostr-adapter-peers.json"))
+
+
+@pytest.fixture(autouse=True)
 def sdkloop_binding():
     """Own uniffi's process-global loop between tests: snapshot it, then put it back.
 

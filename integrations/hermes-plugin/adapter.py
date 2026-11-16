@@ -356,6 +356,134 @@ def _short(pubkey: str) -> str:
     return f"{pubkey[:12]}…" if pubkey else "nostr"
 
 
+# -- peer memory -------------------------------------------------------------
+
+#: Where the adapter records destinations that have written to it. A non-secret path, so an
+#: operator may set it in the profile environment as well as in the platform's `extra`.
+PEERS_FILE_ENV = "NOSTR_PEERS_FILE"
+#: A permitted destination expires: the rule is "this wrote to us", not "this may always be
+#: addressed". A month is long enough for a room that posts weekly, short enough that a room
+#: this bot has not heard from in a month is re-earned by speaking in it.
+PEERS_TTL_S = 30 * 24 * 60 * 60
+PEERS_LIMIT = 500
+
+
+def peers_state_path(config: Any) -> Path:
+    """The file that keeps `_may_address`'s peer set across a restart.
+
+    The profile-scoped read comes first (a multiplexed profile must not inherit a sibling's
+    file), then the platform's `extra`, then `os.environ` — a plain path, not a secret, and
+    the fallback is what lets a test or a one-shot point it somewhere writable.
+    """
+    raw = (env_setting(PEERS_FILE_ENV)
+           or str(_extra(config).get("peers_file") or "")
+           or os.environ.get(PEERS_FILE_ENV, "")).strip()
+    if raw:
+        return Path(raw).expanduser()
+    home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+    return Path(home) / "state" / "nostr-adapter-peers.json"
+
+
+class PeerMemory:
+    """Destinations that have written to this adapter, durable across restarts.
+
+    `_may_address` allows the home chat, a nominated control chat, and a peer that has
+    written here. That last set used to live only in memory, so after a restart it was
+    empty: a scheduled report addressed to a Concord room (whose id therefore could not be
+    the home chat) was refused until a human posted in that room again — silently, because
+    a refusal is reported as "decided, do not retry". Persisting keeps the same rule and
+    removes the restart-shaped hole.
+
+    The file is a JSON object of ``chat id -> last seen (unix seconds)``. It is pruned on
+    load (age and size) and written atomically at mode 0600, so a reader never sees a
+    half-written map and another account cannot enumerate who talks to this agent. A
+    corrupt, unreadable or absent file reads as empty and logs one warning: a bad state
+    file must not stop the adapter from starting, and must never be read as permission.
+    """
+
+    def __init__(self, path: Path, *, ttl_s: int = PEERS_TTL_S, limit: int = PEERS_LIMIT,
+                 clock: Callable[[], float] = time.time) -> None:
+        self._path = Path(path)
+        self._ttl_s = max(0, int(ttl_s))
+        self._limit = max(1, int(limit))
+        self._clock = clock
+        self._peers = self._read()
+
+    def _read(self) -> dict[str, float]:
+        try:
+            raw = self._path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        except OSError as exc:  # unreadable: keep running with what memory we have
+            logger.warning("peer memory unreadable at %s: %s", self._path, exc)
+            return {}
+        try:
+            payload = json.loads(raw)
+        except (ValueError, TypeError):
+            logger.warning("peer memory at %s is not JSON; starting empty", self._path)
+            return {}
+        peers = payload.get("peers") if isinstance(payload, dict) else None
+        if not isinstance(peers, dict):
+            logger.warning("peer memory at %s has no peers map; starting empty", self._path)
+            return {}
+        now = self._clock()
+        kept: dict[str, float] = {}
+        for key, seen in peers.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            try:
+                stamp = float(seen)
+            except (TypeError, ValueError):
+                continue
+            if self._ttl_s and now - stamp > self._ttl_s:
+                continue
+            kept[key.strip().lower()] = stamp
+        return self._newest(kept)
+
+    def _newest(self, peers: dict[str, float]) -> dict[str, float]:
+        ordered = sorted(peers.items(), key=lambda item: item[1], reverse=True)
+        return dict(ordered[: self._limit])
+
+    def __contains__(self, value: object) -> bool:
+        return str(value or "").strip().lower() in self._peers
+
+    def __len__(self) -> int:
+        return len(self._peers)
+
+    def values(self) -> set[str]:
+        return set(self._peers)
+
+    def add(self, value: str) -> bool:
+        """Remember one destination. Returns True when it was new (and therefore written)."""
+        key = (value or "").strip().lower()
+        if not key:
+            return False
+        if key in self._peers:
+            return False
+        self._peers[key] = self._clock()
+        self._write()
+        return True
+
+    def _write(self) -> None:
+        payload = {"version": 1, "peers": self._newest(self._peers)}
+        tmp = self._path.with_name(f"{self._path.name}.{os.getpid()}.tmp")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, separators=(",", ":"), sort_keys=True)
+            os.replace(tmp, self._path)
+        except OSError as exc:
+            # A read-only state directory must not break sending: this process still has the
+            # in-memory set, and the next restart re-learns from whoever writes in.
+            logger.warning("could not persist peer memory at %s: %s", self._path, exc)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+
 # Hermes raises `RuntimeStoreError` for verdicts *and* for conditions, and only a verdict is
 # about the frame. A condition (`storage_unavailable`, `session_busy`, `runtime_draining`,
 # `worker_not_live`, ...) means the daemon could not answer yet: the same frame may well run
@@ -931,7 +1059,10 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         # Destinations this adapter has actually heard from. A reply may go to one of
         # these (or the configured home channel) and nowhere else: a notice that falls
         # back to "whatever peer Hermes last spoke to" is how a two-agent echo loop starts.
-        self._peers: set[str] = set()
+        # Seeded from disk, because a restart used to empty it and a scheduled report to a
+        # channel nobody had posted in since the boot was then refused — silently.
+        self._peer_memory = PeerMemory(peers_state_path(config))
+        self._peers: set[str] = self._peer_memory.values()
         # Ids already handed to the agent. A replayed frame (ack failed, or the gateway
         # restarted) must be acknowledged again, never answered twice — the gateway's
         # replay window is a safety net, and this is the consumer's half of at-least-once.
@@ -1010,6 +1141,20 @@ class NostrGatewayAdapter(BasePlatformAdapter):
             return False
         return (target == self._home_chat() or target == self._control_chat()
                 or target in self._peers)
+
+    def _remember_peer(self, value: str) -> None:
+        """Record a destination that has written here, on disk as well as in memory.
+
+        `_peers` is the rule; the file is what carries it across a restart. Written only
+        for a new destination, so an inbound burst from a known peer touches no disk.
+        """
+        key = (value or "").strip().lower()
+        if not key or key in self._peers:
+            return
+        self._peers.add(key)
+        memory = getattr(self, "_peer_memory", None)
+        if memory is not None:
+            memory.add(key)
 
     def _dedupe(self) -> DeliveryDedupe:
         """This process' replay memory (an adapter built by __new__ in a test has none yet)."""
@@ -1741,9 +1886,9 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         sender = frame.get("sender") or ""
         conversation = frame.get("conversation") or sender
         if sender:
-            self._peers.add(sender.lower())
+            self._remember_peer(sender)
         if conversation:
-            self._peers.add(str(conversation).lower())
+            self._remember_peer(conversation)
         if message_id:
             # The recovery re-ask names the same kind the policy matched here; after a
             # restart the map is empty and the daemon falls back to the plane's default.

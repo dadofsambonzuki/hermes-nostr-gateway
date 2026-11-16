@@ -320,6 +320,13 @@ job with `deliver=nostr` reach the daemon from any shell. The daemon still owns 
 relays and policy; the sender carries no second allowlist, is text-only, and drops Hermes'
 control notices exactly as the live adapter does. `NOSTR_HOME_CHANNEL` is the cron home target.
 
+A scheduled send may also address any conversation that has written to the adapter, and that set
+is **kept on disk** (`$HERMES_HOME/state/nostr-adapter-peers.json`, or `NOSTR_PEERS_FILE`): a
+refusal is decided once and not retried, so a memory-only set meant a cron report to a channel
+nobody had posted in since the last restart was dropped with the job still reporting `ok`. Entries
+expire after 30 days and the file is capped at the newest 500, so the rule stays "this wrote to
+us", not "this may always be addressed".
+
 The work half queues onto a **kanban board**, so the install is not finished until Hermes has the
 plugin that renders it. `plugins.enabled` in `~/.hermes/config.yaml` must include `kanban`; a
 `hermes` install without it queues work nobody can see — the cards exist, the bridge behaves, and

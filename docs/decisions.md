@@ -1610,3 +1610,15 @@ its own merge route, and a deployment that did name a second reviewer silently d
 role's key — publishing verdicts it could never read back, so the card it opened could never
 close. Inheritance makes the default the person who already holds the authority; the explicit
 list exists for the key that does not.
+**A refusal is decided once, so the peer set is durable.** `_may_address()` allows the home
+chat, a control chat, and a conversation that has written to the adapter — and that third set
+was in memory only. A refusal is reported as "decided, do not retry" (a retry loop is what the
+rule exists to stop), so after every restart the set was empty and a scheduled report to a
+Concord room was dropped whole: the job reported `ok`, the ledger row said `delivered=False`,
+and nothing arrived until a human happened to post in that room. The rule is unchanged — only
+a destination that has written may be addressed — but it now survives the restart that used to
+erase it: a small JSON file under `$HERMES_HOME/state/` (overridable with `NOSTR_PEERS_FILE`),
+pruned on load to 30 days and the newest 500 entries, written atomically at mode 0600 and only
+when a *new* destination appears. A corrupt or unreadable file starts empty and logs one
+warning: a bad state file must never be read as permission. Naming the room as home covers one
+destination; this covers every other room the bot talks in.
