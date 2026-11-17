@@ -378,7 +378,7 @@ class ConcordPlane:
         # The policy reads the words, not a leading `/queue`/`/steer`: see addressing.py.
         _, words = addressing.split(text)
         decision = policy.decide(sender=sender, kind=9, mention=mention_flag, dm=False,
-                                 event_id=rumor.get("id"), text=words)
+                                 event_id=rumor.get("id"), text=words, plane="concord")
         if decision.duplicate:
             return None
         mode, content = addressing.resolve(text, decision)
@@ -455,7 +455,7 @@ class ConcordPlane:
             conversation=stream.chat_id,
             created_at=int(rumor.get("created_at") or 0),
             authority=policy.authority_for(sender=sender, kind=9, mention=addressing,
-                                           dm=False),
+                                           dm=False, plane="concord"),
             why=note,
         )
 

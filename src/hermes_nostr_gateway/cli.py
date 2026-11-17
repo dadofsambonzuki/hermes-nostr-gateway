@@ -221,6 +221,28 @@ def normalise_groups(cfg: dict[str, Any]) -> dict[str, Any]:
     return {name: [_decode_npub(m) if str(m).startswith("npub") else m for m in members]
             for name, members in groups.items()}
 
+
+def normalise_deny(cfg: dict[str, Any]) -> list[str]:
+    """The deny list in the same form as `groups`: npubs in config, hex in events.
+
+    A deny entry is a pubkey, not a group name, so it is a flat list. One that cannot be
+    decoded is kept as written: a bad entry then refuses nothing rather than stopping the
+    gateway from starting, and `hng doctor` is where a malformed key belongs.
+    """
+    denied: list[str] = []
+    for member in cfg.get("deny") or []:
+        text = str(member or "").strip()
+        if not text:
+            continue
+        if text.startswith("npub"):
+            try:
+                text = _decode_npub(text)
+            except Exception:  # noqa: BLE001 - keep the literal; it matches no event
+                pass
+        denied.append(text.lower())
+    return denied
+
+
 def build(cfg: dict[str, Any]) -> tuple[SdkCrypto, Store, Policy, Nip17Plane]:
     crypto = SdkCrypto(secret_from(cfg))
     store_path = Path(os.path.expanduser(cfg.get("store", "gateway.db")))
@@ -229,9 +251,9 @@ def build(cfg: dict[str, Any]) -> tuple[SdkCrypto, Store, Policy, Nip17Plane]:
     # The CLI reads bot flags from the store but never fetches one: a one-shot command
     # should not spend a child process on a profile, and the daemon owns discovery.
     policy = Policy(
-        {"groups": normalise_groups(cfg), "policies": cfg.get("policies"),
-         "defaults": cfg.get("defaults"), "rate_limit": cfg.get("rate_limit"),
-         "bots": cfg.get("bots")},
+        {"groups": normalise_groups(cfg), "deny": normalise_deny(cfg),
+         "policies": cfg.get("policies"), "defaults": cfg.get("defaults"),
+         "rate_limit": cfg.get("rate_limit"), "bots": cfg.get("bots")},
         bot_lookup=BotRegistry(store).is_bot,
         echo_lookup=lambda peer, since: [row["content"] or ""
                                          for row in store.recent_outbound(peer, since)],
@@ -2150,16 +2172,16 @@ def cmd_policy_test(args) -> int:
                   identity="policy-test")
     try:
         policy = Policy(
-            {"groups": normalise_groups(cfg), "policies": cfg.get("policies"),
-             "defaults": cfg.get("defaults"), "rate_limit": cfg.get("rate_limit"),
-             "bots": cfg.get("bots")},
+            {"groups": normalise_groups(cfg), "deny": normalise_deny(cfg),
+             "policies": cfg.get("policies"), "defaults": cfg.get("defaults"),
+             "rate_limit": cfg.get("rate_limit"), "bots": cfg.get("bots")},
             bot_lookup=(lambda _sender: True) if args.bot else None,
             echo_lookup=lambda peer, since: [row["content"] or ""
                                              for row in store.recent_outbound(peer, since)],
         )
         d = policy.decide(sender=to_hex(args.sender), kind=args.kind,
                           mention=args.mention, dm=args.dm, event_id=args.event_id,
-                          text=args.text)
+                          text=args.text, plane=args.plane)
     finally:
         store.close()
     print(json.dumps(d.to_frame(), indent=2))
@@ -2702,6 +2724,9 @@ def main(argv: list[str] | None = None) -> int:
                           help="message text, so the echo rule can be exercised")
     p_policy.add_argument("--bot", action="store_true",
                           help="judge the sender as a bot peer (kind-0 bot: true)")
+    p_policy.add_argument("--plane", default="",
+                          help="the plane the event would arrive on: nip17, nip01, nip04, "
+                               "concord or marmot (rules scoped to a plane need it)")
     p_policy.set_defaults(func=cmd_policy_test)
 
     args = parser.parse_args(argv)

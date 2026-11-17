@@ -447,7 +447,7 @@ class Gateway:
     def __init__(self, cfg: dict[str, Any], *, socket_path: str | Path | None = None,
                  peer_resolver: InboxResolver | None = None,
                  config_path: str | Path | None = None):
-        from .cli import normalise_groups, secret_from
+        from .cli import normalise_deny, normalise_groups, secret_from
 
         self.cfg = cfg
         # Before anything is opened: a routing block that cannot be honoured would send a turn
@@ -502,6 +502,7 @@ class Gateway:
         groups = normalise_groups(cfg)
         self.policy = Policy({
             "groups": groups,
+            "deny": normalise_deny(cfg),
             "policies": cfg.get("policies"),
             "defaults": cfg.get("defaults"),
             "rate_limit": cfg.get("rate_limit"),
@@ -1710,7 +1711,8 @@ class Gateway:
         # wrapper their app picked to say "next, not now" (addressing.py).
         _, words = addressing.split(text)
         decision = self.policy.decide(sender=sender, kind=4, dm=True,
-                                      event_id=str(event.get("id") or ""), text=words)
+                                      event_id=str(event.get("id") or ""), text=words,
+                                      plane="nip04")
         if decision.duplicate:
             return None
         mode, content = addressing.resolve(text, decision)
@@ -2334,7 +2336,7 @@ class Gateway:
                         "why": f"{target[:32]}... is not a channel this daemon watches"}
             _, stream = found
             authority = self.policy.authority_for(sender=sender, kind=kind or 9,
-                                                  mention=True, dm=False)
+                                                  mention=True, dm=False, plane="concord")
             return {"type": "authorized", "authorized": authority == "instructions",
                     "authority": authority, "why": f"addressed in {stream.label}"}
         authority = self.policy.authority_for(sender=sender, kind=kind or 14, dm=True)

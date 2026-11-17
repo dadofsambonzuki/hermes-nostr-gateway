@@ -210,6 +210,13 @@ groups:
   team: []
   peer: ["npub1examplepeernpub000000000000000000000000000000000000000000000"]
 
+# Durable deny list. A key here is refused before any rule is consulted, on every plane
+# and at every kind, with `blocked_reason: denied` — so it stays refused even if a later
+# edit adds it to a group or a wildcard rule would otherwise admit it. Entries are npubs
+# or 64-hex event keys, one per line:
+deny: []
+#   - npub1exampleblockedkey00000000000000000000000000000000000000000
+
 policies:
   # First, because rules are ordered and first match wins: `group: any` below matches a
   # stranger too, so the refusal has to stand above it. Unauthorised senders are refused
@@ -234,9 +241,12 @@ policies:
     match: {group: peer, kinds: [14, 1059], dm: true}
     reach: immediate
     authority: instructions
-  # Marmot application messages are inner kind 9; a group is not a DM, so match on kind.
+  # Marmot application messages are inner kind 9. Every line in a group the agent is in
+  # is addressed to the group, so an allowlisted sender is heard without a mention — the
+  # same sender allowlist a DM uses. `plane: marmot` keeps this from also admitting a
+  # family member's every line in a Concord room; those stay on `channel-mentions` below.
   - name: family-marmot
-    match: {group: family, kinds: [9]}
+    match: {group: family, kinds: [9], plane: marmot}
     reach: immediate
     authority: instructions
   # A mention from somebody already in a named group. `group: any` is safe only because

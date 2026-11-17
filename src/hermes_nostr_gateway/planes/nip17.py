@@ -82,7 +82,7 @@ class Nip17Plane:
 
         decision = self.policy.decide(sender=sender, kind=kind, dm=True,
                                       event_id=rumor.get("id"),
-                                      text=words)
+                                      text=words, plane="nip17")
         # What the sender asked of the message — hold it, steer with it, or nothing — is the
         # policy's to grant (`authority: instructions` *and* `reach: immediate`) and is
         # stripped here, before the row and the frame exist, so neither re-parses text.

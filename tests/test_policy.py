@@ -81,6 +81,53 @@ def test_group_of_is_unknown_when_not_listed(policy):
     assert policy.group_of(FAM) == "family"
 
 
+def test_a_denied_sender_is_refused_even_when_a_group_would_admit_them(clock):
+    """The deny list is independent of the allowlist, not another group in it.
+
+    A key an operator has blocked must stay refused if it is later added to `family`
+    (by mistake or by a social-engineering attempt), so the check runs before the rules
+    and names its own reason.
+    """
+    cfg = {
+        "groups": {"family": [FAM]},
+        "deny": [FAM],
+        "policies": [{"name": "family-all", "match": {"group": "family"},
+                      "reach": "immediate", "authority": "instructions"}],
+        "defaults": {"reach": "drop", "authority": "none"},
+    }
+    p = Policy(cfg, clock=clock)
+    d = p.decide(sender=FAM, kind=14, dm=True)
+    assert (d.reach, d.authority, d.rule) == ("drop", "none", "deny")
+    assert d.blocked_reason == "denied"
+    assert p.authority_for(sender=FAM, kind=14, dm=True) == "none"
+
+
+def test_a_plane_scoped_rule_does_not_leak_to_another_plane(clock):
+    """A Marmot group message may skip the mention requirement; a Concord channel may not.
+
+    Both arrive as kind 9, so the plane is the only dimension that can tell them apart.
+    """
+    cfg = {
+        "groups": {"family": [FAM]},
+        "policies": [
+            {"name": "strangers", "match": {"group": "unknown"},
+             "reach": "drop", "authority": "none"},
+            {"name": "family-marmot",
+             "match": {"group": "family", "kinds": [9], "plane": "marmot"},
+             "reach": "immediate", "authority": "instructions"},
+        ],
+        "defaults": {"reach": "drop", "authority": "none"},
+    }
+    p = Policy(cfg, clock=clock)
+    marmot = p.decide(sender=FAM, kind=9, plane="marmot")
+    assert (marmot.reach, marmot.authority, marmot.rule) == (
+        "immediate", "instructions", "family-marmot")
+    concord = p.decide(sender=FAM, kind=9, plane="concord")
+    assert (concord.reach, concord.rule) == ("drop", "defaults")
+    stranger = p.decide(sender=STRANGER, kind=9, plane="marmot")
+    assert (stranger.reach, stranger.rule) == ("drop", "strangers")
+
+
 def test_quota_exceeded_drops_rather_than_floods(clock):
     cfg = {"groups": {"loud": ["npub1loud"]},
            "policies": [{"name": "loud", "match": {"group": "loud"}, "reach": "immediate",

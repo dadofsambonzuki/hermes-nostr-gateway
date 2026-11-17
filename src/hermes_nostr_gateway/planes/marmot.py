@@ -406,6 +406,7 @@ class MarmotPlane:
             dm=bool(self._direct.get(group)),
             event_id=message_id,
             text=words,
+            plane="marmot",
         )
         if decision.duplicate:
             return None

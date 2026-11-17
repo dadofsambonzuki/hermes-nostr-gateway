@@ -95,7 +95,7 @@ class Nip01Plane:
         _, words = addressing.split(text)
         decision = self.policy.decide(
             sender=sender, kind=event["kind"], mention=reason == "mention", event_id=event_id,
-            text=words,
+            text=words, plane="nip01",
         )
         if decision.duplicate:
             return None

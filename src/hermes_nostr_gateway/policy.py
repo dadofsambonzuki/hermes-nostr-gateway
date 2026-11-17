@@ -174,9 +174,17 @@ class _Rule:
     interval_s: int | None
     authority: str
     limit: int | None = None
+    #: The transport a rule is scoped to (`nip17`, `nip01`, `nip04`, `concord`,
+    #: `marmot`), or None for every plane. Without this, a kind 9 rule cannot tell a
+    #: Marmot group (where every line is addressed to the group) from a Concord channel
+    #: (where only a mention or a solo room is), and one widening loosens the other.
+    plane: str | None = None
     _hits: deque[float] = field(default_factory=deque)
 
-    def matches(self, *, group: str, kind: int, mention: bool, dm: bool) -> bool:
+    def matches(self, *, group: str, kind: int, mention: bool, dm: bool,
+                plane: str = "") -> bool:
+        if self.plane is not None and self.plane != plane:
+            return False
         if self.group != "any" and self.group != group:
             return False
         if self.kinds is not None and kind not in self.kinds:
@@ -210,6 +218,12 @@ class Policy:
         }
         if "any" in self.groups:
             raise ValueError("'any' is a built-in group and cannot be defined")
+        # A deny list is not a group: it is checked before every rule, so a key on it is
+        # refused even if a group or a wildcard rule below would otherwise admit it. That
+        # independence is the point — an allowlist entry added by mistake (or by a social
+        # engineering attempt) must not quietly re-admit a key an operator has blocked.
+        self.deny: set[str] = {str(member).strip().lower()
+                               for member in (config.get("deny") or []) if str(member).strip()}
         self._rules: list[_Rule] = []
         for i, raw in enumerate(config.get("policies") or []):
             match = raw.get("match") or {}
@@ -237,6 +251,8 @@ class Policy:
                     interval_s=interval,
                     authority=authority,
                     limit=raw.get("limit"),
+                    plane=(str(match["plane"]).strip().lower()
+                           if match.get("plane") is not None else None),
                 )
             )
         defaults = config.get("defaults") or {}
@@ -283,16 +299,21 @@ class Policy:
             return sorted(named)[0]
         return "unknown"
 
-    def _match(self, *, group: str, kind: int, mention: bool, dm: bool) -> "_Rule | None":
+    def _match(self, *, group: str, kind: int, mention: bool, dm: bool,
+               plane: str = "") -> "_Rule | None":
         """The first rule matching this event, or None when only `defaults` apply."""
         return next(
             (rule for rule in self._rules
-             if rule.matches(group=group, kind=kind, mention=mention, dm=dm)),
+             if rule.matches(group=group, kind=kind, mention=mention, dm=dm, plane=plane)),
             None,
         )
 
+    def is_denied(self, sender: str) -> bool:
+        """Whether *sender* is on the deny list, regardless of any group membership."""
+        return str(sender or "").strip().lower() in self.deny
+
     def authority_for(self, *, sender: str, kind: int, mention: bool = False,
-                      dm: bool = False) -> str:
+                      dm: bool = False, plane: str = "") -> str:
         """What *sender* may do with an event of this kind here: `instructions` or `none`.
 
         A reaction never reaches the agent as a message, but it can answer a gate, and that
@@ -301,7 +322,10 @@ class Policy:
         per-sender bucket decide whether something is shown, not whether its author may
         instruct, and a read-only probe must not spend a delivery's allowance to ask.
         """
-        rule = self._match(group=self.group_of(sender), kind=kind, mention=mention, dm=dm)
+        if self.is_denied(sender):
+            return "none"
+        rule = self._match(group=self.group_of(sender), kind=kind, mention=mention,
+                           dm=dm, plane=plane)
         return rule.authority if rule is not None else self.default.authority
 
     # -- decision -------------------------------------------------------
@@ -314,11 +338,26 @@ class Policy:
         dm: bool = False,
         event_id: str | None = None,
         text: str | None = None,
+        plane: str = "",
     ) -> Decision:
+        # The deny list is the first word, not a rule in the ordered list: a key an
+        # operator has blocked is refused on every plane, at every kind, whether or not
+        # some group or wildcard rule would admit it. `denied` is its own reason so
+        # `hng drops --reason denied` can tell a deliberate block from an unknown key.
+        if self.is_denied(sender):
+            return Decision(
+                reach="drop",
+                interval_s=None,
+                authority="none",
+                rule="deny",
+                why="sender is on the deny list",
+                blocked_reason="denied",
+            )
         now = self._clock()
         group = self.group_of(sender)
         bot = self._is_bot(sender)
-        matched = self._match(group=group, kind=kind, mention=mention, dm=dm)
+        matched = self._match(group=group, kind=kind, mention=mention, dm=dm,
+                              plane=str(plane or "").strip().lower())
 
         # Dedupe first: the same event arriving on a second relay or a second plane
         # is one delivery, and must not burn a rate token or turn into a blocked replay.

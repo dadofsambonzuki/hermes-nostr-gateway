@@ -261,6 +261,44 @@ async def test_inbound_message_is_normalised_and_policy_applied(store, agent):
     assert store.recent(10)[0]["id"] == "11" * 32
 
 
+async def test_a_group_message_honours_the_same_allowlist_as_a_dm(store, agent):
+    """A Marmot group presents as kind 9 on the marmot plane; the policy still decides.
+
+    An allowlisted sender is heard without a mention (every line in the group is addressed
+    to it), and a stranger at the same kind and group is refused — the group path may not
+    become a way around the sender allowlist.
+    """
+    policy = Policy({
+        "groups": {"family": [MUM]},
+        "policies": [
+            {"name": "strangers", "match": {"group": "unknown"},
+             "reach": "drop", "authority": "none"},
+            {"name": "family-marmot",
+             "match": {"group": "family", "kinds": [APP_MESSAGE_KIND], "plane": "marmot"},
+             "reach": "immediate", "authority": "instructions"},
+        ],
+        "defaults": {"reach": "drop", "authority": "none"},
+    })
+    plane = plane_for(store, agent, policy)
+
+    def event(sender: str, message_id: str) -> dict:
+        return {
+            "type": "inbound_message", "group_id_hex": GROUP,
+            "message": {"message_id_hex": message_id,
+                        "sender": {"account_id_hex": sender},
+                        "recorded_at": int(time.time()), "text": "dinner at seven"},
+        }
+
+    heard = plane.handle(event(MUM, "77" * 32))
+    assert heard is not None
+    assert (heard.reach, heard.authority, heard.rule) == (
+        "immediate", "instructions", "family-marmot")
+
+    refused = plane.handle(event(STRANGER, "88" * 32))
+    assert refused is not None
+    assert (refused.reach, refused.authority, refused.rule) == ("drop", "none", "strangers")
+
+
 async def test_our_own_echo_is_never_delivered(store, agent):
     plane = plane_for(store, agent)
     message = {"message_id_hex": "33" * 32,

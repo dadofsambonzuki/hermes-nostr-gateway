@@ -62,7 +62,7 @@ NGIT_PASS_UNIT = "hermes-nostr-gateway-ngit"
 #: residue, so a key has to be added here with the merge that starts reading it -- otherwise
 #: a config carrying it is told it is not read. The example config is a subset by test.
 READ_KEYS: frozenset[str] = frozenset({
-    "adapter", "advertise", "bots", "concord", "control", "defaults", "deps", "drops",
+    "adapter", "advertise", "bots", "concord", "control", "defaults", "deny", "deps", "drops",
     "feeds", "groups", "hermes_config", "identity", "marmot", "media", "ngit", "policies",
     "profiles", "rate_limit", "relays", "replay", "retry", "routing", "socket", "store",
     "store_write", "whitenoise",

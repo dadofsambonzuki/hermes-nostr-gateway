@@ -589,16 +589,27 @@ groups:
   family: [npub1cn67…, npub1jwh6…]
   team:   [npub1…]
   peer:   [npub1example…]
+deny:     [npub1blocked…]      # refused before any rule, on every plane
 policies:
   # first: `any` below would otherwise match a stranger too
   - match: {group: unknown}                           -> {reach: drop, authority: none}
   - match: {group: family, kinds: [1], mention: true} -> {reach: immediate, authority: instructions}
   - match: {group: any,    kinds: [1], mention: true} -> {reach: digest(15m), authority: none}
+  - match: {group: family, kinds: [9], plane: marmot} -> {reach: immediate, authority: instructions}
   - match: {group: peer,   kinds: [1]}                -> {reach: digest(60m), authority: instructions}
 defaults: {reach: drop, authority: none}
 ```
 
 Rules:
+- **`deny:` is independent of `groups`.** A key on it is refused before the first rule is
+  consulted, at every kind and on every plane, with `blocked_reason: denied`. It is not an
+  anti-group: adding the key to an allowlist group later does not re-admit it, which is the
+  difference between a block and an ordering accident.
+- **`plane:` scopes a rule to one transport** (`nip17`, `nip01`, `nip04`, `concord`,
+  `marmot`), or is omitted for every plane. It exists because a Marmot group message and a
+  Concord channel message are both inner kind 9 and need different addressing: every line
+  in a Marmot group is addressed to the group, while a Concord room only reaches the agent
+  on a mention (or in a solo room). A kind-9 rule without `plane:` widens both.
 - `mention: true` means a `p` tag naming the identity (and, for `nip01`, replies via `e`).
 - **Digest** batches over the configured interval: one message carrying a count, the top N items
   (author, time, snippet) and the `why` for each, plus the count of items dropped by quota. A
