@@ -272,6 +272,9 @@ defaults:
 #       path: ~/Projects/example        # the checkout
 #       project: example-project        # optional; Hermes project slug
 #       board: example-channel          # optional; kanban board slug
+#   threads:
+#     reply: true                     # answer a message that arrived in a thread inside that
+#                                     # thread; false makes every answer flat in the channel
 
 # Who answers, and on what account (see docs/decisions.md, "A route travels on the frame").
 # Ordinary turns run on whatever Hermes is configured with; a route lets one

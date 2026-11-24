@@ -22,6 +22,7 @@ import asyncio
 import json
 import secrets
 import time
+from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
 import nostr_sdk as sdk
@@ -30,6 +31,30 @@ from websockets.asyncio.client import connect as ws_connect
 from ... import crypto
 from . import read as c
 from .derive import GroupKey
+
+#: A channel message: what a thread is rooted in, and what a flat answer is.
+KIND_MESSAGE = 9
+#: NIP-22 comment: a reply inside a thread. Armada buckets a channel's replies by the
+#: uppercase `E` root this kind carries, so a kind-9 message is flat however it is tagged.
+KIND_COMMENT = 1111
+
+
+@dataclass(frozen=True)
+class Thread:
+    """Where a threaded answer belongs: the root it shares, and the message it answers.
+
+    NIP-22 splits the two: uppercase `K`/`E`/`P` name the thread's root (what keeps one
+    conversation one bucket) and lowercase `k`/`e`/`p` name the immediate parent (what the
+    answer is actually replying to). All ids are *rumor* ids — the id a room's readers
+    know a message by — never a wrap id.
+    """
+
+    root: str
+    root_author: str = ""
+    root_kind: int = KIND_MESSAGE
+    parent: str = ""
+    parent_author: str = ""
+    parent_kind: int = KIND_COMMENT
 
 
 def _compact(obj: Any) -> str:
@@ -55,17 +80,42 @@ def _seal_and_wrap(rumor: dict[str, Any], gk: GroupKey, keys: sdk.Keys) -> dict[
 def build_channel_message(keys: sdk.Keys, invite: c.Invite, channel_id: str, text: str,
                           channel_key: Optional[str] = None, epoch: Optional[int] = None,
                           quote: Optional[tuple[str, str]] = None,
+                          thread: Optional[Thread] = None,
                           created_at: Optional[int] = None) -> dict[str, Any]:
-    """Kind 9 message at a Channel's address. ``quote`` is (rumor_id, author_hex)."""
+    """A channel message at a Channel's address: flat kind 9, or a threaded reply.
+
+    ``quote`` is (rumor_id, author_hex): a NIP-C7 inline quote that stays in the channel
+    timeline. ``thread`` publishes a NIP-22 kind-1111 comment instead, carrying the thread
+    root in uppercase ``E``/``K``/``P`` and the message answered in lowercase ``e``/``k``/``p``
+    — the shape a Concord client buckets and renders as one thread. The two are exclusive:
+    a client drops an inline ``q`` from a thread reply, so a threaded answer carries none.
+    """
     me = keys.public_key().to_hex()
     gk = c.channel_keys(invite, channel_id, channel_key, epoch)
     now = int(created_at or time.time())
     ch_epoch = int(invite.root_epoch if epoch is None else epoch)
     tags = [["channel", channel_id], ["epoch", str(ch_epoch)],
             ["ms", str(secrets.randbelow(1000))]]
-    if quote:
+    if thread:
+        tags.append(["K", str(thread.root_kind)])
+        if thread.root_author:
+            tags.append(["E", thread.root, "", thread.root_author])
+            tags.append(["P", thread.root_author])
+        else:
+            # A root this store never read still gives the client its bucket; only the
+            # author hint is missing, and an invented one would be worse than none.
+            tags.append(["E", thread.root])
+        parent = thread.parent or thread.root
+        tags.append(["k", str(thread.parent_kind)])
+        if thread.parent_author:
+            tags.append(["e", parent, "", thread.parent_author])
+            tags.append(["p", thread.parent_author])
+        else:
+            tags.append(["e", parent])
+    elif quote:
         tags.append(["q", quote[0], "", quote[1]])
-    rumor = {"kind": 9, "pubkey": me, "content": text, "tags": tags, "created_at": now}
+    rumor = {"kind": KIND_COMMENT if thread else KIND_MESSAGE, "pubkey": me,
+             "content": text, "tags": tags, "created_at": now}
     rumor["id"] = crypto.event_id(rumor)
     wrap = _seal_and_wrap(rumor, gk, keys)
     return {"wrap": wrap, "rumor": rumor, "stream_pk": gk.pk}

@@ -31,8 +31,33 @@ from .read import Invite, open_wrap, same_community, verify_bundle
 
 log = logging.getLogger("hng.plane.concord")
 
-#: Inner kinds that are chat on a channel stream. Replies (1111) are read as messages.
+#: Inner kinds that are chat on a channel stream. Replies (1111) are read as messages and
+#: keep their thread: the answer goes back into the thread they arrived in (write.KIND_COMMENT).
 CHAT_KINDS = (9, 1111)
+#: NIP-22 comment kind, spelled here too so the read half does not import the write half.
+COMMENT_KIND = 1111
+
+
+def reply_target(tags: Iterable[Any], kind: int) -> Optional[str]:
+    """The thread a channel message belongs to, or None for a flat message.
+
+    A NIP-22 comment carries its thread's root as uppercase `E` and the message it answers
+    as lowercase `e`; the frame is handed the *root*, so an answer to a reply still lands
+    in the one thread instead of nesting a second one under the reply. A message with no
+    `E` — a kind-9 message, or a comment from a client that only wrote `e` — falls back to
+    `e`, which for a direct answer is the root anyway.
+    """
+    def first(letter: str) -> Optional[str]:
+        return next((str(t[1]) for t in tags
+                     if isinstance(t, list) and len(t) > 1 and t[0] == letter), None)
+
+    if int(kind) == COMMENT_KIND:
+        root = first("E")
+        if root:
+            return root
+    return first("e")
+
+
 #: NIP-25 reaction. It shares the channel and the wrapper with chat, but it is an answer
 #: to a message, never a message: it must not run the instruction path or wake an agent.
 REACTION_KIND = 7
@@ -184,10 +209,15 @@ class ChannelReaction:
 class ConcordPlane:
     def __init__(self, store: Store, *, solo_max_members: int = 2,
                  projects: Optional[ProjectMap] = None,
-                 control: Optional[ControlConfig] = None):
+                 control: Optional[ControlConfig] = None,
+                 reply_in_thread: bool = True):
         self.store = store
         #: A channel this small needs no mention: everything in it is addressed to us.
         self.solo_max_members = max(1, int(solo_max_members))
+        #: Answer a message that arrived in a thread inside that thread
+        #: (`concord.threads.reply`, default on). Off is a channel of flat answers:
+        #: the setting exists because a room's convention is not a code comment.
+        self.reply_in_thread = reply_in_thread is not False
         self._streams: dict[str, ChannelStream] = {}
         self._keys: dict[str, GroupKey] = {}
         self._members: dict[str, set[str]] = {}
@@ -320,9 +350,10 @@ class ConcordPlane:
             created_at=int(rumor.get("created_at") or 0),
             content=content,
             # One conversation per channel, so an agent's history is per channel and not
-            # per member — the point of a project room.
+            # per member — the point of a project room. A reply carries the thread's root,
+            # not its parent, so an answer to a reply answers the same thread.
             conversation=stream.chat_id,
-            reply_to=next((t[1] for t in tags if t and t[0] == "e"), None),
+            reply_to=reply_target(tags, kind),
             plane="concord",
             reach=decision.reach,
             mode=mode,
