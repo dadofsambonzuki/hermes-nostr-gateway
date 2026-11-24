@@ -128,6 +128,12 @@ re-granting access changes nothing.
   `hng send --to concord:<community-id>:<channel-id> --text …`, which uses the invite the daemon
   holds — one signer, one key, the same code path as a reply. A `send` the daemon answers with
   `ok: true` is exactly the shape of this failure: accepted, and unread in the room.
+- **A thread reply is a NIP-22 kind-1111 comment, not a kind 9.** `hng send --reply-to <message
+  id>` answers inside the thread the message arrived in: the daemon resolves the thread's root
+  from its own row and publishes the comment with uppercase `E`/`K`/`P` root tags, so an answer
+  to a reply still lands in the one thread. A kind 9 is flat however it is tagged, and a message
+  that was not in a thread is answered flat on purpose. `concord.threads.reply: false` turns
+  threaded answers off for a gateway whose rooms want flat answers.
 - **To see a room's epoch, read the store.** The value lives in `concord_invites.bundle` →
   `channels[].epoch`, per channel. No verb exposes it yet: `hng concord` lists invites and accepts
   them, and its `--json` deliberately drops the bundle, so this is a store read

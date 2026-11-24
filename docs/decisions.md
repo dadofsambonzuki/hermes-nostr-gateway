@@ -1446,3 +1446,31 @@ best-effort `git fetch origin`, is an error line and nothing else: a record nami
 reader can resolve is worse than one the next pass can still publish. `Card: operator` names no
 card, a trailer that is not `t_xxxxxxxx` is reported and skipped rather than resolved against the
 board, and a card with no issue link is a quiet no-op — most cards answer no issue.
+
+## A reply that arrived in a thread is answered in that thread
+
+Concord has two ways to answer a message, and only one of them is a thread. An inline reply is a
+kind-9 message carrying the NIP-C7 `q`; a thread reply is a NIP-22 kind-1111 comment carrying the
+thread's root in uppercase `E`/`K`/`P` and the message it answers in lowercase `e`/`k`/`p`. The read
+path had kept the pointer since channel replies were first stored, and the send path ignored it:
+every channel answer went out as a flat kind 9, with at best a `q`. A reply posted in a #gamestr
+thread was answered in the channel — visibly outside the conversation it belonged to — while every
+test of the send path passed.
+
+**The root is what gets carried, and the frame carries it.** Armada buckets replies by the uppercase
+`E` of a kind-1111 comment, so an answer that names only its parent nests a second thread under a
+reply. The plane now stores `E` — the thread's root — as a comment's `reply_to`, which is also why
+the outbound resolution starts from a stored kind-1111 row: Hermes hands every final answer the
+triggering message's id, so the id alone says nothing about threading, while the row says exactly
+what the message was.
+
+**A flat message stays flat.** Only a row that is itself a kind-1111 comment produces a threaded
+answer. Answering a kind-9 message stays the inline reply it always was (`q`, no thread), because
+threading under the nearest-looking event would invent a conversation that never existed; an id
+this store never saw is flat for the same reason.
+
+**The setting is per gateway, not per channel.** `concord.threads.reply` (default `true`) turns
+threaded answers off for an instance whose rooms want flat answers. It is a config key rather than a
+comment because it changes what other people see in their client, and a room's convention should
+not need a patch. The answer's own row stores the root, not the parent, so the next answer — ours
+or another daemon's — resolves the same thread.

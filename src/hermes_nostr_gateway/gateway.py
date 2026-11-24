@@ -125,6 +125,32 @@ def store_write_options(raw: Any) -> dict[str, Any]:
     return options
 
 
+def concord_thread_replies(raw: Any) -> bool:
+    """`concord.threads.reply` -> whether an answer to a threaded message stays in it.
+
+    Default on. A real boolean is taken as written, and the words a config may have
+    quoted are accepted too: a `false` that arrives as the string "false" would
+    otherwise read as on and quietly change the room's convention. Anything else is a
+    warning and the default — a chat preference must never stop the daemon booting.
+    """
+    block = {} if raw is None else raw
+    if not isinstance(block, dict):
+        log.warning("concord.threads: expected a mapping, got %r; answering in threads", block)
+        return True
+    value = block.get("reply", True)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word in ("true", "yes", "on", "1"):
+            return True
+        if word in ("false", "no", "off", "0"):
+            return False
+    log.warning("concord.threads.reply: expected true or false, got %r; answering in threads",
+                value)
+    return True
+
+
 @dataclass(frozen=True)
 class KeptRelay:
     """A relay deliberately outside the read set, and why this host keeps it."""
@@ -494,7 +520,8 @@ class Gateway:
             self.store,
             solo_max_members=int(self.cfg_concord.get("solo_max_members", 2)),
             projects=self.projects,
-            control=self.control)
+            control=self.control,
+            reply_in_thread=concord_thread_replies(self.cfg_concord.get("threads")))
         #: The channel addresses the concord read workers are subscribed to, and their tasks.
         self._concord_tasks: list[asyncio.Task[None]] = []
         self._concord_authors: tuple[str, ...] = ()
@@ -1800,13 +1827,16 @@ class Gateway:
                     "conversation": conversation,
                     "error": f"no readable Concord channel for {conversation!r}"}
         invite, stream = found
+        thread = self._thread_for(reply_to) if self.concord.reply_in_thread else None
         try:
             # The same grant the read path opens this channel with, so what we publish is
-            # what `handle_channel` (and every other member's client) can read back.
+            # what `handle_channel` (and every other member's client) can read back. A
+            # threaded answer is a NIP-22 comment and carries no `q`: the quote is the
+            # flat-answer affordance, and a client drops it from a thread reply.
             built = await asyncio.to_thread(
                 concord_write.build_channel_message, self.crypto.keys, invite,
                 stream.channel_id, text, channel_key=stream.key, epoch=stream.epoch,
-                quote=self._quote_for(reply_to))
+                quote=None if thread else self._quote_for(reply_to), thread=thread)
             concord_write.verify_envelope(
                 built, concord_stream_key(invite, stream, stream.key))
         except Exception as exc:  # noqa: BLE001 - report, do not kill the socket
@@ -1822,7 +1852,11 @@ class Gateway:
             self.store.add(_Inbound(
                 id=str(rumor["id"]), wrapper_id=str(wrap["id"]), sender=self.me,
                 kind=int(rumor.get("kind", 9)), created_at=int(rumor.get("created_at", 0)),
-                content=text, conversation=stream.chat_id, reply_to=reply_to,
+                content=text, conversation=stream.chat_id,
+                # A kind-1111 row's `reply_to` is its thread's root — the same invariant
+                # `handle_channel` stores — so an answer to *our* message resolves the
+                # one thread rather than nesting another under this reply.
+                reply_to=thread.root if thread else reply_to,
                 plane="concord", reach="sent", authority="self", rule="outbound",
                 why="sent by us", route=route or None,
             ))
@@ -1846,6 +1880,47 @@ class Gateway:
         if route:
             delivery["route"] = route
         return delivery
+
+    def _thread_for(self, reply_to: str | None) -> concord_write.Thread | None:
+        """The thread a channel answer belongs in, or None when the message was flat.
+
+        The trigger is what the answered message *is*, not that a `reply_to` was passed:
+        Hermes hands every final answer the triggering message's id, so `reply_to` alone
+        says nothing about threading. Only a stored kind-1111 comment starts a threaded
+        answer — and its own `reply_to` is the thread's root, which is what the root tags
+        must name even when the message answered was itself a reply. A flat message, an id
+        this store never saw, or a comment whose root was not recorded has no thread to
+        answer: threading it under the nearest-looking event would invent one.
+        """
+        if not reply_to:
+            return None
+        row = self.store.rumor(str(reply_to)) or {}
+        if int(row.get("kind") or 0) != concord_write.KIND_COMMENT:
+            return None
+        root = str(row.get("reply_to") or "")
+        seen = {str(reply_to), root}
+        root_row = self.store.rumor(root) or {}
+        # A comment stored before the frame carried its root recorded its parent instead.
+        # Follow that pointer while it names another comment, so an answer to one of those
+        # still joins the one thread. `seen` bounds a hand-edited store.
+        while int(root_row.get("kind") or 0) == concord_write.KIND_COMMENT:
+            nxt = str(root_row.get("reply_to") or "")
+            if not nxt or nxt in seen:
+                break
+            seen.add(nxt)
+            root, root_row = nxt, self.store.rumor(nxt) or {}
+        if not root or int(root_row.get("kind") or 0) == concord_write.KIND_COMMENT:
+            # No root was ever recorded: a comment is not a thread root, and guessing one
+            # would nest the answer under the nearest-looking event.
+            return None
+        return concord_write.Thread(
+            root=root,
+            root_author=str(root_row.get("sender") or ""),
+            root_kind=int(root_row.get("kind") or concord_write.KIND_MESSAGE),
+            parent=str(reply_to),
+            parent_author=str(row.get("sender") or ""),
+            parent_kind=concord_write.KIND_COMMENT,
+        )
 
     def _quote_for(self, reply_to: str | None) -> tuple[str, str] | None:
         """`(wrap id, author)` for the message a reply answers, or None when it answers none.
