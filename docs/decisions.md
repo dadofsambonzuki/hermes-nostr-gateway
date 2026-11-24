@@ -1563,4 +1563,3 @@ that benefit opt in and the rest are unchanged. The card that asked for this wro
 `planes: concord:`; this repository's config has every Concord setting at the top level
 (`concord.projects`, `concord.solo_max_members`), so the block lives at `concord.threads` and
 `hng doctor` reads `concord` as it always has.
-
