@@ -17,9 +17,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import Path
 
 import nostr_sdk as sdk
 import pytest
+import yaml
 
 from hermes_nostr_gateway import cli
 from hermes_nostr_gateway.planes.concord import channels as ch
@@ -160,6 +162,34 @@ def test_the_documented_block_carries_both_features_keys():
     # and the default, never a load error.
     assert ThreadSettings.from_config({"reply": "sometimes"}).session == MODE_CHANNEL
     assert concord_thread_replies({"reply": "sometimes"}) is True
+
+
+def test_the_documented_threads_block_parses():
+    """The example in `config.example.yaml` must be a block the parser accepts.
+
+    The file is commented out, so this lifts the `threads:` stanza out of its comments and
+    parses it the way an operator's config would be read. A key renamed in the docs, or a
+    strict parser on either feature, fails here instead of at `hng serve` on someone's box.
+    """
+    from hermes_nostr_gateway.gateway import concord_thread_replies
+
+    example = Path(__file__).resolve().parents[1] / "config.example.yaml"
+    lines = example.read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == "#   threads:")
+    stanza: list[str] = []
+    for line in lines[start:]:
+        if not line.startswith("#"):
+            break
+        text = line[1:]
+        if not text.startswith("   "):
+            break
+        stanza.append(text[3:])
+    documented = yaml.safe_load("\n".join(stanza))
+    block = documented["threads"]
+    settings = ThreadSettings.from_config(block)
+    assert settings.session == MODE_CHANNEL
+    assert settings.mode_for(channel_name="example-channel") == MODE_THREAD
+    assert concord_thread_replies(block) is True
 
 
 @pytest.mark.parametrize(
