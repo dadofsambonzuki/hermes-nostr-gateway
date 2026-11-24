@@ -272,9 +272,35 @@ defaults:
 #       path: ~/Projects/example        # the checkout
 #       project: example-project        # optional; Hermes project slug
 #       board: example-channel          # optional; kanban board slug
+#   # The `threads:` block carries two independent settings for replies and sessions. `reply`
+#   # answers a message that arrived in a thread inside that thread (`true`, the default);
+#   # `false` makes every answer flat in the channel.
+#   #
+#   # `session` decides whether a thread is its own agent session (see docs/decisions.md, "A
+#   # thread is its own session when the channel says so"). `channel` is the default and
+#   # today's behaviour: every thread in a room shares the room's session. `thread` keys the
+#   # session on the thread root -- a message carrying a Concord quote tag -- so a build
+#   # thread and a question about the family calendar in one room stop spending each other's
+#   # context. The reply still lands in the thread; the channel keeps its own session for
+#   # everything said outside one.
+#   #
+#   # A new thread session is handed the channel as it stood when the thread opened: the
+#   # `seed` messages before the opening message, then the opening message, copied once and
+#   # never refreshed. That is what the trade is: tight context and no cross-talk, at the
+#   # cost of channel-wide awareness, which is why the default stays flat and only rooms
+#   # where threads are units of work opt in. `idle_hours` is the age-out: a thread quiet
+#   # that long closes its session, and the next message in it opens a fresh one
+#   # (`...:root#2`). A bad session value stops `hng serve` rather than silently leaving the
+#   # room flat; a bad `reply` is a warning and keeps the default, because a chat preference
+#   # must never stop the daemon booting. `hng status` prints the posture and every live
+#   # thread session.
 #   threads:
-#     reply: true                     # answer a message that arrived in a thread inside that
-#                                     # thread; false makes every answer flat in the channel
+#     reply: true                       # answer in a thread inside that thread; false = flat
+#     session: channel                  # channel (default) | thread
+#     seed: 20                          # channel messages copied in when a thread session opens
+#     idle_hours: 72                    # silence after which a thread session is aged out
+#     channels:                         # per-channel exceptions: a channel id, or its name
+#       example-channel: thread
 
 # Who answers, and on what account (see docs/decisions.md, "A route travels on the frame").
 # Ordinary turns run on whatever Hermes is configured with; a route lets one

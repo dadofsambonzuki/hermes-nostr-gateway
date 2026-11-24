@@ -204,6 +204,18 @@ in the replay, so the frame says `final: false`: see docs/decisions.md.
 Text is capped at 8 KB inbound and outbound; larger is truncated with `"truncated":true`
 rather than dropped, so the agent can still see that something arrived.
 
+**A Concord thread can be its own session, and the frame says which.** When a channel's
+`concord.threads` posture is `thread`, a channel message that quotes another (`q` tag) carries
+three extra fields: `thread_root` (the wrap of the message the thread answers), `thread_session`
+(`concord:<community>:<channel>:<root>`, with `#2`, `#3` for a thread re-opened after going
+quiet) and, **on the one message that opens the session only**, `thread_seed` — the channel as
+it stood when the thread opened, copied once and never refreshed. A client keys its session on
+`thread_session` and gives the turn `thread_seed` as context instead of re-reading the
+conversation: a thread that follows the room live is a channel session with extra steps. The
+frame's `conversation` stays the channel, so the reply lands in the room it came from. A
+channel-level message (no quote), and every message in a channel that has not opted in, carries
+none of the three and behaves exactly as it always did.
+
 ---
 
 ## 6. Storage

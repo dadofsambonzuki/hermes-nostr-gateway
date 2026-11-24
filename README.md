@@ -371,6 +371,12 @@ the board and appears on the PR, so a reader of either one sees the same thing.
   `concord:<community-id>:<channel-id>`; `hng concord channels` prints the id of every readable
   channel in each joined community, and `hng projects --check` fails a name-keyed entry — a
   name resolves inbound messages and then loses every notice at send time.
+- **`concord.threads`** — whether a thread is its own agent session: `session` (`channel`, the
+  default, or `thread`), `seed` (how many channel messages are copied into a new thread session),
+  `idle_hours` (silence after which it is aged out) and `channels`, the per-room exceptions. The
+  trade is stated in `docs/decisions.md`, "A thread is its own session when the channel says so":
+  tight context and no cross-talk, at the cost of channel-wide awareness. `hng status` prints the
+  posture and every live thread session by id.
 - **`ngit`** — the bridge, a sibling block rather than a corner of Concord: `assignee`, `reviews`,
   `review_assignee`, `relays`, `lookback_hours`, `sweep_hours`, `issues`, `prs`, `priority`,
   `max_new`, `max_prs`, `labels`, `ready_label`, `mentions`, `mention_assignee`,

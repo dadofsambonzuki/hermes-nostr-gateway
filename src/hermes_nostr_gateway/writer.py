@@ -168,6 +168,28 @@ class StoreWriter:
         self._wake_now()
         return True
 
+    def queued(self, *, rumor_id: str = "", wrapper_id: str = "") -> dict[str, Any] | None:
+        """One row still in the queue, in the shape a store SELECT returns for a reader.
+
+        The store reads committed rows; this covers the window between queue and commit.
+        `Store.row_by_wrapper` needs it because a Concord reply and the message it answers
+        often arrive in one relay batch, and the answer's root is what a thread session is
+        keyed on. Only the fields a *reader* uses are returned — this is not a row, and
+        nothing should write it.
+        """
+        if not rumor_id and not wrapper_id:
+            return None
+        for msg in reversed(self._rumors):
+            if rumor_id and msg.id != rumor_id:
+                continue
+            if wrapper_id and msg.wrapper_id != wrapper_id:
+                continue
+            return {"id": msg.id, "wrapper_id": msg.wrapper_id, "sender": msg.sender,
+                    "content": msg.content, "created_at": msg.created_at,
+                    "authority": msg.authority, "conversation": msg.conversation,
+                    "reply_to": msg.reply_to, "thread_root": msg.thread_root}
+        return None
+
     def note_wrapper(self, wrapper_id: str, relay: str = "") -> bool:
         """Queue a wrapper id; True when this process has already seen it.
 

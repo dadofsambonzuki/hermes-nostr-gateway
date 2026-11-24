@@ -241,8 +241,11 @@ def build(cfg: dict[str, Any]) -> tuple[SdkCrypto, Store, Policy, Nip17Plane]:
     # daemon (`decide_invite`) or in `hng concord <id>`. Without this the invites a
     # one-shot listener saw would be dropped unrecorded.
     from .planes.concord.plane import ConcordPlane
+    from .planes.concord.threads import ThreadSettings
 
-    concord = ConcordPlane(store, control=ControlConfig.from_config(cfg.get("control")))
+    threads = ThreadSettings.from_config((cfg.get("concord") or {}).get("threads"))
+    concord = ConcordPlane(store, control=ControlConfig.from_config(cfg.get("control")),
+                           threads=threads)
     return crypto, store, policy, Nip17Plane(crypto, store, policy,
                                              on_invite=concord.handle_invite)
 
@@ -427,10 +430,29 @@ def cmd_send(args) -> int:
     return 0 if ok_peer else 1
 
 
+def thread_lines(settings, sessions, *, now: float) -> list[str]:
+    """The status lines for thread sessions: the posture, then one line per live session.
+
+    Both shapes are named, which is the point: `session=channel` with no lines is the flat
+    room everybody had before, and a line per live session is a thread that answers in its
+    own session — `concord:<community>:<channel>:<root>`, the same id the adapter keys it by.
+    """
+    head = f"threads:  {settings.describe()}"
+    if not sessions:
+        return [head + "; no thread session live"]
+    lines = [f"{head}; {len(sessions)} thread session(s) live"]
+    width = max(len(session.id) for session in sessions)
+    for session in sessions:
+        lines.append(f"  {session.id:<{width}}  idle {human_age(now - session.last_active)}"
+                     f"  {session.seed_lines} seed line(s)")
+    return lines
+
+
 def cmd_status(args) -> int:
     from dataclasses import replace
 
     from .gateway import default_socket_path, kept_relays, relay_read_plan
+    from .planes.concord.threads import ThreadSettings, live_sessions
     from .server import request
 
     cfg = load_config(args.config)
@@ -443,6 +465,12 @@ def cmd_status(args) -> int:
     drops_ttl = drops_ttl_seconds(cfg.get("drops"))
     drops = {**store.drop_counts(drops_ttl), "ttl_hours": drops_ttl / 3600}
     now = time.time()
+    # Which channels want a thread to be its own session, and which thread sessions are live
+    # right now. Read from the store, not the daemon, so the answer survives a daemon that is
+    # down; a session that has gone quiet is *not* listed, which is what the age-out means
+    # (and why this stays a read: the delete belongs to the write path).
+    thread_settings = ThreadSettings.from_config((cfg.get("concord") or {}).get("threads"))
+    thread_live = live_sessions(store.thread_sessions(), now=now, settings=thread_settings)
     relays, _ = relay_read_plan(cfg)
     # Kept, not read: retained for web-of-trust checks or as history. Listed apart from
     # the read set, never given a worker and never allowed to colour a verdict.
@@ -495,6 +523,8 @@ def cmd_status(args) -> int:
             "pending": stats["pending"],
             "blocked": stats["blocked"],
             "drops": drops,
+            "threads": {**thread_settings.as_dict(),
+                        "sessions": [session.as_dict() for session in thread_live]},
             "invites": stats["invites"],
             "invites_held": stats["invites_held"],
             "media": stats.get("media") or {},
@@ -519,6 +549,8 @@ def cmd_status(args) -> int:
     print(f"drops:    {drops['total']} refused ({drops['live']} live, "
           f"{drops['expired']} expired; ttl {drops['ttl_hours']:.0f}h)")
     print(f"invites:  {stats['invites']} concord invite(s), {stats['invites_held']} held")
+    for line in thread_lines(thread_settings, thread_live, now=now):
+        print(line)
     media = stats.get("media") or {}
     print(f"media:    {media.get('attachments', 0)} attachment(s), "
           f"{media.get('cached', 0)} cached")

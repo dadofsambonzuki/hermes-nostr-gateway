@@ -179,6 +179,27 @@ CREATE TABLE IF NOT EXISTS concord_announced (
     PRIMARY KEY (community_id, channel_id)
 );
 
+-- One row per Concord *thread session*: a thread's own agent session, when the channel says
+-- threads are work units (`concord.threads.session: thread`). The id is the label `hng status`
+-- prints -- `<conversation>:<root>`, and `#2`, `#3` for the sessions a quiet thread opened
+-- again. `seed` is the snapshot of the channel taken when the session was created, made once
+-- and never refreshed; `seeded_at` says which turn it was given to, so it is delivered once.
+-- `last_active` is the age-out: a row older than the configured idle window is deleted by the
+-- next thread turn, so a room with many threads cannot accumulate sessions forever.
+CREATE TABLE IF NOT EXISTS thread_sessions (
+    id           TEXT PRIMARY KEY,
+    conversation TEXT NOT NULL,
+    root         TEXT NOT NULL,
+    generation   INTEGER NOT NULL DEFAULT 1,
+    created_at   INTEGER NOT NULL,
+    last_active  INTEGER NOT NULL,
+    seed         TEXT NOT NULL DEFAULT '',
+    seed_lines   INTEGER NOT NULL DEFAULT 0,
+    seeded_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS thread_sessions_root ON thread_sessions (conversation, root);
+CREATE INDEX IF NOT EXISTS thread_sessions_idle ON thread_sessions (last_active);
+
 -- The ngit bridge: what one Nostr issue or PR event became, and how far a repo has been
 -- read. `state` is the bridge's lifecycle, not a task's status -- a `deleted` row is what
 -- stops a hand-deleted task being recreated, and `asked` is what stops a question being
@@ -336,6 +357,13 @@ _RUMOR_COLUMNS = {
     #: policy refused the message and feeds `drops`; a superseded message was accepted,
     #: is still in `history`, and must not read as a refusal.
     "settled_reason": "TEXT",
+    #: The Concord thread a channel message belongs to, when its channel is configured for
+    #: thread sessions: the root it is keyed on, the session id, and — on the one message that
+    #: opens a session — the frozen snapshot the session starts from. Stored on the row rather
+    #: than looked up at delivery so a replay carries the same session and the same seed.
+    "thread_root": "TEXT",
+    "thread_session": "TEXT",
+    "thread_seed": "TEXT",
 }
 
 #: The states an invite can be in. `held` is the default, and the truth for every row
@@ -544,6 +572,16 @@ class Inbound:
     #: The provider/model a turn is asked to use, names only (`key` is a variable's name).
     #: On a reply row: what the adapter reported the turn actually used.
     route: dict[str, Any] | None = None
+    #: The Concord thread this message belongs to, when its channel is configured for thread
+    #: sessions (`concord.threads`): the root it is keyed on and the session the turn runs in.
+    #: The adapter keys its Hermes session on `thread_session`, so two threads in one room stop
+    #: sharing context — and the reply still goes back to the channel, which is `conversation`.
+    thread_root: str = ""
+    thread_session: str = ""
+    #: The channel as it stood when this message opened a thread session: composed once, from
+    #: the store, and never refreshed. Set on the one message that starts the session, so a
+    #: thread keeps its bearings without reading the room on every turn.
+    thread_seed: str = ""
 
     def to_frame(self) -> dict[str, Any]:
         frame = {
@@ -567,6 +605,12 @@ class Inbound:
             frame["blocked_reason"] = self.blocked_reason
         if self.cursor is not None:
             frame["cursor"] = self.cursor
+        if self.thread_root:
+            frame["thread_root"] = self.thread_root
+        if self.thread_session:
+            frame["thread_session"] = self.thread_session
+        if self.thread_seed:
+            frame["thread_seed"] = self.thread_seed
         return frame
 
 
@@ -1044,14 +1088,16 @@ class Store:
                     "INSERT OR IGNORE INTO rumors (id, wrapper_id, sender, kind, created_at,"
                     " conversation, content, reply_to, plane, reach, authority, rule, why,"
                     " received_at, cursor, digest_rule, digest_state, digest_batch,"
-                    " blocked_reason, route, mode)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " blocked_reason, route, mode, thread_root, thread_session, thread_seed)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         msg.id, msg.wrapper_id, msg.sender, msg.kind, msg.created_at,
                         msg.conversation, msg.content, msg.reply_to, msg.plane,
                         msg.reach, msg.authority, msg.rule, msg.why, stamp,
                         cursor, digest_rule, digest_state, None, msg.blocked_reason,
                         json.dumps(msg.route) if msg.route else None, msg.mode,
+                        msg.thread_root or None, msg.thread_session or None,
+                        msg.thread_seed or None,
                     ),
                 )
                 if cur.rowcount == 0:
@@ -1510,6 +1556,95 @@ class Store:
             "SELECT * FROM rumors WHERE id = ?", (str(event_id or ""),)
         ).fetchone()
         return dict(row) if row is not None else None
+
+    def row_by_wrapper(self, wrapper_id: str) -> dict[str, Any] | None:
+        """One stored row by the wrap it arrived in, or None.
+
+        A Concord `q` tag names the *wrap* of the message being answered, so this is the
+        lookup that turns a quote into a message — and into the thread that message belongs
+        to. The writer's queue is consulted too: a reply and its root often arrive in one
+        relay batch, and the root would otherwise be a row the store has accepted but not
+        yet committed.
+        """
+        wanted = str(wrapper_id or "")
+        if not wanted:
+            return None
+        row = self.db.execute(
+            "SELECT * FROM rumors WHERE wrapper_id = ?"
+            " ORDER BY created_at DESC, id DESC LIMIT 1", (wanted,)
+        ).fetchone()
+        if row is not None:
+            return dict(row)
+        writer = self._writer
+        return writer.queued(wrapper_id=wanted) if writer is not None else None
+
+    # -- thread sessions -------------------------------------------------
+    # One row per thread that has—or has had—its own agent session: see
+    # `planes/concord/threads.py` for why, and for what the seed is. The store only keeps
+    # the state; the posture (which channel wants this) is configuration.
+
+    def add_thread_session(self, *, id: str, conversation: str, root: str,
+                           generation: int, now: int, seed: str = "",
+                           seed_lines: int = 0) -> None:
+        """Record one thread session. `seeded_at` starts empty: the seed is delivered once."""
+        self.db.execute(
+            "INSERT OR REPLACE INTO thread_sessions (id, conversation, root, generation,"
+            " created_at, last_active, seed, seed_lines, seeded_at)"
+            " VALUES (?,?,?,?,?,?,?,?,NULL)",
+            (str(id), str(conversation), str(root), int(generation), int(now), int(now),
+             str(seed or ""), int(seed_lines)),
+        )
+
+    def thread_session_for(self, conversation: str, root: str) -> dict[str, Any] | None:
+        """The live thread session for one root, newest first, or None."""
+        row = self.db.execute(
+            "SELECT * FROM thread_sessions WHERE conversation = ? AND root = ?"
+            " ORDER BY generation DESC LIMIT 1",
+            (str(conversation or ""), str(root or "")),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def thread_generation(self, conversation: str, root: str) -> int:
+        """The highest generation this root has ever had: 0 when it never had a session."""
+        row = self.db.execute(
+            "SELECT MAX(generation) AS generation FROM thread_sessions"
+            " WHERE conversation = ? AND root = ?",
+            (str(conversation or ""), str(root or "")),
+        ).fetchone()
+        return int(row["generation"] or 0) if row is not None else 0
+
+    def touch_thread_session(self, session_id: str, now: int) -> None:
+        """Record that a thread spoke: this is the age-out's clock."""
+        self.db.execute(
+            "UPDATE thread_sessions SET last_active = ? WHERE id = ?",
+            (int(now), str(session_id)),
+        )
+
+    def mark_thread_seeded(self, session_id: str, now: int) -> None:
+        """Record that the seed went out with a message, so no later turn repeats it."""
+        self.db.execute(
+            "UPDATE thread_sessions SET seeded_at = ? WHERE id = ? AND seeded_at IS NULL",
+            (int(now), str(session_id)),
+        )
+
+    def prune_thread_sessions(self, before: int) -> int:
+        """Delete every thread session that has been quiet since *before*; the count deleted.
+
+        Called by the write path on each thread turn, never by a read: `hng status` is
+        allowed to be read-only, so it reports a stale row as not live instead of deleting it.
+        """
+        cur = self.db.execute(
+            "DELETE FROM thread_sessions WHERE last_active < ?", (int(before),)
+        )
+        return int(cur.rowcount or 0)
+
+    def thread_sessions(self, limit: int = 500) -> list[dict[str, Any]]:
+        """Every recorded thread session, newest activity first."""
+        rows = self.db.execute(
+            "SELECT * FROM thread_sessions ORDER BY last_active DESC, id LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     # -- drops (refused messages) ---------------------------------------
     #: Why a row was refused, in the same words the `blocked` frame uses. A rule that

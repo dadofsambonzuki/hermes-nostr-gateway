@@ -1474,3 +1474,86 @@ threaded answers off for an instance whose rooms want flat answers. It is a conf
 comment because it changes what other people see in their client, and a room's convention should
 not need a patch. The answer's own row stores the root, not the parent, so the next answer — ours
 or another daemon's — resolves the same thread.
+
+**One block, two features.** `concord.threads` also carries the per-channel session posture
+(`session`, `seed`, `idle_hours`, `channels`, below). They are independent: `reply` decides how an
+answer is *published*, the session keys decide which Hermes session *answers* — a room can answer
+inside a thread while sharing the room's session, or give a thread its own session and still answer
+flat. The block is parsed once (`ThreadSettings`) and accepts every key of both features.
+`reply` is deliberately validated leniently, as a warning that falls back to the default, because a
+chat preference must never stop the daemon booting; the session keys are a load error, because
+their quiet failure — the room stays flat — is invisible from outside.
+
+## A thread is its own session when the channel says so
+
+Every message in a Concord room is stored under one conversation, `concord:<community>:<channel>`,
+and the adapter derives its session key from that conversation. So every thread in a room shared
+one session: a build thread and a question about the family calendar in `#general` spent each
+other's context, tokens and attention, and the two conversations bled into one another's answers.
+The room is a useful unit when a room is a topic; it stops being one when the room holds threads
+that are each their own piece of work.
+
+**The posture is per channel, and the default is what exists today.** `concord.threads.session`
+is `channel` unless a deployment says otherwise, and `concord.threads.channels` overrides it for
+named rooms (by hex id, or by the name an operator actually has to hand). It is a judgement about
+how a room is used, not a rule about the protocol: a project room where threads are units of work
+wants a session per thread, and a chatty room wants the flat history it has always had — and the
+same instance usually holds both. A block that cannot be read (an unknown key, a `session` that
+is neither word, a non-positive `idle_hours`) is a load error, because the failure it would
+otherwise produce — the room stays quietly flat — is invisible from outside.
+
+**A thread is the message a message answers, and the root is inherited.** A Concord reply names
+its parent with the `q` tag (the *wrap* of the message being answered), which is also what our own
+replies carry; a NIP-22 comment names it with `E`/`e`, and the plane reads either
+(`plane.quote_target`, which defers to `reply_target` for a comment's `E` root). The session is
+keyed on that root, so `concord:<community>:<channel>:<root>` names
+it. A reply to a message already in a thread inherits the root recorded on that message, so a
+long thread does not walk to its own beginning on every message — and, because our own outbound
+rows are stamped with the thread they answer, a reply to *our* answer stays in the thread instead
+of looking like the start of a second one. A message with no quote is channel-level and stays in
+the room's session: a thread never forks the room.
+
+**Hermes keys the session on the thread; the chat stays the room.** The frame carries
+`thread_session`, the adapter sets `SessionSource.thread_id` from it and leaves `chat_id` as the
+conversation, so the session key becomes `agent:<profile>:nostr:dm:<conversation>:<thread>` while
+every reply still goes to the channel it came from. Nothing about delivery forks: a thread's
+answer is an ordinary channel message that quotes what it answers.
+
+The `thread` half of that key is the whole thread-session id, `concord:<community>:<channel>:<root>`,
+not the bare root: it is the same string `hng status` prints, so "which session answered" and
+"which session the host keyed" are one answer rather than two that a reader has to reconcile — and
+it is what tells a revived thread's session apart from the one that was closed, which a bare root
+would silently rejoin. The cost is that the conversation appears twice in the key, which is a
+label's business, not a delivery one.
+
+**The seed is a snapshot, taken once.** A new thread session would otherwise start knowing
+nothing about who is present or what was being discussed, which is the one real cost of splitting
+the session. So when a session opens, the gateway copies the channel as it stood: the `seed`
+messages before the opening message, then the opening message itself, oldest first, capped at 8 kB
+and rendered as context rather than as a request. It is composed at creation and travels with the
+one message that opens the session (`thread_seed`), so the turn that starts the session gets it
+and no later turn repeats it, and a replay of that message carries it again. It is never refreshed
+from the room. That is the whole trade: a session with tight context and no cross-talk, bought by
+giving up channel-wide awareness — and a thread that keeps reading the channel live would pay for
+both and save nothing.
+
+**Silence closes the session, so a busy room cannot accumulate them.** A thread session quiet for
+`idle_hours` (default 72 — the window the store keeps a message for) is deleted by the next thread
+turn anywhere in the deployment, and the next message in that thread opens the next generation:
+`concord:<community>:<channel>:<root>#2`, a genuinely fresh Hermes session under a label that
+still says which thread answered. Closing is the gateway's half of the job — forget the state,
+and stop speaking to the key — because a Hermes session's lifecycle belongs to Hermes, and nothing
+here reaches into the host's session store. Deleting is the write path's job and only the write
+path's: `hng status` reports a stale row as not live and deletes nothing, because a status read
+must not write. `hng status` prints the posture and every live thread session by id, which is also how an
+operator answers "which session answered that thread".
+
+**Why not globally, and why not on by default.** A thread session loses the room's shared
+awareness — the one thing a small room gives an agent for free — so the option has to be earned by
+a room whose threads are actually separate work. Making that the default would silently change
+every deployment's context and cost on merge; making it configurable per channel means the rooms
+that benefit opt in and the rest are unchanged. The card that asked for this wrote the block under
+`planes: concord:`; this repository's config has every Concord setting at the top level
+(`concord.projects`, `concord.solo_max_members`), so the block lives at `concord.threads` and
+`hng doctor` reads `concord` as it always has.
+

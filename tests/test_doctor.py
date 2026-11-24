@@ -845,3 +845,21 @@ def test_every_failing_check_carries_a_fix(good, monkeypatch, capsys, tmp_path):
         assert check["fix"], f"{check['name']} failed without a fix"
 
 
+
+
+def test_the_threads_check_names_every_room_that_splits_a_thread_off():
+    """The posture is a preflight answer, not a thing to reconstruct from the status file."""
+    check = doctor._threads_check({"concord": {"threads": {"channels": {"ops": "thread"}}}})
+    assert check.ok and check.name == "threads"
+    assert "session=channel" in check.detail and "ops=thread" in check.detail
+
+    plain = doctor._threads_check({})
+    assert plain.ok and plain.detail.startswith("session=channel")
+
+
+def test_a_threads_block_that_cannot_be_honoured_is_a_failed_check_with_a_fix():
+    """`hng serve` would refuse this config, so the preflight names it and what to write."""
+    check = doctor._threads_check({"concord": {"threads": {"session": "threads"}}})
+    assert check.ok is False
+    assert "session" in check.detail
+    assert "concord.threads" in check.fix

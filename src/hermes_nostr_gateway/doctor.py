@@ -161,6 +161,25 @@ def _config_keys_check(cfg: dict[str, Any]) -> Check | None:
                  advisory=True)
 
 
+def _threads_check(cfg: dict[str, Any]) -> Check:
+    """Whether `concord.threads` can be honoured, and the posture it asks for.
+
+    A block that cannot be read stops `hng serve`, and doctor is what an operator runs when
+    the daemon is *not* running — "not running" beside a green config is the least useful
+    pair in the file. On the way past, the detail line says which rooms give a thread its own
+    session, so the answer to "why did that room split?" is in the preflight.
+    """
+    from .planes.concord.threads import ThreadConfigError, ThreadSettings
+
+    try:
+        settings = ThreadSettings.from_config((cfg.get("concord") or {}).get("threads"))
+    except ThreadConfigError as exc:
+        return Check("threads", False, str(exc),
+                     fix="concord.threads reads session (channel|thread), seed, idle_hours "
+                         "and channels; see config.example.yaml")
+    return Check("threads", True, settings.describe())
+
+
 def credential_sources(name: str) -> list[tuple[str, Path]]:
     """Installed units that load `name`, as (unit name, source file) pairs.
 
@@ -721,6 +740,7 @@ def run(cfg: dict[str, Any], *, config_path: str | Path, socket: str | Path | No
     checks.extend([
         _identity_check(cfg),
         _store_check(cfg),
+        _threads_check(cfg),
         _socket_check(path, reply, problem),
         _relays_check(cfg, reply, problem),
         _ngit_check(status),

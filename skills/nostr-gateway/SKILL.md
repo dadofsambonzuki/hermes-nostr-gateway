@@ -30,7 +30,7 @@ The daemon's watcher only wakes a pass early; it never decides anything.
 | question | command | `--json` carries |
 | --- | --- | --- |
 | Is anything wrong right now? | `hng health --json` | `verdict`, `degraded`, `reasons`, per-plane `planes`, `counts`, `relays` (verdict per relay), `notes`. The command exits non-zero when degraded, so a cron can read the exit code alone. |
-| Is the daemon up, and are relays hearing anything? | `hng status --json` | `identity`, `checkout` (`branch`, `commit`, `behind`, `ahead`, `ok`), `daemon` (bool), `event_times`, `pending`, `blocked`, `drops`, `wraps`, `menu` (the catalogue the Hermes plugin wrote, and whether its last write failed), `relays[].verdict`/`detail`, `ngit_watch`. |
+| Is the daemon up, and are relays hearing anything? | `hng status --json` | `identity`, `checkout` (`branch`, `commit`, `behind`, `ahead`, `ok`), `daemon` (bool), `event_times`, `pending`, `blocked`, `drops`, `wraps`, `menu` (the catalogue the Hermes plugin wrote, and whether its last write failed), `threads` (the `concord.threads` posture and every live thread session by id), `relays[].verdict`/`detail`, `ngit_watch`. |
 | What did policy refuse, and why? | `hng drops --json` | `drops[]` (plane, sender, kind, rule, why, reason, received_at, age_s, expired), `total`, `live`, `expired`, `ttl_s`. Add `--plane`, `--reason`, `--since-hours`. |
 | What actually arrived? | `hng recent [N]` | Text rows only (no `--json`): time, direction, sender, reach, first 90 characters. |
 | Does each channel map to a real checkout, project and board? | `hng projects --check --json` | Per entry: the mapping fields plus `checks[]` of `{name, ok, detail}` for `channel`, `config`, `checkout`, `project`, `board`; exit 1 on any gap. A `channel` check appears only when the key is not a 64-hex channel id (or `concord:<community-id>:<channel-id>`): a name resolves inbound messages and then loses every notice at send time. Plain `hng projects --json` lists the map only. |
@@ -273,6 +273,16 @@ manual — run `ngit skill install` for the rest.
   plugin's `channel_context` setting (adapter side, so a Hermes config edit and gateway restart,
   not a daemon restart). The daemon only has to answer the scoped `history` op — pointing the
   adapter at a daemon too old to scope it is safe: it warns once and runs the turn bare.
+- **A thread session answers from its seed, and the seed is frozen.** Where a channel sets
+  `concord.threads.session: thread`, a message that quotes another gets a session of its own,
+  labelled `concord:<community>:<channel>:<root>` in `hng status` (and `…#2`, `#3` once it has
+  aged out and re-opened). Its first turn carries `thread_seed` — the channel as it stood when
+  the thread opened, copied once — and no later turn reads the room, so a complaint that the
+  agent "does not know what we just said in the channel" from inside a thread is the option
+  working as designed, not a fault: point at the room's own session for channel-wide answers.
+  A thread session quiet for `idle_hours` (default 72) is deleted by the next thread turn and the
+  next message re-opens it; if a revived thread looks amnesiac, that is the age-out, not a lost
+  seed.
 - Key every `concord.projects` entry by the channel **id** (hex), or by the whole
   `concord:<community-id>:<channel-id>` string. A friendly name resolves inbound messages
   fine and looks correct, but a scheduled pass that names the channel by id cannot match it,

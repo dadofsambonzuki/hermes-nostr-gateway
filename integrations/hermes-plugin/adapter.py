@@ -947,6 +947,11 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         # or `concord:…`). A prompt's session key must be built for the identity the turn ran
         # under, or the gate lands in `agent:main` and no reaction can resolve it.
         self._chat_profiles: OrderedDict[str, str] = OrderedDict()
+        # The thread a conversation's last turn ran in, when its channel gives a thread its
+        # own session. Only the approval-key fallback needs it — the frame itself carries the
+        # thread — but a gate raised inside a thread has to be keyed like the thread, not the
+        # room, or a reaction on its prompt resolves nothing.
+        self._chat_threads: OrderedDict[str, str] = OrderedDict()
         # What this process has already delivered, so a replayed reply (Hermes' recovery
         # path, a retried send, a racing duplicate) is not published a second time.
         self._delivery_dedupe = DeliveryDedupe(dedupe_window_seconds(config))
@@ -1069,7 +1074,15 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         if not (callable(build) and callable(key_of)):
             return ""
         try:
-            source = build(chat_id=chat_id, chat_type="dm", user_id=chat_id)
+            try:
+                source = build(chat_id=chat_id, chat_type="dm", user_id=chat_id,
+                               # A gate raised inside a thread is keyed like the thread: the
+                               # same `thread_id` Hermes keyed the turn with, or the chat alone.
+                               thread_id=self._chat_thread(chat_id) or None)
+            except TypeError:
+                # A host whose source builder does not take `thread_id` keeps working: a gate
+                # raised in a thread is then unanswerable by reaction, exactly as before.
+                source = build(chat_id=chat_id, chat_type="dm", user_id=chat_id)
             # The turn that opened the gate ran under this profile, so the gate's key is in
             # `agent:<profile>:…`. Without it the lookup is the default namespace's and the
             # reaction resolves nothing — a routed channel's confirmations would be silent.
@@ -1099,6 +1112,33 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         known.move_to_end(chat_id.strip().lower())
         while len(known) > MAX_TRACKED_APPROVALS * 8:
             known.popitem(last=False)
+
+    def _chat_thread(self, chat_id: str) -> str:
+        """The thread the conversation's last turn ran in, or "" for the flat session."""
+        known = getattr(self, "_chat_threads", None)
+        if not isinstance(known, dict):
+            return ""
+        return str(known.get((chat_id or "").strip().lower()) or "")
+
+    def _remember_chat_thread(self, chat_id: str, thread_id: str) -> None:
+        """Remember (or forget) the thread a conversation's turns run in, newest few.
+
+        Forgetting matters: the room's own next message is a flat turn, and a gate it raises
+        must be keyed flat again rather than under the thread that happened to speak last.
+        """
+        chat_id = (chat_id or "").strip().lower()
+        if not chat_id:
+            return
+        known = getattr(self, "_chat_threads", None)
+        if not isinstance(known, OrderedDict):
+            known = self._chat_threads = OrderedDict()
+        if thread_id:
+            known[chat_id] = thread_id
+            known.move_to_end(chat_id)
+            while len(known) > MAX_TRACKED_APPROVALS * 8:
+                known.popitem(last=False)
+        else:
+            known.pop(chat_id, None)
 
     def _approval_refusal(self, session_key: str, actor: str, request_id: str) -> tuple[bool, str]:
         """Whether *actor* may answer this gate, and the requester's name when they may not.
@@ -1778,7 +1818,20 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         # The room's own preceding lines, attached to an already-gated turn as context.
         # Hermes prepends `channel_context` to the trigger text; the trigger itself is
         # unchanged, so nothing here can start a second turn or widen delivery.
-        channel_context = await self._channel_context(frame)
+        #
+        # A thread's session is the exception, and the whole point of it: it does not follow
+        # the room. Its one window on the channel is the frozen seed the gateway copied when
+        # the session opened (`thread_seed` on the frame that opened it), so a thread turn
+        # asks for no history and later channel traffic never leaks in. `thread_session` is
+        # what makes the session distinct; the chat stays the channel, so the reply still
+        # lands in the room.
+        thread_session = str(frame.get("thread_session") or "").strip()
+        thread_seed = str(frame.get("thread_seed") or "") if thread_session else ""
+        if thread_session:
+            channel_context = thread_seed or None
+        else:
+            channel_context = await self._channel_context(frame)
+        self._remember_chat_thread(conversation, thread_session)
         source = SessionSource(
             platform=self.platform,
             chat_id=conversation,
@@ -1788,6 +1841,10 @@ class NostrGatewayAdapter(BasePlatformAdapter):
             user_name=_short(sender),
             role_authorized=authoritative,
             message_id=message_id,
+            # Hermes keys a session on chat id *and* thread id, so a thread gets its own
+            # `agent:<profile>:nostr:dm:<conversation>:<thread session>` while `chat_id`
+            # stays the room the reply belongs to. `None` is the flat channel session.
+            thread_id=thread_session or None,
             # The identity the gateway routed this conversation to. `None` (everything the
             # `profiles` block does not route) keeps the historical behaviour: the receiving
             # profile runs the turn.

@@ -64,6 +64,7 @@ from .planes.concord.channels import ChannelStream
 from .planes.concord.channels import is_conversation as is_concord_conversation
 from .planes.concord.channels import stream_key as concord_stream_key
 from .planes.concord.plane import ConcordPlane, InviteVerdict, channel_notice, npub_of
+from .planes.concord.threads import ThreadSettings
 from .planes.marmot import (
     MarmotControl,
     MarmotError,
@@ -507,6 +508,10 @@ class Gateway:
             "bots": cfg.get("bots"),
         }, bot_lookup=self.bots.is_bot, echo_lookup=self._echo_lookup)
         self.cfg_concord = cfg.get("concord") or {}
+        #: Whether a thread is its own session, and what a new one is told about the room.
+        #: Parsed here so a bad `threads:` block stops `hng serve` instead of leaving the
+        #: channel silently flat; `hng status` prints it back.
+        self.thread_settings = ThreadSettings.from_config(self.cfg_concord.get("threads"))
         #: Where a confirmation may be asked, and whose word needs none. Config only:
         #: the plane that needs it says so through `self.control`, never a hard-coded key.
         self.control = ControlConfig.from_config(cfg.get("control"))
@@ -521,7 +526,8 @@ class Gateway:
             solo_max_members=int(self.cfg_concord.get("solo_max_members", 2)),
             projects=self.projects,
             control=self.control,
-            reply_in_thread=concord_thread_replies(self.cfg_concord.get("threads")))
+            reply_in_thread=concord_thread_replies(self.cfg_concord.get("threads")),
+            threads=self.thread_settings)
         #: The channel addresses the concord read workers are subscribed to, and their tasks.
         self._concord_tasks: list[asyncio.Task[None]] = []
         self._concord_authors: tuple[str, ...] = ()
@@ -1827,7 +1833,14 @@ class Gateway:
                     "conversation": conversation,
                     "error": f"no readable Concord channel for {conversation!r}"}
         invite, stream = found
+        # Two resolutions of one reply anchor, each for its own job. `_thread_for` decides
+        # whether the answer is *published* as a NIP-22 comment inside a thread
+        # (`concord.threads.reply`, default on); `_quote_for` is the *wrap* a flat answer's
+        # `q` names, which is also what the thread session keys on. A threaded answer keys
+        # on `thread.root`, never on the parent's wrap: a comment row's parent is not the
+        # thread's root, and keying on it would open a second session for one thread.
         thread = self._thread_for(reply_to) if self.concord.reply_in_thread else None
+        quote = self._quote_for(reply_to)
         try:
             # The same grant the read path opens this channel with, so what we publish is
             # what `handle_channel` (and every other member's client) can read back. A
@@ -1836,7 +1849,7 @@ class Gateway:
             built = await asyncio.to_thread(
                 concord_write.build_channel_message, self.crypto.keys, invite,
                 stream.channel_id, text, channel_key=stream.key, epoch=stream.epoch,
-                quote=None if thread else self._quote_for(reply_to), thread=thread)
+                quote=None if thread else quote, thread=thread)
             concord_write.verify_envelope(
                 built, concord_stream_key(invite, stream, stream.key))
         except Exception as exc:  # noqa: BLE001 - report, do not kill the socket
@@ -1848,6 +1861,13 @@ class Gateway:
         ok = any(outcome == "ok" for outcome in results.values())
         rumor, wrap = built["rumor"], built["wrap"]
         if ok:
+            # The anchor is the thread this answer was *published* into — `thread.root` for
+            # a comment, never the parent's wrap — and falls back to the quoted message when
+            # the answer is flat. A flat answer still joins the thread it answers, so a
+            # reply to it resolves to the same root instead of looking like a new thread.
+            anchor = thread.root if thread else (quote[0] if quote else None)
+            thread_root, thread_session = self.concord.thread_for_outbound(
+                stream.chat_id, anchor)
             from .store import Inbound as _Inbound
             self.store.add(_Inbound(
                 id=str(rumor["id"]), wrapper_id=str(wrap["id"]), sender=self.me,
@@ -1859,6 +1879,7 @@ class Gateway:
                 reply_to=thread.root if thread else reply_to,
                 plane="concord", reach="sent", authority="self", rule="outbound",
                 why="sent by us", route=route or None,
+                thread_root=thread_root, thread_session=thread_session,
             ))
             # Queued through the writer, so flush before marking it delivered or our own
             # message sits in `pending` as if it never went out. Bounded: the message is
@@ -2098,6 +2119,12 @@ class Gateway:
             "blocked": stats["blocked"],
             "drops": {**self.store.drop_counts(self.drops_ttl_seconds),
                       "ttl_hours": self.drops_ttl_seconds / 3600},
+            # Whether a thread is its own session (`concord.threads`), and the sessions that
+            # are live right now. A thread session is `concord:<community>:<channel>:<root>`,
+            # so this is also the answer to "which session answered that thread".
+            "threads": {**self.thread_settings.as_dict(),
+                        "sessions": [session.as_dict()
+                                     for session in self.concord.threads.live()]},
             "invites": stats["invites"],
             "invites_held": stats["invites_held"],
             "media": {
@@ -2339,6 +2366,16 @@ class Gateway:
                 "mode": addressing.canonical(row["mode"]),
                 "replay": True,
             }
+            # The same thread the first delivery named: a replayed turn must run in the
+            # session it was queued for, not in the room's flat one, and the message that
+            # opens a thread session carries its seed again so a lost first attempt still
+            # starts the session with its bearings.
+            if row.get("thread_root"):
+                frame["thread_root"] = row["thread_root"]
+            if row.get("thread_session"):
+                frame["thread_session"] = row["thread_session"]
+            if row.get("thread_seed"):
+                frame["thread_seed"] = row["thread_seed"]
             # A shaped-away row is context, not a turn. Its text is in the store and
             # `history` shows it; `superseded_by` names the newer message that replaced it
             # (absent when the age horizon is what aged it out).

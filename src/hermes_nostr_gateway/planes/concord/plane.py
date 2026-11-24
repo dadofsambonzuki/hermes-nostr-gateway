@@ -28,6 +28,7 @@ from .channels import ChannelStream, decides, has_mention
 from .channels import streams as channel_streams
 from .derive import ConcordError, GroupKey
 from .read import Invite, open_wrap, same_community, verify_bundle
+from .threads import ThreadSessions, ThreadSettings
 
 log = logging.getLogger("hng.plane.concord")
 
@@ -61,6 +62,34 @@ def reply_target(tags: Iterable[Any], kind: int) -> Optional[str]:
 #: NIP-25 reaction. It shares the channel and the wrapper with chat, but it is an answer
 #: to a message, never a message: it must not run the instruction path or wake an agent.
 REACTION_KIND = 7
+
+
+def quote_target(tags: Iterable[Any], kind: int) -> Optional[str]:
+    """The thread a channel message joins — the root its session keys on — or None.
+
+    One thread is one session, so this must name the same root as `reply_target` for any
+    message that carries a thread pointer, whichever id shape the client used:
+
+    * a NIP-22 comment (`kind 1111`) is resolved by `reply_target` itself — uppercase `E`
+      is the thread's root, and a comment that wrote only its parent falls back to `e`;
+    * a Concord reply carries `q`, the *wrap* of the message it answers — the room's own
+      shape, and what our flat answers use;
+    * any other message may carry the DM-shaped `e` (an answer marker), which names a rumor id.
+
+    Precedence when a client writes more than one tag: a comment's `E` root wins over an
+    inline `q`; otherwise `q` wins over `e`, because a Concord reply's quote is its thread
+    pointer while `e` is the generic answer marker. `ThreadSessions.root_for` canonicalises
+    a wrap id or a rumor id to the same root row, so the shapes converge on one session;
+    the order only decides which pointer wins if a message carries two.
+    """
+    if int(kind) == COMMENT_KIND:
+        return reply_target(tags, kind)
+    tags = [tag for tag in tags or [] if isinstance(tag, list) and len(tag) >= 2 and tag[1]]
+    for wanted in ("q", "e"):
+        for tag in tags:
+            if tag[0] == wanted:
+                return str(tag[1])
+    return None
 
 
 def npub_of(pubkey_hex: str) -> str:
@@ -210,7 +239,8 @@ class ConcordPlane:
     def __init__(self, store: Store, *, solo_max_members: int = 2,
                  projects: Optional[ProjectMap] = None,
                  control: Optional[ControlConfig] = None,
-                 reply_in_thread: bool = True):
+                 reply_in_thread: bool = True,
+                 threads: Optional[ThreadSettings] = None):
         self.store = store
         #: A channel this small needs no mention: everything in it is addressed to us.
         self.solo_max_members = max(1, int(solo_max_members))
@@ -227,6 +257,10 @@ class ConcordPlane:
         #: channel -> checkout map. Optional: with no config nothing resolves, and the
         #: plane behaves exactly as before.
         self.projects = projects
+        #: Whether a thread is its own session, and what a new one is told about the room.
+        #: Optional, and the safe default: with no config every channel is flat, which is
+        #: exactly the behaviour that predates this block.
+        self.threads = ThreadSessions(store, threads)
         #: Where a confirmation goes and who needs none. Optional, and the safe default:
         #: with no control config nobody is trusted, so every invite waits for a human.
         self.control = control
@@ -363,7 +397,32 @@ class ConcordPlane:
             blocked_reason=decision.blocked_reason,
             interval_s=decision.interval_s,
         )
+        # A thread in a room that treats threads as work units gets its own session: the root
+        # is the message this one quotes, and the channel keeps the flat session for everything
+        # said outside a thread. `deliverable` is the policy's `immediate`: a message that can
+        # become a turn, rather than a backfilled row nobody will answer.
+        self.threads.attach(
+            msg, conversation=stream.chat_id, channel_id=stream.channel_id,
+            channel_name=stream.name, quote=quote_target(tags, kind),
+            deliverable=decision.reach == "immediate")
         return msg if self.store.add(msg) else None
+
+    def thread_for_outbound(self, conversation: str,
+                            quote: Optional[str]) -> tuple[str, str]:
+        """`(root, session)` our own reply to *quote* belongs to, or ("", "").
+
+        The send path stamps the row it stores with this, so a reply *to our answer* resolves
+        to the thread it was said in instead of looking like the start of a new one. No
+        session is opened here: our own words must not create one for a thread nobody has
+        spoken in.
+        """
+        found = self.channel_for_conversation(conversation)
+        if found is None:
+            return "", ""
+        _invite, stream = found
+        return self.threads.for_outbound(
+            conversation=stream.chat_id, channel_id=stream.channel_id,
+            channel_name=stream.name, quote=quote)
 
     def _reaction(self, stream: ChannelStream, rumor: dict[str, Any], wrapper_id: str,
                   policy: Any, *, sender: str, addressing: bool,
