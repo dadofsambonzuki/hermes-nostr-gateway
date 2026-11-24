@@ -319,8 +319,11 @@ class ThreadSessions:
         `deliverable` is "this message can become a turn" (the policy said `immediate`). A
         backfilled or digested message joins an existing thread but opens nothing: a session
         created for a message nobody will answer is a bookkeeping entry that then has to be
-        aged out. `create=False` is the outbound half — our own reply joins the thread it
-        answers, so a reply to it resolves to the same root, but it never opens a session.
+        aged out. It does not take the seed either — a digested message travels in a digest
+        frame, which is not the thread's session, so a snapshot handed to it would be
+        discarded and the session left amnesiac for life. `create=False` is the outbound
+        half — our own reply joins the thread it answers, so a reply to it resolves to the
+        same root, but it never opens a session.
         """
         if not quote or not self.enabled(channel_id=channel_id, channel_name=channel_name):
             return
@@ -336,9 +339,11 @@ class ThreadSessions:
             self.store.touch_thread_session(session.id, stamp)
         if session is not None:
             msg.thread_session = session.id
-            if session.seeded_at is None and session.seed:
+            if deliverable and session.seeded_at is None and session.seed:
                 # The first turn the session gets carries the whole snapshot; after that the
-                # session's own history is the room, and the channel is not re-read.
+                # session's own history is the room, and the channel is not re-read. Only a
+                # message that becomes its own turn can carry it: a digested or dropped one
+                # has no message frame, so handing it the seed would spend it on nothing.
                 msg.thread_seed = session.seed
                 self.store.mark_thread_seeded(session.id, stamp)
                 log.info("concord thread session %s opened with %d seed line(s)",

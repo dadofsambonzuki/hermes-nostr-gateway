@@ -598,6 +598,68 @@ def test_a_refused_message_does_not_swallow_the_seed(tmp_path):
         assert live.thread_seed == "room context"
 
 
+def test_a_digested_reply_cannot_swallow_the_seed(tmp_path):
+    """Only the turn that carries a message frame may spend the snapshot.
+
+    The refused-opener path withdraws the marker when the age window refuses the message that
+    would have carried the seed. The next message in the thread is often one the policy will
+    not turn into a turn: it is digested, and a digest frame carries no
+    `thread_session`/`thread_seed` at all. If a digested message can take the snapshot, the
+    seed is spent on a frame that cannot deliver it and the session stays amnesiac for life.
+    """
+    import time
+
+    from hermes_nostr_gateway.gateway import Gateway
+
+    plane, store, invite, channel, nathan, me = two_person_plane(tmp_path)
+    conversation = room_of(invite)
+    opening = say(nathan, invite, channel, "the deploy is red")
+    deliver(plane, opening["wrap"], nathan, me)
+
+    # The thread's first turn opens the session and carries the seed...
+    first = deliver(plane, say(nathan, invite, channel, "it is the migration step",
+                               quote=opening["wrap"]["id"])["wrap"], nathan, me)
+    assert first.thread_seed
+
+    # ...and the age window refuses it: the round-1 withdrawal hands the seed back.
+    gateway = Gateway.__new__(Gateway)
+    gateway.store = store
+    gateway._emit = lambda msg: None
+    first.created_at = int(time.time()) - 4 * 86400
+    gateway._deliver_inbound(first)
+    session = store.thread_session_for(conversation, first.thread_root)
+    assert session is not None and session["seeded_at"] is None
+
+    # A reply the policy digests still joins the thread, but it cannot become a turn.
+    class DigestPolicy:
+        def decide(self, **kwargs):
+            from hermes_nostr_gateway.policy import Decision
+            return Decision(reach="digest", interval_s=900, authority="none",
+                            rule="digest", why="quiet")
+
+        def authority_for(self, **kwargs):
+            return "none"
+
+    digested = plane.handle_channel(
+        "wss://relay.example",
+        say(nathan, invite, channel, "which migration?",
+            quote=first.wrapper_id)["wrap"],
+        DigestPolicy(), me_hex=me.public_key().to_hex(),
+        me_npub=me.public_key().to_bech32())
+    assert digested is not None
+    assert digested.thread_session == first.thread_session, "it no longer joins its thread"
+    assert digested.thread_seed == "", "a digested message took the seed"
+    session = store.thread_session_for(conversation, first.thread_root)
+    assert session is not None and session["seeded_at"] is None
+
+    # The next message that does become a turn carries the snapshot after all.
+    live = deliver(plane, say(nathan, invite, channel, "the migration, on staging",
+                              quote=first.wrapper_id)["wrap"], nathan, me)
+    assert live.thread_session == first.thread_session
+    assert live.thread_seed == first.thread_seed, "the snapshot was discarded"
+    assert store.thread_session_for(conversation, first.thread_root)["seeded_at"] is not None
+
+
 def test_a_quiet_room_cannot_accumulate_sessions(tmp_path):
     with Store(tmp_path / "bounded.db") as store:
         sessions = ThreadSessions(store, ThreadSettings.from_config(

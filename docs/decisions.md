@@ -1536,9 +1536,12 @@ messages before the opening message, then the opening message itself, oldest fir
 and rendered as context rather than as a request. It is composed at creation and travels with the
 one message that opens the session (`thread_seed`), so the turn that starts the session gets it
 and no later turn repeats it, and a replay of that message carries it again. It is never refreshed
-from the room. That is the whole trade: a session with tight context and no cross-talk, bought by
-giving up channel-wide awareness — and a thread that keeps reading the channel live would pay for
-both and save nothing.
+from the room. Only a message that becomes its own turn can carry it: a digested or dropped
+message joins the thread but has no message frame of its own (a digest frame belongs to the
+digest, not to the thread), so it neither takes the seed nor marks the session seeded — the
+snapshot waits for the next turn that will actually run. That is the whole trade: a session with
+tight context and no cross-talk, bought by giving up channel-wide awareness — and a thread that
+keeps reading the channel live would pay for both and save nothing.
 
 **Silence closes the session, so a busy room cannot accumulate them.** A thread session quiet for
 `idle_hours` (default 72 — the window the store keeps a message for) is deleted by the next thread
