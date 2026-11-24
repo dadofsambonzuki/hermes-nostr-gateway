@@ -10,12 +10,18 @@ always had. So it is configured per channel and defaults to `channel`, which is 
 ```yaml
 concord:
   threads:
+    reply: true               # master's setting: answer a threaded message in its thread
     session: channel          # channel (default) | thread
     seed: 20                  # channel messages copied in when a thread session opens
     idle_hours: 72            # silence after which a thread session is aged out
     channels:
       <channel id or name>: thread
 ```
+
+`reply` shares this block with the session posture, and the two are independent: it decides how
+an answer is published, these keys decide which Hermes session answers. It is validated by
+`gateway.concord_thread_replies` as a warning, never a load error — a chat preference must not
+stop the daemon booting — which is why `from_config` accepts it without parsing it.
 
 A message belongs to a thread when it answers one: a Concord reply quotes with the `q` tag
 naming the wrap of the message being answered (`write.build_channel_message`'s `quote`), which
@@ -127,7 +133,10 @@ class ThreadSettings:
         """Parse the block, refusing anything that would silently do nothing.
 
         A typo in this block has one quiet failure mode — the channel stays flat — so every
-        value is checked here, at load, where `hng serve` and every CLI command see it.
+        session value is checked here, at load, where `hng serve` and every CLI command see
+        it. `reply` is the documented exception: it belongs to the threaded-answer feature,
+        whose contract is a warning and the default rather than a boot failure, so it is
+        accepted here and validated in `gateway.concord_thread_replies`.
         """
         if raw is None:
             return cls()

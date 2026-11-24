@@ -39,7 +39,7 @@ CHAT_KINDS = (9, 1111)
 COMMENT_KIND = 1111
 
 
-def reply_target(tags: Iterable[Any], kind: int) -> Optional[str]:
+def reply_target(tags: Optional[Iterable[Any]], kind: int) -> Optional[str]:
     """The thread a channel message belongs to, or None for a flat message.
 
     A NIP-22 comment carries its thread's root as uppercase `E` and the message it answers
@@ -48,6 +48,8 @@ def reply_target(tags: Iterable[Any], kind: int) -> Optional[str]:
     `E` — a kind-9 message, or a comment from a client that only wrote `e` — falls back to
     `e`, which for a direct answer is the root anyway.
     """
+    tags = tags or []
+
     def first(letter: str) -> Optional[str]:
         return next((str(t[1]) for t in tags
                      if isinstance(t, list) and len(t) > 1 and t[0] == letter), None)
@@ -64,7 +66,7 @@ def reply_target(tags: Iterable[Any], kind: int) -> Optional[str]:
 REACTION_KIND = 7
 
 
-def quote_target(tags: Iterable[Any], kind: int) -> Optional[str]:
+def quote_target(tags: Optional[Iterable[Any]], kind: int) -> Optional[str]:
     """The thread a channel message joins — the root its session keys on — or None.
 
     One thread is one session, so this must name the same root as `reply_target` for any

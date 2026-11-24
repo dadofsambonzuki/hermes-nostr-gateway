@@ -139,6 +139,26 @@ def test_the_thread_setting_defaults_on_and_reads_the_words():
     assert concord_thread_replies("nonsense") is True
 
 
+def test_one_block_carries_both_features(tmp_path, no_follows):
+    """The documented `concord.threads` block starts a gateway with both features read.
+
+    `reply` decides how an answer is published and the session keys decide which session
+    answers. A strict parser on either side would reject the other feature's key, so the
+    block is only valid if the combined example boots.
+    """
+    me = sdk.Keys.generate()
+    gateway = _gateway(tmp_path, me, concord={"threads": {
+        "reply": True, "session": "thread", "seed": 20, "idle_hours": 72,
+        "channels": {CHANNEL_ID: "thread"}}})
+    try:
+        assert gateway.concord.reply_in_thread is True
+        assert gateway.concord.threads.enabled(channel_id=CHANNEL_ID)
+        assert gateway.thread_settings.seed == 20
+        assert gateway.thread_settings.channels == {CHANNEL_ID: "thread"}
+    finally:
+        gateway.store.close()
+
+
 # ── the send path ───────────────────────────────────────────────────────────
 
 async def test_a_threaded_message_is_answered_in_its_thread(tmp_path, monkeypatch,
@@ -368,5 +388,107 @@ async def test_the_threaded_answer_reads_back_as_part_of_the_same_thread(
             assert read_back.content == "round trip"
             assert read_back.reply_to == root.id
             assert read_back.conversation == chat
+    finally:
+        gateway.store.close()
+
+
+# ── the two features compose ────────────────────────────────────────────────
+
+async def test_a_reply_to_the_agents_answer_stays_in_the_one_thread_session(
+        tmp_path, monkeypatch, no_follows):
+    """A threaded answer is a comment *and* the session the thread already had.
+
+    Master's send path publishes a kind-1111 comment naming the thread root; this branch
+    stamps the outbound row so the next reply resolves the same thread. Keying on the
+    parent's wrap instead of `thread.root` would open a second session for one thread —
+    the defect class the session feature exists to prevent, one layer up.
+    """
+    nathan, me = sdk.Keys.generate(), sdk.Keys.generate()
+    nathan_hex = nathan.public_key().to_hex()
+    me_hex = me.public_key().to_hex()
+    invite = make_invite(nathan_hex)
+    channel = room_channel(invite)
+    sent = captured_publish(monkeypatch)
+    gateway = _gateway(tmp_path, me, concord={
+        "threads": {"channels": {CHANNEL_ID: "thread"}}})
+    chat = ch.chat_id(invite.community_id.hex(), CHANNEL_ID)
+    try:
+        gateway.concord.set_streams(invite, [channel], {nathan_hex, me_hex})
+        policy, root, reply = _thread(gateway, invite, channel, nathan, me)
+        # The inbound reply opened a thread session of its own in a thread-mode room.
+        assert reply.thread_session
+        assert reply.thread_root == root.wrapper_id
+
+        frame = await gateway.send(to=chat, text="answering in the thread",
+                                   reply_to=reply.id)
+        assert frame["ok"] is True, frame
+
+        opened = _opened(gateway, invite, channel, chat, sent)
+        assert opened["kind"] == 1111
+        assert ["E", root.id, "", nathan_hex] in opened["tags"]
+        answer = gateway.store.rumor(frame["message_id"])
+        assert answer["thread_session"] == reply.thread_session
+        assert answer["thread_root"] == reply.thread_root
+        assert answer["reply_to"] == root.id
+
+        # A comment stored before this room opted in: `reply_to` names the root, but the
+        # row carries no `thread_root` stamp. The answer must key on the comment's root
+        # (`thread.root`), not on the parent wrap it was stored under — that wrap resolves
+        # to no session, and the first reply to the answer would open a second one.
+        gateway.store.add(Inbound(
+            id="cc" * 32, wrapper_id="dd" * 32, sender=nathan_hex, kind=1111,
+            created_at=int(time.time()) - 5, content="before the opt-in",
+            conversation=chat, reply_to=root.id, plane="concord",
+            reach="immediate", authority="instructions", rule="family", why="mention"))
+        await gateway.store.flush()
+        legacy = await gateway.send(to=chat, text="still the same thread",
+                                    reply_to="cc" * 32)
+        assert legacy["ok"] is True, legacy
+        legacy_row = gateway.store.rumor(legacy["message_id"])
+        assert legacy_row is not None
+        assert legacy_row["thread_session"] == reply.thread_session
+        assert legacy_row["thread_root"] == reply.thread_root
+
+        # A further reply to the agent's answer, shaped the way Armada writes it: `E` names
+        # the thread root, `e` the message answered (our answer's rumor id).
+        further_wrap = _wrap(
+            nathan, invite, channel, kind=1111, content="one more",
+            tags=_comment_tags(root=root.id, root_author=nathan_hex,
+                               parent=frame["message_id"], parent_author=me_hex,
+                               parent_kind=1111))
+        further = _read(gateway.concord, further_wrap, policy, me)
+        assert further is not None
+        assert further.thread_root == reply.thread_root
+        assert further.thread_session == reply.thread_session, (
+            "a reply to the agent's answer opened a second session for one thread")
+    finally:
+        gateway.store.close()
+
+
+async def test_reply_off_keeps_the_threads_session(tmp_path, monkeypatch, no_follows):
+    """`reply: false` changes how the answer is published, not which session answered."""
+    nathan, me = sdk.Keys.generate(), sdk.Keys.generate()
+    nathan_hex = nathan.public_key().to_hex()
+    invite = make_invite(nathan_hex)
+    channel = room_channel(invite)
+    sent = captured_publish(monkeypatch)
+    gateway = _gateway(tmp_path, me, concord={
+        "threads": {"reply": False, "channels": {CHANNEL_ID: "thread"}}})
+    chat = ch.chat_id(invite.community_id.hex(), CHANNEL_ID)
+    try:
+        gateway.concord.set_streams(invite, [channel],
+                                    {nathan_hex, me.public_key().to_hex()})
+        _, root, reply = _thread(gateway, invite, channel, nathan, me)
+        assert reply.thread_session, "the session posture is independent of the reply shape"
+
+        frame = await gateway.send(to=chat, text="flat by configuration",
+                                   reply_to=reply.id)
+        assert frame["ok"] is True, frame
+        opened = _opened(gateway, invite, channel, chat, sent)
+        assert opened["kind"] == 9, "reply: false must not publish a threaded answer"
+
+        answer = gateway.store.rumor(frame["message_id"])
+        assert answer["thread_session"] == reply.thread_session
+        assert answer["thread_root"] == reply.thread_root
     finally:
         gateway.store.close()

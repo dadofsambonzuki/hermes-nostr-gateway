@@ -138,6 +138,30 @@ def test_a_whole_plane_can_opt_in_and_then_one_room_opt_out():
     assert settings.mode_for(channel_name="family-chat") == MODE_CHANNEL
 
 
+def test_the_documented_block_carries_both_features_keys():
+    """`concord.threads` is one block shared with the threaded-answer setting.
+
+    The example an operator copies carries `reply` (how an answer is published) beside the
+    session keys (which session answers). Both features must read it: a block that was
+    valid on master may not stop `hng serve`, and a bad `reply` stays a warning rather
+    than becoming the load error the session keys raise on purpose.
+    """
+    from hermes_nostr_gateway.gateway import concord_thread_replies
+
+    documented = {"reply": True, "session": MODE_THREAD, "seed": 20,
+                  "idle_hours": 72, "channels": {"general": MODE_THREAD}}
+    settings = ThreadSettings.from_config(documented)
+    assert settings.session == MODE_THREAD
+    assert settings.mode_for(channel_name="general") == MODE_THREAD
+    assert settings.seed == 20 and settings.idle_hours == 72
+    assert concord_thread_replies(documented) is True
+
+    # `reply` is master's chat preference: lenient by design, so a bad value is a warning
+    # and the default, never a load error.
+    assert ThreadSettings.from_config({"reply": "sometimes"}).session == MODE_CHANNEL
+    assert concord_thread_replies({"reply": "sometimes"}) is True
+
+
 @pytest.mark.parametrize(
     "raw, needle",
     [
@@ -344,16 +368,20 @@ def test_a_message_that_cannot_become_a_turn_opens_no_session(tmp_path):
 def test_the_thread_marker_is_whichever_one_the_room_used():
     # The room's own shape: `q` names the wrap of the message being answered.
     tags = [["channel", GENERAL], ["epoch", "0"], ["q", "ab" * 32, "", "cd" * 32]]
-    assert quote_target(tags) == "ab" * 32
+    assert quote_target(tags, 9) == "ab" * 32
     # A NIP-22 comment scopes itself with `E` (root) and `e` (parent): the root is the thread.
-    assert quote_target([["E", "aa" * 32], ["e", "bb" * 32]]) == "aa" * 32
-    # A client that marks a reply the DM way still gets a thread, and `q` wins over both.
-    assert quote_target([["e", "bb" * 32]]) == "bb" * 32
-    assert quote_target([["e", "bb" * 32], ["q", "ab" * 32]]) == "ab" * 32
-    assert quote_target([["channel", GENERAL]]) is None
-    assert quote_target([["q"]]) is None
-    assert quote_target([]) is None
-    assert quote_target(None) is None
+    assert quote_target([["E", "aa" * 32], ["e", "bb" * 32]], 1111) == "aa" * 32
+    # A comment that wrote no `E` falls back to its parent, exactly as `reply_target` does.
+    assert quote_target([["e", "bb" * 32]], 1111) == "bb" * 32
+    # A comment's `E` root wins over an inline `q`: the root is the thread's own pointer.
+    assert quote_target([["q", "ab" * 32], ["E", "aa" * 32]], 1111) == "aa" * 32
+    # A Concord reply's `q` wins over the generic answer marker on a kind-9 message.
+    assert quote_target([["e", "bb" * 32]], 9) == "bb" * 32
+    assert quote_target([["e", "bb" * 32], ["q", "ab" * 32]], 9) == "ab" * 32
+    assert quote_target([["channel", GENERAL]], 9) is None
+    assert quote_target([["q"]], 9) is None
+    assert quote_target([], 9) is None
+    assert quote_target(None, 9) is None
 
 
 # ── aging out ───────────────────────────────────────────────────────────────
