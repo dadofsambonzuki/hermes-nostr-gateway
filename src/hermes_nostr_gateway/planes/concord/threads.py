@@ -20,7 +20,9 @@ concord:
 A message belongs to a thread when it answers one: a Concord reply quotes with the `q` tag
 naming the wrap of the message being answered (`write.build_channel_message`'s `quote`), which
 is also what an agent's own reply carries, and the plane reads the `E`/`e` a NIP-22 comment
-scopes itself with as the same thing (`plane.quote_target`). The root is that message, inherited
+scopes itself with as the same thing (`plane.quote_target`). Both shapes resolve to one root:
+the opening message is named by its **wrap**, whichever id the client quoted, so one thread
+is one session however its messages address it. The root is that message, inherited
 through the chain — a reply to a reply carries the root it already has, so a long thread does
 not walk to its own beginning on every message, and a reply to our own answer stays in the
 thread it belongs to rather than opening a second one.
@@ -38,10 +40,13 @@ thread does not fork the room.
 **Silence closes the session.** A thread session older than `idle_hours` is deleted, so a
 room with a hundred threads that each died a week ago holds nothing. The next message in
 that thread opens the next generation, whose id is the same root with `#2` (and so on): a
-genuinely fresh key for Hermes, and a label that still says which thread answered. Closing
-is the gateway's half only — delete what it tracks and stop using the key — because a Hermes
-session's own lifecycle is Hermes': the gateway never reaches into the host's session store,
-and the aged-out key is simply never spoken to again.
+genuinely fresh key for Hermes, and a label that still says which thread answered. The
+generation is counted apart from the live row it names, because the row is what the age-out
+deletes: a deleted row must not let a revived thread reuse a key Hermes has already keyed,
+or the new seed would land in the old, closed context. Closing is the gateway's half only —
+delete what it tracks and stop using the key — because a Hermes session's own lifecycle is
+Hermes': the gateway never reaches into the host's session store, and the aged-out key is
+simply never spoken to again.
 """
 
 from __future__ import annotations
@@ -332,8 +337,8 @@ class ThreadSessions:
         if create:
             # Bounded by construction: every thread turn is also the moment the sessions
             # that went quiet are deleted, so the table only ever holds threads that spoke
-            # inside the window. After the generation is read — a deleted row cannot tell a
-            # revived thread from a thread that never existed.
+            # inside the window. The generation counter lives elsewhere and survives this
+            # prune by design: a deleted row must not let a revived thread reuse its key.
             self.store.prune_thread_sessions(stamp - self.settings.idle_seconds)
 
     def _resume(self, conversation: str, root: str, *, now: int) -> Optional[ThreadSession]:
@@ -356,18 +361,29 @@ class ThreadSessions:
         lookup goes through the writer too: a reply and the message it answers often arrive
         in one relay batch, and the root of a new thread is exactly the row the seed has to
         name.
+
+        Both ways a client can name a message resolve here. A Concord `q` carries the wrap
+        id; a NIP-22 comment's `E`/`e` carries the rumor id a reader sees. A thread is one
+        root, so when the quote names the opening message's rumor id the root returned is
+        that message's **wrap** — the same label the `q` shape produces, and the one
+        `thread_session` (and `hng status`) is keyed on. Without this, one thread would
+        open two sessions and pay for two contexts.
         """
-        row = self.store.row_by_wrapper(str(quote or ""))
+        key = str(quote or "")
+        row = self.store.row_for_quote(key)
         if row:
             inherited = str(row.get("thread_root") or "").strip()
             if inherited:
                 return inherited
-        return str(quote or "")
+            wrapper = str(row.get("wrapper_id") or "").strip()
+            if wrapper:
+                return wrapper
+        return key
 
     def _open(self, msg: Inbound, *, conversation: str, root: str,
               channel_name: str, now: int) -> ThreadSession:
         """Create the session for a root, with the seed composed once from the store."""
-        generation = self.store.thread_generation(conversation, root) + 1
+        generation = self.store.next_thread_generation(conversation, root, now=now)
         session_id = f"{conversation}:{root}" + (f"#{generation}" if generation > 1 else "")
         seed, lines = self._snapshot(msg, conversation=conversation, root=root,
                                      channel_name=channel_name)

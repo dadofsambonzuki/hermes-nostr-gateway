@@ -212,6 +212,8 @@ quiet) and, **on the one message that opens the session only**, `thread_seed` â€
 it stood when the thread opened, copied once and never refreshed. A client keys its session on
 `thread_session` and gives the turn `thread_seed` as context instead of re-reading the
 conversation: a thread that follows the room live is a channel session with extra steps. The
+root is the opening message's *wrap*, so a reply that quotes the rumor id instead (a NIP-22
+comment's `E`) keys the same session; one thread never gets two. The
 frame's `conversation` stays the channel, so the reply lands in the room it came from. A
 channel-level message (no quote), and every message in a channel that has not opted in, carries
 none of the three and behaves exactly as it always did.

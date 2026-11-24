@@ -390,6 +390,156 @@ def test_silence_ages_a_thread_session_out(tmp_path):
         assert [row["id"] for row in store.thread_sessions()] == [second.thread_session]
 
 
+def test_the_generation_survives_another_threads_prune(tmp_path):
+    """A thread revived after its row was pruned never gets its old key back.
+
+    The stale row is normally deleted by the *next thread turn anywhere* — not by the
+    thread itself speaking — so a count read from the live rows is the wrong clock: the row
+    that held generation 1 is exactly the row that is gone when the thread comes back.
+    Hermes keeps the session it keyed and would resume its history, so reuse is a silent
+    resurrection of the context the age-out exists to drop.
+    """
+    with Store(tmp_path / "revive.db") as store:
+        sessions = ThreadSessions(store, ThreadSettings.from_config(
+            {"session": "thread", "idle_hours": 1, "seed": 2}))
+        conversation = "concord:" + "aa" * 32 + ":" + GENERAL
+        root_a, root_b, root_c = "aa" * 32, "bb" * 32, "cc" * 32
+
+        first = _inbound("m1", "hello", at=1_000, conversation=conversation)
+        sessions.attach(first, conversation=conversation, channel_id=GENERAL,
+                        channel_name="general", quote=root_a, now=1_000)
+        store.add(first)
+        assert first.thread_session == f"{conversation}:{root_a}"
+
+        # Another thread speaks two hours later; its turn prunes A's stale row.
+        other = _inbound("m2", "another thread", at=10_000, conversation=conversation)
+        sessions.attach(other, conversation=conversation, channel_id=GENERAL,
+                        channel_name="general", quote=root_b, now=10_000)
+        store.add(other)
+        assert [row["id"] for row in store.thread_sessions()] == [other.thread_session]
+
+        # A comes back: a new generation, a new seed, and the old key is never used again.
+        revived = _inbound("m3", "back again", at=10_001, conversation=conversation)
+        sessions.attach(revived, conversation=conversation, channel_id=GENERAL,
+                        channel_name="general", quote=root_a, now=10_001)
+        store.add(revived)
+        assert revived.thread_session == f"{conversation}:{root_a}#2"
+        assert revived.thread_session != first.thread_session
+        assert revived.thread_seed, "the revived session is re-seeded from the room"
+        ids = [row["id"] for row in store.thread_sessions()]
+        assert first.thread_session not in ids
+        assert revived.thread_session in ids
+
+        # And it keeps counting: a second silence ages `#2` out and the next turn is `#3`.
+        third_room = _inbound("m4", "yet another", at=20_000, conversation=conversation)
+        sessions.attach(third_room, conversation=conversation, channel_id=GENERAL,
+                        channel_name="general", quote=root_c, now=20_000)
+        store.add(third_room)
+        again = _inbound("m5", "still here", at=20_001, conversation=conversation)
+        sessions.attach(again, conversation=conversation, channel_id=GENERAL,
+                        channel_name="general", quote=root_a, now=20_001)
+        assert again.thread_session == f"{conversation}:{root_a}#3"
+
+
+def test_an_upgraded_store_keeps_the_generation_it_already_spent(tmp_path):
+    """A store from before the counter table existed does not restart at generation 1.
+
+    The live rows are the only evidence the upgrade has of which keys are spent, so they
+    seed the counters once. Otherwise the first age-out after the upgrade would hand the
+    revived thread the key the old code had already used.
+    """
+    path = tmp_path / "upgrade.db"
+    with Store(path) as store:
+        store.add_thread_session(id="concord:c:g:r#2", conversation="concord:c:g",
+                                 root="r", generation=2, now=1_000)
+    with Store(path) as store:
+        assert store.next_thread_generation("concord:c:g", "r", now=2_000) == 3
+
+
+def test_one_thread_keys_one_session_whichever_id_the_client_quoted(tmp_path):
+    """`q` names the root's wrap, a NIP-22 `E` names its rumor id: one thread, one session.
+
+    Once threaded replies publish `E` = the root's rumor id (the id a reader sees), the two
+    shapes arrive for the same message. Keying them separately would give one thread two
+    contexts and two costs — the split the feature exists to prevent.
+    """
+    with Store(tmp_path / "quotes.db") as store:
+        sessions = ThreadSessions(store, ThreadSettings.from_config(
+            {"session": "thread", "seed": 0}))
+        conversation = "concord:c:g"
+        opening = _inbound("opening", "the deploy is red", at=1_000,
+                           conversation=conversation)
+        assert store.add(opening)
+
+        # A kind-1111 comment quotes the rumor id a reader sees; a Concord reply quotes the
+        # wrap. Same opening message, so same root and same session.
+        by_rumor = _inbound("by-rumor", "it is the migration", at=1_100,
+                            conversation=conversation)
+        sessions.attach(by_rumor, conversation=conversation, channel_id=GENERAL,
+                        channel_name="general", quote=opening.id, now=1_100)
+        by_wrap = _inbound("by-wrap", "looking now", at=1_200,
+                           conversation=conversation)
+        sessions.attach(by_wrap, conversation=conversation, channel_id=GENERAL,
+                        channel_name="general", quote=opening.wrapper_id, now=1_200)
+        assert by_rumor.thread_root == opening.wrapper_id
+        assert by_wrap.thread_root == opening.wrapper_id
+        assert by_rumor.thread_session == by_wrap.thread_session
+
+        # A reply to a reply, quoted by its rumor id, inherits the recorded root.
+        store.add(by_rumor)
+        deeper = _inbound("deeper", "and then?", at=1_300, conversation=conversation)
+        sessions.attach(deeper, conversation=conversation, channel_id=GENERAL,
+                        channel_name="general", quote=by_rumor.id, now=1_300)
+        assert deeper.thread_root == opening.wrapper_id
+        assert deeper.thread_session == by_rumor.thread_session
+        assert len(store.thread_sessions()) == 1
+
+
+def test_a_refused_message_does_not_swallow_the_seed(tmp_path):
+    """A seed composed for a turn the age window refuses is handed back, not lost.
+
+    `attach` marks the session seeded as soon as the snapshot is composed. The gateway's
+    age check runs after that and may refuse the message, and a refused row never replays
+    — so without withdrawing the marker the thread would stay amnesiac for its whole life.
+    """
+    import time
+
+    from hermes_nostr_gateway.gateway import Gateway
+
+    with Store(tmp_path / "refused.db") as store:
+        sessions = ThreadSessions(store, ThreadSettings.from_config(
+            {"session": "thread", "idle_hours": 24}))
+        conversation = "concord:c:g"
+        root = "aa" * 32
+        session_id = f"{conversation}:{root}"
+        store.add_thread_session(id=session_id, conversation=conversation, root=root,
+                                 generation=1, now=1_000, seed="room context", seed_lines=1)
+        store.mark_thread_seeded(session_id, 1_000)
+        seeded = store.thread_session_for(conversation, root)
+        assert seeded is not None and seeded["seeded_at"] is not None
+
+        refused = _inbound("m1", "old", at=1_000, conversation=conversation)
+        refused.created_at = int(time.time()) - 4 * 86400
+        refused.thread_session = session_id
+        refused.thread_seed = "room context"
+
+        gateway = Gateway.__new__(Gateway)
+        gateway.store = store
+        gateway._emit = lambda msg: None
+        gateway._deliver_inbound(refused)
+
+        assert refused.blocked_reason == "stale_or_future"
+        unseeded = store.thread_session_for(conversation, root)
+        assert unseeded is not None and unseeded["seeded_at"] is None
+
+        # The next live turn carries the snapshot that would otherwise have been lost.
+        live = _inbound("m2", "hello", at=2_000, conversation=conversation)
+        sessions.attach(live, conversation=conversation, channel_id=GENERAL,
+                        channel_name="general", quote=root, now=2_000)
+        assert live.thread_session == session_id
+        assert live.thread_seed == "room context"
+
+
 def test_a_quiet_room_cannot_accumulate_sessions(tmp_path):
     with Store(tmp_path / "bounded.db") as store:
         sessions = ThreadSessions(store, ThreadSettings.from_config(

@@ -1588,6 +1588,14 @@ class Gateway:
                 self.store.block_rumor(str(msg.id), reason)
             except Exception:  # noqa: BLE001 - the row may not exist (a CLI-built msg)
                 log.debug("could not mark %s blocked", getattr(msg, "id", "?"))
+            # The seed rides on one message. If that message never becomes a turn, the
+            # session must not count itself seeded or the snapshot is lost for good.
+            if getattr(msg, "thread_seed", "") and getattr(msg, "thread_session", ""):
+                try:
+                    self.store.unmark_thread_seeded(str(msg.thread_session))
+                except Exception:  # noqa: BLE001 - a refused message is not the place to fail
+                    log.debug("could not withdraw the seed marker for %s",
+                              getattr(msg, "thread_session", "?"))
             log.info("inbound %s refused: %s (created_at %d, now %d)",
                      getattr(msg, "id", "?"), reason, created, int(now))
         # Immediate is the only reach that becomes a socket frame now: digest rows wait

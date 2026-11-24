@@ -81,6 +81,10 @@ def quote_target(tags: Iterable[Any], kind: int) -> Optional[str]:
     pointer while `e` is the generic answer marker. `ThreadSessions.root_for` canonicalises
     a wrap id or a rumor id to the same root row, so the shapes converge on one session;
     the order only decides which pointer wins if a message carries two.
+
+    This is not `reply_to`: that field follows the `e` a client wrote — for a NIP-22 comment,
+    the parent, a different message from the thread root — so nothing downstream can mistake
+    one for the other.
     """
     if int(kind) == COMMENT_KIND:
         return reply_target(tags, kind)

@@ -200,6 +200,20 @@ CREATE TABLE IF NOT EXISTS thread_sessions (
 CREATE INDEX IF NOT EXISTS thread_sessions_root ON thread_sessions (conversation, root);
 CREATE INDEX IF NOT EXISTS thread_sessions_idle ON thread_sessions (last_active);
 
+-- The highest generation ever opened for a thread, one row per (conversation, root). It is
+-- deliberately *not* a column on `thread_sessions`: that table is pruned by the age-out, and
+-- a generation is not age. Reading MAX(generation) from the live rows would hand a thread
+-- revived after its row was pruned the key it used before the age-out — which Hermes has
+-- already keyed and would resume — so the counter outlives the session it counts. A counter
+-- row is not a session: it is never spoken to, holds no history and costs a few dozen bytes.
+CREATE TABLE IF NOT EXISTS thread_generations (
+    conversation TEXT NOT NULL,
+    root         TEXT NOT NULL,
+    generation   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (conversation, root)
+);
+
 -- The ngit bridge: what one Nostr issue or PR event became, and how far a repo has been
 -- read. `state` is the bridge's lifecycle, not a task's status -- a `deleted` row is what
 -- stops a hand-deleted task being recreated, and `asked` is what stops a question being
@@ -746,6 +760,18 @@ class Store:
         for name, kind in _INVITE_COLUMNS.items():
             if name not in invite_cols:
                 self.db.execute(f"ALTER TABLE concord_invites ADD COLUMN {name} {kind}")
+
+        # A store written before `thread_generations` existed has live sessions whose
+        # generation is already spent: seed the counters from them, so the first revival
+        # after the upgrade gets `#2` rather than reusing the key it just aged out.
+        self.db.execute(
+            "INSERT INTO thread_generations (conversation, root, generation, updated_at)"
+            " SELECT conversation, root, MAX(generation), MAX(last_active)"
+            " FROM thread_sessions GROUP BY conversation, root"
+            " ON CONFLICT (conversation, root) DO UPDATE SET"
+            " generation = max(thread_generations.generation, excluded.generation),"
+            " updated_at = max(thread_generations.updated_at, excluded.updated_at)"
+        )
 
         advert_cols = {
             row["name"] for row in self.db.execute("PRAGMA table_info(advertised)")
@@ -1578,6 +1604,27 @@ class Store:
         writer = self._writer
         return writer.queued(wrapper_id=wanted) if writer is not None else None
 
+    def row_for_quote(self, quote: str) -> dict[str, Any] | None:
+        """The stored message a quote names, by wrap id or by rumor id, or None.
+
+        Two client shapes quote the same message differently: a Concord reply's `q` carries
+        the *wrap* id, while a NIP-22 comment's `E`/`e` carries the *rumor* id a reader sees.
+        A thread session is keyed on the message, so both have to resolve to one row — and
+        then to that row's `wrapper_id`, which is the canonical root name. The writer's queue
+        is consulted for either shape, because a reply and its root often arrive together.
+        """
+        wanted = str(quote or "")
+        if not wanted:
+            return None
+        row = self.row_by_wrapper(wanted)
+        if row is not None:
+            return row
+        row = self.rumor(wanted)
+        if row is not None:
+            return row
+        writer = self._writer
+        return writer.queued(rumor_id=wanted) if writer is not None else None
+
     # -- thread sessions -------------------------------------------------
     # One row per thread that has—or has had—its own agent session: see
     # `planes/concord/threads.py` for why, and for what the seed is. The store only keeps
@@ -1604,14 +1651,23 @@ class Store:
         ).fetchone()
         return dict(row) if row is not None else None
 
-    def thread_generation(self, conversation: str, root: str) -> int:
-        """The highest generation this root has ever had: 0 when it never had a session."""
+    def next_thread_generation(self, conversation: str, root: str, *, now: int) -> int:
+        """Bump and return this root's generation: 1 the first time, 2 after an age-out.
+
+        The counter is kept in `thread_generations`, not read from `thread_sessions`: the
+        live rows are pruned by the age-out, and a thread revived after another thread's
+        message pruned its row must still get a key Hermes has never seen. One statement,
+        so two turns opening the same thread at once cannot be handed the same number.
+        """
         row = self.db.execute(
-            "SELECT MAX(generation) AS generation FROM thread_sessions"
-            " WHERE conversation = ? AND root = ?",
-            (str(conversation or ""), str(root or "")),
+            "INSERT INTO thread_generations (conversation, root, generation, updated_at)"
+            " VALUES (?, ?, 1, ?)"
+            " ON CONFLICT (conversation, root) DO UPDATE SET"
+            " generation = generation + 1, updated_at = excluded.updated_at"
+            " RETURNING generation",
+            (str(conversation or ""), str(root or ""), int(now)),
         ).fetchone()
-        return int(row["generation"] or 0) if row is not None else 0
+        return int(row["generation"])
 
     def touch_thread_session(self, session_id: str, now: int) -> None:
         """Record that a thread spoke: this is the age-out's clock."""
@@ -1625,6 +1681,18 @@ class Store:
         self.db.execute(
             "UPDATE thread_sessions SET seeded_at = ? WHERE id = ? AND seeded_at IS NULL",
             (int(now), str(session_id)),
+        )
+
+    def unmark_thread_seeded(self, session_id: str) -> None:
+        """Withdraw the marker when the turn that was to carry the seed never ran.
+
+        The seed travels on one message. If that message is refused before it becomes a
+        turn (a stale or future stamp, caught after the plane has already composed the
+        session), the session must not count itself seeded — otherwise no later turn ever
+        hands the snapshot over, and the thread is amnesiac for the rest of its life.
+        """
+        self.db.execute(
+            "UPDATE thread_sessions SET seeded_at = NULL WHERE id = ?", (str(session_id),)
         )
 
     def prune_thread_sessions(self, before: int) -> int:

@@ -1507,11 +1507,14 @@ its parent with the `q` tag (the *wrap* of the message being answered), which is
 replies carry; a NIP-22 comment names it with `E`/`e`, and the plane reads either
 (`plane.quote_target`, which defers to `reply_target` for a comment's `E` root). The session is
 keyed on that root, so `concord:<community>:<channel>:<root>` names
-it. A reply to a message already in a thread inherits the root recorded on that message, so a
-long thread does not walk to its own beginning on every message — and, because our own outbound
-rows are stamped with the thread they answer, a reply to *our* answer stays in the thread instead
-of looking like the start of a second one. A message with no quote is channel-level and stays in
-the room's session: a thread never forks the room.
+it. The two shapes name the same message by different ids — a `q` carries the wrap, a NIP-22
+`E`/`e` the rumor id a reader sees — so the root is canonicalised to the opening message's
+**wrap**: one thread is one session whichever shape its replies use, not two contexts for the
+same conversation. A reply to a message already in a thread inherits the root recorded on that
+message, so a long thread does not walk to its own beginning on every message — and, because
+our own outbound rows are stamped with the thread they answer, a reply to *our* answer stays in
+the thread instead of looking like the start of a second one. A message with no quote is
+channel-level and stays in the room's session: a thread never forks the room.
 
 **Hermes keys the session on the thread; the chat stays the room.** The frame carries
 `thread_session`, the adapter sets `SessionSource.thread_id` from it and leaves `chat_id` as the
@@ -1541,7 +1544,11 @@ both and save nothing.
 `idle_hours` (default 72 — the window the store keeps a message for) is deleted by the next thread
 turn anywhere in the deployment, and the next message in that thread opens the next generation:
 `concord:<community>:<channel>:<root>#2`, a genuinely fresh Hermes session under a label that
-still says which thread answered. Closing is the gateway's half of the job — forget the state,
+still says which thread answered. The generation is counted in its own row, which the prune
+does not touch: the stale row is normally deleted by the next thread turn *anywhere*, so a
+count read from the live rows is lost exactly when the thread comes back — and the revived
+thread would speak to the closed key again, which is the one outcome the age-out exists to
+prevent. Closing is the gateway's half of the job — forget the state,
 and stop speaking to the key — because a Hermes session's lifecycle belongs to Hermes, and nothing
 here reaches into the host's session store. Deleting is the write path's job and only the write
 path's: `hng status` reports a stale row as not live and deletes nothing, because a status read
