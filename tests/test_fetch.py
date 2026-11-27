@@ -32,6 +32,17 @@ def test_a_limit_is_omitted_rather_than_sent_as_zero():
     assert "limit" not in spec_of([1059], None, None, ME)
 
 
+def test_an_ids_filter_names_the_exact_events_it_was_given():
+    """The one-event read: the relay is asked for these ids, not for a page of history."""
+    assert spec_of([1618], None, 1, ids=["ab" * 32]) == {"kinds": [1618], "limit": 1,
+                                                         "ids": ["ab" * 32]}
+
+
+def test_an_id_that_is_not_an_event_id_is_dropped_from_the_filter():
+    """A malformed id is not a filter that matches nothing: it is not asked for at all."""
+    assert "ids" not in spec_of([1618], None, 1, ids=["not-a-hex-id"])
+
+
 class FakeEvent:
     def __init__(self, payload: dict):
         self._payload = payload

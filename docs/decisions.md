@@ -1699,3 +1699,29 @@ was spent on a relay that never answered has not had its turn on the others; the
 by the size of the write set. A dead leg whose message was accepted elsewhere is still reported
 once, at info, naming relay and peer: a write set with a permanently dead member is worth seeing
 even when nothing was lost.
+## A verdict's tip comes from the PR's events, not from a ref the remote does not carry
+
+The merge guard refused to run without `--tip`, and nothing in this repository could supply
+one. `ngit pr view` prints no tip (text or `--json`), and `git ls-remote origin
+refs/heads/pr/<slug>` prints ngit's banner and no sha: an ngit remote does not advertise
+`pr/*` refs. So the guard's honest answer was exit 3 — "could not run" — for every PR, and a
+route that warned and merged anyway was the only way a merge happened at all.
+
+**The head is in the record.** A PR's head is the `c` tag of its newest kind-1619 revision,
+or of the kind-1618 root when it has no revision — exactly the rule `PrFeed.newest_tips`
+applies in the bridge's pass. `ngit_verdict.read_tip` reads just that PR (its root by id, its
+revisions by `#E`) and folds them through `newest_tips`, so the guard and the pass cannot
+disagree about which commit a PR is at; only a revision from the PR's own author counts, as
+in the pass. `read_view` carries the answer as `tip`, and `check_authorship` uses it when no
+explicit revision is given.
+
+**`--tip` is an override, not the input.** It stays, because an operator checking a specific
+revision deliberately means exactly that comparison — `merge_pr.sh --tip <sha>` passes it
+through. The merge route no longer reads `origin` at all: the commit `ngit pr apply` lands is
+the one the PR event carries, so a branch ref would be the wrong source even on a remote that
+advertised one.
+
+**A guard that cannot name the revision fails closed.** With no `--tip` and no readable
+record — a checkout that is not announced on Nostr, relays that answer nothing — the guard
+exits 3 and the merge route stops. The warning that used to stand in for the check is gone:
+once the tip can be read, a route that cannot check must not merge.

@@ -359,7 +359,10 @@ def merge_env(made: SimpleNamespace, bridge: SimpleNamespace | None = None,
 
 
 def merge(made: SimpleNamespace, *args: str, env: dict[str, str]) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", str(made.scripts / "merge_pr.sh"), *args],
+    """Run the route with the approved tip named explicitly: these tests are about the card
+    and trailer rules, not about where the tip comes from (`test_ngit_verdict` covers that)."""
+    return subprocess.run(["bash", str(made.scripts / "merge_pr.sh"), *args,
+                           "--tip", made.base],
                           cwd=made.repo, env=env, capture_output=True, text=True, timeout=300)
 
 

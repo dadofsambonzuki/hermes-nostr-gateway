@@ -1394,7 +1394,7 @@ def _routing_table(router: Router) -> dict[str, Any]:
         "channels": [{"community": c.community, "channel": c.channel,
                       "origin": c.origin, **rule(c.route)} for c in router.channels],
     }
-def _read_relays(cfg: dict[str, Any]) -> list[str]:
+def read_relays(cfg: dict[str, Any]) -> list[str]:
     """`relays.read` as plain URLs: the default read set for the PR half of the bridge."""
     out: list[str] = []
     for entry in (cfg.get("relays") or {}).get("read") or []:
@@ -1530,7 +1530,7 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
         # announcement's own relay hints, then the gateway's read set, which is where a
         # repo that predates the hints still publishes.
         relays = ngit_cfg.relays or tuple(dict.fromkeys(
-            (*repository.relays, *_read_relays(cfg))))[:8]
+            (*repository.relays, *read_relays(cfg))))[:8]
     if ngit_cfg.prs:
         if not target.address:
             note = "this checkout has no NIP-34 address: PRs are not announced"
@@ -1794,7 +1794,7 @@ def _status_context(cfg: dict[str, Any], args, repo: Path) -> tuple[str, str, An
     ngit_cfg = bridge.BridgeConfig.from_config(cfg.get("ngit"))
     relays = tuple(ngit_cfg.relays or ())
     if not relays:
-        relays = tuple(dict.fromkeys((*repository.relays, *_read_relays(cfg))))[:8]
+        relays = tuple(dict.fromkeys((*repository.relays, *read_relays(cfg))))[:8]
     hint = repository.relays[0] if repository.relays else ""
     return secret, signer, repository, relays, hint
 

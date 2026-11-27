@@ -130,9 +130,10 @@ def failing_merge_env(tmp_path: Path, bindir: Path, made: Sandbox) -> dict[str, 
     """The environment a merge route needs to reach the apply step in a throwaway clone.
 
     The approval check is part of the route now and it shells out to python, with `$REPO/src`
-    on its path, a config holding the reviewer allowlist, and the proposal's branch on the
-    remote so the approved tip can be matched against a real head. A copied script in a
-    sandbox clone has none of those, so all three are given here.
+    on its path and a config holding the reviewer allowlist. The clone is not announced on
+    Nostr, so it has no events to derive a tip from: the caller names the approved revision
+    with `--tip`, which is the guard's override. A copied script in a sandbox clone has none
+    of those, so all of them are given here.
     """
     git(made.repo, "push", "-q", "origin", "HEAD:refs/heads/pr/test")
     view = tmp_path / "pr.json"
@@ -162,7 +163,8 @@ def test_merge_pr_leaves_the_clone_on_the_branch_it_found(tmp_path) -> None:
     env = failing_merge_env(tmp_path, bindir, made)
     before = (made.branch, made.head)
 
-    result = subprocess.run(["bash", str(scripts / "merge_pr.sh"), "deadbeef"],
+    result = subprocess.run(["bash", str(scripts / "merge_pr.sh"), "deadbeef",
+                             "--tip", made.head],
                             cwd=made.repo, env=env, capture_output=True, text=True,
                             timeout=180)
 
@@ -183,7 +185,8 @@ def test_merge_pr_leaves_a_clone_parked_on_a_proposal_branch_where_it_was(tmp_pa
     env = failing_merge_env(tmp_path, bindir, made)
     before = (made.branch, made.head)
 
-    result = subprocess.run(["bash", str(scripts / "merge_pr.sh"), "deadbeef"],
+    result = subprocess.run(["bash", str(scripts / "merge_pr.sh"), "deadbeef",
+                             "--tip", made.head],
                             cwd=made.repo, env=env, capture_output=True, text=True,
                             timeout=180)
 

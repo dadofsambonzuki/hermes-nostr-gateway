@@ -303,6 +303,28 @@ def test_an_approval_that_names_no_tip_is_refused():
     assert "does not name the tip" in found.why
 
 
+def test_the_guard_uses_the_tip_carried_on_the_view_when_none_is_given():
+    """`read_view` puts the PR's head on the view, so the common call needs no `--tip`."""
+    view = a_view(AUTHOR, an_approval(REVIEWER))
+    view["tip"] = TIP
+
+    found = verdicts.check_authorship(view, reviewers=[key(REVIEWER)])
+
+    assert found.ok, found.why
+    assert found.tip == TIP and found.covers == TIP
+
+
+def test_an_explicit_tip_still_overrides_the_one_the_view_carries():
+    """The override is deliberate: an operator checking a revision means exactly that one."""
+    view = a_view(AUTHOR, an_approval(REVIEWER))
+    view["tip"] = TIP
+
+    found = verdicts.check_authorship(view, reviewers=[key(REVIEWER)], tip=EARLIER)
+
+    assert not found.ok
+    assert "the approval covers tip" in found.why
+
+
 def test_a_changes_request_from_a_permitted_reviewer_is_refused():
     """A verdict is not an approval: the newest word decides, and this one says no."""
     found = a_guard(a_view(
@@ -389,6 +411,151 @@ def test_the_reviewer_s_own_tip_line_is_left_exactly_as_written():
     assert verdicts.with_tip(body, TIP) == body
 
 
+# -- the tip, from the PR's own events -----------------------------------------
+
+def an_event(kind: int, *, event_id: str, pubkey: str, created_at: int,
+             tags: list[list[str]], content: str = "") -> dict:
+    return {"id": event_id, "kind": kind, "pubkey": pubkey, "created_at": created_at,
+            "tags": tags, "content": content}
+
+
+def a_tip_read(roots: list[dict], revisions: list[tuple[str, dict]]):
+    """The two reads `read_tip` makes, stood in for: one by ids, one by `#E`."""
+
+    def fetch(**kwargs):
+        assert kwargs["ids"] == [PR]
+        assert kwargs["kinds"] == [1618]
+        return roots
+
+    def fetch_tagged(**kwargs):
+        assert kwargs["tag"] == "E" and kwargs["values"] == [PR]
+        assert kwargs["kinds"] == [1619]
+        return revisions
+
+    return verdicts.read_tip(PR, relays=[RELAY], fetch=fetch, fetch_tagged=fetch_tagged)
+
+
+def test_the_newest_revision_names_the_pr_s_head():
+    """A revision is how a PR moves; the newest `c` is the commit a merge would apply."""
+    root, old, new = "1" * 40, "2" * 40, "3" * 40
+    found = a_tip_read(
+        [an_event(1618, event_id=PR, pubkey=key(AUTHOR), created_at=1000,
+                  tags=[["c", root]])],
+        [(RELAY, an_event(1619, event_id="a" * 64, pubkey=key(AUTHOR), created_at=1500,
+                          tags=[["E", PR], ["c", old]])),
+         (RELAY, an_event(1619, event_id="b" * 64, pubkey=key(AUTHOR), created_at=2000,
+                          tags=[["E", PR], ["c", new]]))],
+    )
+
+    assert (found.commit, found.at, found.error) == (new, 2000, "")
+
+
+def test_a_pr_with_no_revision_uses_the_tip_on_its_root():
+    """`ngit pr send` writes the head of the branch it published as the root's `c`."""
+    found = a_tip_read(
+        [an_event(1618, event_id=PR, pubkey=key(AUTHOR), created_at=1000,
+                  tags=[["c", TIP]])],
+        [],
+    )
+
+    assert found.commit == TIP and found.error == ""
+
+
+def test_a_stranger_s_revision_does_not_move_the_tip():
+    """Only the PR's author may move its head; anything else could pin a merge to a commit
+    nobody reviewed."""
+    root = "1" * 40
+    found = a_tip_read(
+        [an_event(1618, event_id=PR, pubkey=key(AUTHOR), created_at=1000,
+                  tags=[["c", root]])],
+        [(RELAY, an_event(1619, event_id="a" * 64, pubkey=key(STRANGER), created_at=2000,
+                          tags=[["E", PR], ["c", EARLIER]]))],
+    )
+
+    assert found.commit == root
+
+
+def test_a_pr_whose_record_names_no_commit_names_no_tip():
+    found = a_tip_read(
+        [an_event(1618, event_id=PR, pubkey=key(AUTHOR), created_at=1000, tags=[])],
+        [],
+    )
+
+    assert found.commit == "" and "names no tip" in found.error
+
+
+def test_a_root_that_never_answered_says_which_reads_were_made():
+    found = a_tip_read([], [])
+
+    assert found.commit == ""
+    assert "no kind-1618 event" in found.error and "1 relay(s)" in found.error
+
+
+def a_view_process(view: dict) -> SimpleNamespace:
+    return SimpleNamespace(returncode=0, stdout=json.dumps(view), stderr="")
+
+
+def test_read_view_carries_the_tip_the_events_name():
+    """`ngit pr view` has no tip; `read_view` asks the record and puts the answer on the view."""
+    root = sdk.Nip19Event(sdk.EventId.parse(PR), kind=sdk.Kind(1618)).to_bech32()
+    asked: list[str] = []
+
+    view = verdicts.read_view(
+        PR, runner=lambda *a, **k: a_view_process({"id": root, "comments": []}),
+        tips=lambda pr: asked.append(pr) or verdicts.Tip(commit=TIP, at=2000))
+
+    assert asked == [PR]
+    assert view["tip"] == TIP and view["tip_at"] == 2000
+
+
+def test_read_view_records_why_a_tip_could_not_be_read():
+    root = sdk.Nip19Event(sdk.EventId.parse(PR), kind=sdk.Kind(1618)).to_bech32()
+
+    view = verdicts.read_view(
+        PR, runner=lambda *a, **k: a_view_process({"id": root, "comments": []}),
+        tips=lambda pr: verdicts.Tip(error="no relays are configured"))
+
+    assert view["tip_error"] == "no relays are configured" and "tip" not in view
+
+
+def test_the_check_derives_the_tip_from_the_events_when_none_is_given(monkeypatch, capsys):
+    """The done-when: `python -m ... <pr>` with no `--tip` names the revision itself."""
+    from hermes_nostr_gateway.ngit import RepoRef
+
+    guard_env(monkeypatch)
+    announced = RepoRef(address="30617:" + "a" * 64 + ":test", relays=(RELAY,))
+    monkeypatch.setattr(verdicts, "repository_announcement", lambda repo: announced)
+    monkeypatch.setattr(verdicts, "read_tip",
+                        lambda root, *, relays, secret=None: verdicts.Tip(commit=TIP))
+    seen: dict[str, object] = {}
+
+    def view(pr, *, tips=None):
+        seen["tips"] = tips
+        found = a_view(AUTHOR, an_approval(REVIEWER))
+        found["tip"] = tips(PR).commit if tips is not None else ""
+        return found
+
+    monkeypatch.setattr(verdicts, "read_view", view)
+
+    assert verdicts.main([PR]) == 0
+    assert seen["tips"] is not None
+    assert "OK" in capsys.readouterr().out
+
+
+def test_an_explicit_tip_is_the_override_and_needs_no_event_read(monkeypatch):
+    """`--tip` is the operator naming the revision; the events are not consulted at all."""
+    guard_env(monkeypatch)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("the events were read despite an explicit --tip")
+
+    monkeypatch.setattr(verdicts, "repository_tip_source", boom)
+    monkeypatch.setattr(verdicts, "read_view",
+                        lambda pr: a_view(AUTHOR, an_approval(REVIEWER)))
+
+    assert verdicts.main([PR, "--tip", TIP]) == 0
+
+
 # -- the merge route -----------------------------------------------------------
 
 def git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> None:
@@ -466,7 +633,8 @@ def merge_route(tmp_path: Path) -> SimpleNamespace:
 def run_merge(made: SimpleNamespace, view: dict, **extra: str) -> subprocess.CompletedProcess:
     made.view.write_text(json.dumps(view), encoding="utf-8")
     return subprocess.run(
-        ["bash", str(made.repo / "scripts" / "merge_pr.sh"), PR, "--check"],
+        ["bash", str(made.repo / "scripts" / "merge_pr.sh"), PR, "--check",
+         "--tip", made.tip],
         cwd=made.repo,
         env=clean_env(PATH=f"{made.bindir}{os.pathsep}{os.environ.get('PATH', '')}",
                       VENV=str(made.venv), FAKE_PR_JSON=str(made.view), **extra),
@@ -531,26 +699,34 @@ def test_the_merge_route_lets_a_permitted_approval_of_the_current_tip_through(me
     assert past.returncode == 1 and "CONFLICT" in past.stdout
 
 
-def test_the_merge_route_finds_the_head_behind_a_decorated_branch_name(merge_route):
-    """`ngit pr view` writes `pr/x(2eeb43d6)`; the remote's ref is `pr/x`, and the same commit.
+def test_the_merge_route_refuses_to_run_when_no_tip_can_be_read(merge_route):
+    """A guard that cannot name the revision refuses; it never merges on a warning.
 
-    The decoration is the proposal id, not a branch, so a lookup on it alone answers nothing --
-    and a guard that answered "no tip" there would refuse every merge this repository makes.
+    The fixture's checkout is not announced on Nostr, so the guard has no relay set to read
+    the PR's newest revision from, and no `--tip` was given. That is "could not run" (3), not
+    "ask a reviewer" (9) -- and the merge does not happen.
     """
-    git(merge_route.repo, "push", "-q", "origin", "HEAD:refs/heads/pr/undecorated")
+    merge_route.view.write_text(json.dumps(a_view(AUTHOR, an_approval(REVIEWER))),
+                                encoding="utf-8")
+    refused = subprocess.run(
+        ["bash", str(merge_route.repo / "scripts" / "merge_pr.sh"), PR, "--check"],
+        cwd=merge_route.repo,
+        env=clean_env(PATH=f"{merge_route.bindir}{os.pathsep}{os.environ.get('PATH', '')}",
+                      VENV=str(merge_route.venv), FAKE_PR_JSON=str(merge_route.view)),
+        capture_output=True, text=True, timeout=180,
+    )
 
-    past = run_merge(merge_route,
-                     a_view(AUTHOR, an_approval(REVIEWER, tip=merge_route.tip)),
-                     FAKE_PR_BRANCH="pr/undecorated(2eeb43d6)")
-
-    assert "REFUSED" not in past.stdout, past.stdout + past.stderr
-    assert past.returncode == 1 and "CONFLICT" in past.stdout
+    assert refused.returncode == 3, refused.stdout + refused.stderr
+    assert "current tip could not be read" in refused.stdout + refused.stderr
+    assert "CONFLICT" not in refused.stdout
 
 
 def guard_env(monkeypatch, reviewers=(REVIEWER,)) -> None:
     """The check's external reads: the config, the checkout, and the allowlist resolved from it."""
+    from hermes_nostr_gateway.ngit import RepoRef
+
     monkeypatch.setattr("hermes_nostr_gateway.cli.load_config", lambda path=None: {})
-    monkeypatch.setattr(verdicts, "repository_maintainers", lambda repo: ())
+    monkeypatch.setattr(verdicts, "repository_announcement", lambda repo: RepoRef())
     monkeypatch.setattr(verdicts, "permitted_reviewers",
                         lambda config, maintainers=(): tuple(key(who) for who in reviewers))
 
@@ -576,10 +752,12 @@ def test_the_check_exits_three_when_the_config_cannot_be_read(monkeypatch, capsy
 
 
 def test_the_check_exits_three_when_there_is_no_tip_to_compare_against(monkeypatch, capsys):
-    """A guard that cannot run is 3, not 9: nobody is being asked for a re-review."""
+    """A guard that cannot name the revision is 3, not 9: nobody is being asked for a re-review."""
     guard_env(monkeypatch)
+    monkeypatch.setattr(verdicts, "read_view",
+                        lambda pr, tips=None: a_view(AUTHOR, an_approval(REVIEWER)))
     assert verdicts.main([PR]) == verdicts.EXIT_UNREADABLE
-    assert "--tip" in capsys.readouterr().err
+    assert "current tip could not be read" in capsys.readouterr().err
 
 
 def test_the_check_exits_zero_for_a_permitted_approval_of_the_tip(monkeypatch, capsys):
@@ -680,10 +858,13 @@ def test_verdicts_off_accepts_no_reviewer_even_a_maintainer():
 def test_the_check_reads_the_announced_maintainers_from_the_checkout_it_is_given(monkeypatch):
     """`--repo` is what makes inheritance work on the merge route: the announced checkout's
     maintainers, not whatever directory the guard happened to start in."""
+    from hermes_nostr_gateway.ngit import RepoRef
+
     monkeypatch.setattr("hermes_nostr_gateway.cli.load_config", lambda path=None: {})
     asked: list[str] = []
-    monkeypatch.setattr(verdicts, "repository_maintainers",
-                        lambda repo: asked.append(str(repo)) or (key(STRANGER),))
+    monkeypatch.setattr(
+        verdicts, "repository_announcement",
+        lambda repo: asked.append(str(repo)) or RepoRef(maintainers=(key(STRANGER),)))
     seen: dict[str, tuple] = {}
 
     def resolved(config, *, maintainers=()):

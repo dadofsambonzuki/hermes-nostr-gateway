@@ -32,6 +32,14 @@ _BINDINGS = getattr(sdk, "nostr_sdk", sdk)
 
 T = TypeVar("T")
 
+#: How long a one-shot client is given after `shutdown` before its loop closes. `shutdown`
+#: only *asks* the bindings' background tasks to stop; dropping the client with them still
+#: live aborts the process once the Rust runtime goes — SIGABRT, "panic in a function that
+#: cannot unwind" from async-compat/tokio. There is no join to call, so this is the settle.
+#: It matters most to a one-shot CLI: its loop closes at the end of `run_isolated`, and an
+#: abort there turns an answered question into a crash a caller reads as "could not run".
+CLOSE_SETTLE = 0.1
+
 #: The daemon's own loop, declared once at pump start. One-shot loops hand the binding back
 #: to this rather than to whatever they found, because "whatever they found" can be another
 #: one-shot's loop that is already closing.

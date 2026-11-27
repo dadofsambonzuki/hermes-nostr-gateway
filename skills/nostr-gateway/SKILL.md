@@ -216,8 +216,11 @@ re-granting access changes nothing.
   fresh worktree, runs the gates on the merged tree and pushes, in one command. It refuses exit 9
   unless the PR carries an **approving** verdict from a key in the verdict allowlist — the
   repository's maintainers, `ngit.reviewers`, or the review role — that **names the tip it
-  covers** (`Tip: <sha>`) and that tip is the branch's current head — a self-review, a
-  stranger's approval, a changes request, or an approval of an earlier revision all stop it. It
+  covers** (`Tip: <sha>`) and that tip is the PR's current head — the `c` tag of its newest
+  kind-1619 revision, or of the kind-1618 root when there is no revision; a self-review, a
+  stranger's approval, a changes request, or an approval of an earlier revision all stop it.
+  The tip is read from the PR's own events, never from `git ls-remote` (this remote advertises
+  no `pr/*` refs); `--tip <sha>` is the deliberate override for checking one revision. It
   also refuses a PR whose commits carry no card trailer — none at all, or one that names
   something that is not a card (exit 6) — and one whose card is not finished (exit 7: `review` or
   `done`; the PR's own card may also be the `blocked` a reviewer parks it as). Exit 8 is merged

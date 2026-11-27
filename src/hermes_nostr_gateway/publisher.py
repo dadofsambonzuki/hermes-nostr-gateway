@@ -62,13 +62,10 @@ _TRANSIENT = ("rate-limit", "rate limited", "error:", "unavailable", "busy",
 #: success, not a failure -- the event is there, which is all the caller wanted.
 _HELD = ("duplicate", "already have", "already exists")
 
-#: How long `aclose` lets the client's workers finish after `shutdown` before the loop is
-#: allowed to close. The bindings' `shutdown` only *asks* its background tasks to stop;
-#: dropping the client with them still live aborts the process (`panic in a function that
-#: cannot unwind`, SIGABRT) once the Rust runtime goes. A one-shot `hng ngit applied` hit
-#: that on roughly one process in five, which reads as a failed merge to a caller checking
-#: the exit code. There is no join to call, so this is the settle.
-CLOSE_SETTLE = 0.1
+#: The settle after `shutdown`, defined beside the other binding-lifecycle rules in
+#: `sdkloop`. A one-shot `hng ngit applied` hit the abort it prevents on roughly one process
+#: in five, which reads as a failed merge to a caller checking the exit code.
+CLOSE_SETTLE = sdkloop.CLOSE_SETTLE
 
 
 def _norm(relay: str) -> str:

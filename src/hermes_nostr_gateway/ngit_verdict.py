@@ -44,6 +44,15 @@ The tip is carried in the verdict itself: the pass appends a `Tip: <sha>` line t
 verdict it publishes, so the merge route compares the revision the reviewer saw against the
 branch the merge would apply. Nothing else knows what the reviewer looked at, and a verdict
 that does not say is refused rather than assumed to cover what is there now.
+
+The other half of that comparison is knowing the tip. This repository's remote is an ngit
+remote, and it advertises no `pr/*` refs -- `git ls-remote` prints a banner and no sha -- while
+`ngit pr view` prints no tip either. The PR's own events do: its head is the `c` tag of its
+newest kind-1619 revision, or of the kind-1618 root when it has no revision, which is the same
+rule `PrFeed.newest_tips` applies in the bridge's pass. `read_view` therefore carries the head
+it read (as `tip`), `--tip` stays an override for checking a specific revision deliberately,
+and a guard that can read neither refuses to run rather than judging an approval against
+nothing.
 """
 
 from __future__ import annotations
@@ -57,21 +66,28 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional, Sequence
 
 import nostr_sdk as sdk
 
 from .control import as_hex
 from .crypto import parse_secret, pubkey_from_secret, sign_event
-from .fetch import fetch_tagged_blocking
+from .fetch import fetch_many_blocking, fetch_tagged_blocking
 from .ngit_labels import APPROVED, Verdict, newest_verdict, verdict_in
 from .publisher import publish as publish_events
+
+if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime
+    from .ngit import RepoRef
 
 #: A comment is NIP-22. See the module docstring for why 1111 and not 1622.
 KIND_COMMENT = 1111
 
 #: The root kind a verdict comment names (`K`/`k`): a pull request.
 KIND_PR = 1618
+
+#: A revision: `E` names the PR it updates, `c` the new tip. It is how a PR moves a review
+#: from one revision to the next, and it is where the guard's tip comes from.
+KIND_PR_REVISION = 1619
 
 #: How many comments one read-back asks a relay for. The verdict is the newest one that
 #: states a verdict; the same depth the label pass uses keeps the two reads comparable.
@@ -462,10 +478,16 @@ def check_authorship(view: Mapping[str, Any], *, reviewers: Sequence[str] = (),
     Falling back to "the author looked at it", to a stranger's approval, or to an approval of
     whatever used to be on the branch is the direction that lands unreviewed work, so none of
     the three is a fallback: each is a refusal that names what it saw.
+
+    `tip` is the revision the merge would land. When the caller does not name one, the view's
+    own `tip` is used: `read_view` reads it from the PR's newest revision or root, so the
+    common case needs no `--tip` at all. An explicit tip is an override and is still compared
+    -- an operator checking a specific revision deliberately means exactly that one.
     """
     author = str(view.get("author") or "")
     newest = newest_verdict(_as_verdict_events(view.get("comments") or ()))
     allowed = {as_hex(value) for value in reviewers if str(value or "").strip()}
+    tip = str(tip or view.get("tip") or "").strip().lower()
     if newest is None:
         return Authorship(why="no verdict on the PR", author=author, tip=tip,
                           reviewers=len(allowed))
@@ -510,8 +532,9 @@ def check_authorship(view: Mapping[str, Any], *, reviewers: Sequence[str] = (),
             reviewers=len(allowed))
     if not tip:
         return Authorship(
-            why=("the PR's current tip was not supplied, so the approval cannot be matched"
-                 " to it"),
+            why=("the PR's current tip could not be read from its events (no revision or"
+                 " root names one) and none was given, so the approval cannot be matched"
+                 " to a revision"),
             author=author, verdict=newest, event=newest.event_id, covers=covers,
             reviewers=len(allowed))
     if not same_commit(covers, tip):
@@ -540,8 +563,95 @@ def short(value: str) -> str:
 
 # -- the merge guard's entry point --------------------------------------------
 
-def read_view(pr: str, *, runner: Callable[..., Any] = subprocess.run) -> Mapping[str, Any]:
-    """One `ngit pr view --json --comments` as a mapping, or `VerdictError` saying why."""
+@dataclass(frozen=True)
+class Tip:
+    """The revision a PR's own record says is its head, and why when none could be read.
+
+    `commit` is a full commit id: the `c` tag of the PR's newest kind-1619 revision, or of
+    the kind-1618 root when it has no revision. `at` is the event time that named it, which
+    is what tells a verdict written before the tip from one written for it.
+    """
+
+    commit: str = ""
+    at: int = 0
+    error: str = ""
+
+
+#: `tip_of(root_hex) -> Tip`: the reader `read_view` asks for the head a PR is at.
+TipSource = Callable[[str], "Tip"]
+
+#: How many revisions one tip read asks each relay for. A revision is a force-push, not a
+#: commit; this is a ceiling, not a page.
+TIP_READ_LIMIT = 100
+
+
+def read_tip(pr_id: str, *, relays: Sequence[str], secret: Optional[str] = None,
+             fetch: Optional[Callable[..., list[dict[str, Any]]]] = None,
+             fetch_tagged: Optional[Callable[..., list[Any]]] = None) -> Tip:
+    """The head the PR's own events name, read from the relays the PR lives on.
+
+    Two exact reads, because one PR is one event and its revisions name it: the kind-1618
+    root by id, and the kind-1619 revisions by `#E`. A repository-wide read would have to
+    page history to find a PR that has been quiet, and its answer would then depend on how
+    busy the repository has been since -- not a property a merge gate may have.
+
+    Only a revision published by the PR's own author moves the tip, which is the rule the
+    pass applies when it folds its feed: a stranger's kind-1619 could otherwise pin a merge
+    to a commit nobody reviewed. The fold itself is `PrFeed.newest_tips`, the pass's own
+    rule, so the guard and the pass cannot disagree about which commit a PR is at.
+    """
+    from .ngit import KIND_PR as ROOT_KIND  # noqa: PLC0415 - ngit imports this module; one level down
+    from .ngit import KIND_PR_REVISION as MOVE_KIND
+    from .ngit import PrFeed, event_hex, looks_commit, pull_request_from_event, revision_from_event
+
+    read, read_tagged = fetch or fetch_many_blocking, fetch_tagged or fetch_tagged_blocking
+    root = event_hex(str(pr_id))
+    urls = tuple(str(url) for url in relays if str(url or "").strip())
+    if not root:
+        return Tip(error=f"{short(pr_id)!r} is not a PR event id")
+    if not urls:
+        return Tip(error="no relays are configured to read the PR's events from")
+    try:
+        roots = read(relays=urls, kinds=[ROOT_KIND], ids=[root], limit=1,
+                     secret=secret) or []
+        found = [event for event in roots if isinstance(event, Mapping)
+                 and str(event.get("id") or "") == root]
+        revisions = read_tagged(relays=urls, kinds=[MOVE_KIND], tag="E",
+                                values=[root], limit=TIP_READ_LIMIT, secret=secret) or []
+    except Exception as exc:  # noqa: BLE001 - a read that failed is an answer, not a crash
+        return Tip(error=f"the PR's events could not be read: {type(exc).__name__}: {exc}"[:200])
+    if not found:
+        return Tip(error=f"no kind-{ROOT_KIND} event {short(root)} answered from"
+                         f" {len(urls)} relay(s)")
+    owner = as_hex(str(found[0].get("pubkey") or ""))
+    moves = []
+    for _relay, event in revisions:
+        if not isinstance(event, Mapping):
+            continue
+        move = revision_from_event(dict(event))
+        if move is None or move.pr_id != root:
+            continue
+        if owner and as_hex(move.author) != owner:
+            continue
+        moves.append(move)
+    proposal = pull_request_from_event(dict(found[0]))
+    feed = PrFeed(prs=[proposal] if looks_commit(proposal.commit) else [], revisions=moves)
+    tip, at = feed.newest_tips().get(root, ("", 0))
+    if not tip:
+        return Tip(error=f"the PR's record names no tip: kind-{ROOT_KIND} {short(root)} has"
+                         " no commit, and no revision from its author names one")
+    return Tip(commit=tip, at=at)
+
+
+def read_view(pr: str, *, runner: Callable[..., Any] = subprocess.run,
+              tips: Optional[TipSource] = None) -> Mapping[str, Any]:
+    """One `ngit pr view --json --comments` as a mapping, or `VerdictError` saying why.
+
+    `tips`, when given, is asked for the head the PR's events name, and the answer rides on
+    the mapping: `tip` and `tip_at` when it has one, `tip_error` when it could not read one.
+    The view's own `id` is the root (an nevent), so a short id from `ngit pr list` is
+    resolved before the record is asked about.
+    """
     try:
         result = runner(["ngit", "pr", "view", str(pr), "--json", "--comments"],
                         capture_output=True, text=True, timeout=NGIT_TIMEOUT_S)
@@ -561,7 +671,23 @@ def read_view(pr: str, *, runner: Callable[..., Any] = subprocess.run) -> Mappin
     if not isinstance(data, Mapping):
         raise VerdictError(f"ngit pr view {short(pr)} returned {type(data).__name__}, "
                            "not a PR")
-    return data
+    view = dict(data)
+    if tips is not None:
+        from .ngit import event_hex  # noqa: PLC0415 - one level down
+        root = event_hex(str(view.get("id") or "")) or event_hex(str(pr))
+        if not root:
+            view["tip_error"] = f"{short(pr)!r} is not a PR event id"
+        else:
+            try:
+                found = tips(root)
+            except Exception as exc:  # noqa: BLE001 - a reader that raised is an unread tip
+                found = Tip(error=f"{type(exc).__name__}: {exc}"[:200])
+            if found.commit:
+                view["tip"] = found.commit
+                view["tip_at"] = int(found.at or 0)
+            elif found.error:
+                view["tip_error"] = found.error
+    return view
 
 
 def permitted_reviewers(config: Mapping[str, Any], *,
@@ -582,38 +708,79 @@ def permitted_reviewers(config: Mapping[str, Any], *,
     return review_allowlist(BridgeConfig.from_config((config or {}).get("ngit")), maintainers)
 
 
-def repository_maintainers(repo: str | Path) -> tuple[str, ...]:
-    """The maintainers the checkout's own repository announcement names, best effort.
+def repository_announcement(repo: str | Path) -> "RepoRef":
+    """The checkout's own NIP-34 announcement, best effort; an empty one when unreadable.
 
-    The guard runs on the operator's clone, which is the announced checkout, and its
-    maintainers are the base of the verdict allowlist. A checkout that cannot answer -- no
-    `ngit`, an unannounced repository, a read that failed -- contributes none. That narrows
-    the allowlist and refuses more rather than less, which is the safe direction for a merge
-    guard; the warning names the checkout so an operator whose own approval was refused is
-    not left guessing why.
+    The guard runs on the operator's clone, which is the announced checkout: its maintainers
+    are the base of the verdict allowlist, and its address and relay hints are where the
+    PR's events are read from. A checkout that cannot answer -- no `ngit`, an unannounced
+    repository, a read that failed -- contributes nothing. That narrows the allowlist and
+    refuses more rather than less, which is the safe direction for a merge guard; the line
+    names the checkout so an operator whose own approval was refused is not left guessing
+    why.
     """
-    from .ngit import Ngit  # noqa: PLC0415 - same reason, one level down
+    from .ngit import Ngit, RepoRef  # noqa: PLC0415 - same reason, one level down
 
     path = str(repo or ".")
     try:
-        found = Ngit(Path(path)).repository().maintainers
+        return Ngit(Path(path)).repository()
     except Exception as exc:  # noqa: BLE001 - narrower is safe; a crash here is not
-        print(f"note: the repository's maintainers could not be read from {path}"
+        print(f"note: the repository announcement could not be read from {path}"
               f" ({type(exc).__name__}: {exc}); only configured reviewers count",
               file=sys.stderr)
-        return ()
-    return tuple(found)
+        return RepoRef()
+
+
+def repository_tip_source(config: Mapping[str, Any], announcement: "RepoRef",
+                          repo: str | Path) -> tuple[Optional[TipSource], str]:
+    """The reader that answers what revision a PR is at, and why when there is none.
+
+    The relay set is the pass's: an explicit `ngit.relays`, else the checkout's own
+    announcement hints, then the gateway's read set (`relays.read`). The address comes from
+    the same announcement, so a checkout that is not announced on Nostr gets no reader:
+    there is nowhere to ask, and the guard says so rather than judging an approval against
+    a tip it could not read.
+    """
+    from .cli import read_relays, secret_from  # noqa: PLC0415 - cli imports this module
+    from .ngit import BridgeConfig  # noqa: PLC0415 - same reason, one level down
+
+    path = str(repo or ".")
+    if not announcement.address:
+        return None, (f"{path} is not an announced NIP-34 repository, so the relays its PRs"
+                      " live on are unknown")
+    ngit_cfg = BridgeConfig.from_config((config or {}).get("ngit"))
+    cfg = dict(config or {})
+    relays = (ngit_cfg.relays or tuple(dict.fromkeys(
+        (*announcement.relays, *read_relays(cfg))))[:8])
+    if not relays:
+        return None, ("no relays to read the PR's events from (ngit.relays, the repository"
+                      " announcement's hints, or relays.read)")
+    try:
+        secret = secret_from(cfg) or None
+    except (SystemExit, OSError):
+        # Reading a repository's public events needs no identity; the key is only what a
+        # NIP-42-gated relay asks for, and a box without one still gets the read.
+        secret = None
+
+    def tip_of(root: str) -> Tip:
+        return read_tip(root, relays=relays, secret=secret)
+
+    return tip_of, ""
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """The merge route's check: 0 when a verdict permits the merge, 9 when it does not.
 
     `scripts/merge_pr.sh` calls this before it applies anything. 3 is "could not run" -- no
-    config, no `ngit`, no tip to compare against, a reply that is not a PR -- and 9 is the
-    verdict refusal, so a caller can tell "ask a reviewer" from "the box is wrong". 9 and not
-    5 because the merge route already spends 5 on the live checkout, 6 and 7 on the card
-    checks and 8 on a missing applied record: one code, one meaning, or the caller cannot
-    tell which refusal it got.
+    config, no `ngit`, no tip anywhere to compare against, a reply that is not a PR -- and 9
+    is the verdict refusal, so a caller can tell "ask a reviewer" from "the box is wrong". 9
+    and not 5 because the merge route already spends 5 on the live checkout, 6 and 7 on the
+    card checks and 8 on a missing applied record: one code, one meaning, or the caller
+    cannot tell which refusal it got.
+
+    With no `--tip`, the tip comes from the PR's own events (`read_view` -> `read_tip`), so
+    the common case needs nothing from the caller. `--tip` remains an override: an operator
+    checking a specific revision deliberately gets exactly that comparison.
     """
     parser = argparse.ArgumentParser(
         prog="python -m hermes_nostr_gateway.ngit_verdict",
@@ -621,9 +788,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     " the tip the merge would land.")
     parser.add_argument("pr", help="the PR's event id or nevent")
     parser.add_argument("--tip", default="",
-                        help="the PR's current head (merge_pr.sh reads it from origin)")
+                        help="check this revision deliberately (default: the tip the PR's own"
+                             " newest revision, or its root, names)")
     parser.add_argument("--repo", default="",
                         help="checkout whose repository announcement lists the maintainers"
+                             " and the relays the PR's events are read from"
                              " (default: the current directory)")
     parser.add_argument("--json", action="store_true", help="machine-readable answer")
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -641,20 +810,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # The allowlist is inherited from whoever owns the repository, read from the checkout the
     # merge is running in, plus the keys configuration adds: a maintainer's approval and the
     # review role's are both a verdict, and the guard must read them the way the pass does.
-    reviewers = permitted_reviewers(
-        config, maintainers=repository_maintainers(args.repo or os.getcwd()))
+    repo = args.repo or os.getcwd()
+    announcement = repository_announcement(repo)
+    reviewers = permitted_reviewers(config, maintainers=announcement.maintainers)
+    # The tip, from the record rather than from a ref: `ngit pr apply` lands the commit the
+    # PR event carries, and this repository's remote does not advertise `pr/*` at all.
+    tips: Optional[TipSource] = None
+    tip_why = ""
     if not args.tip:
-        # Not a refusal: with no tip there is nothing to compare the approval against, and
-        # calling that "ask a reviewer" would send the operator to the wrong person.
-        print("FAIL the PR's current tip was not given (--tip): the guard cannot show an"
-              " approval covers this revision", file=sys.stderr)
-        return EXIT_UNREADABLE
+        tips, tip_why = repository_tip_source(config, announcement, repo)
     try:
-        view = read_view(args.pr)
+        view = read_view(args.pr, tips=tips) if tips is not None else read_view(args.pr)
     except VerdictError as exc:
         print(f"FAIL {exc}", file=sys.stderr)
         return EXIT_UNREADABLE
-    found = check_authorship(view, reviewers=reviewers, tip=args.tip)
+    tip = str(args.tip or view.get("tip") or "").strip().lower()
+    if not tip:
+        # Not a verdict refusal: with no revision there is nothing to compare an approval
+        # against, and calling that "ask a reviewer" would send the operator to the wrong
+        # person. A guard that cannot run does not merge.
+        why = str(view.get("tip_error") or "") or tip_why or "the PR's events name none"
+        print(f"FAIL the PR's current tip could not be read: {why}", file=sys.stderr)
+        return EXIT_UNREADABLE
+    found = check_authorship(view, reviewers=reviewers, tip=tip)
     if args.json:
         print(json.dumps({"ok": found.ok, "why": found.why, "pr_author": found.author,
                           "verdict": found.label, "event": found.event,

@@ -64,8 +64,9 @@ def _client(secret: str | None = None) -> sdk.Client:
 def _filter(kinds: Sequence[int], author: str | None, limit: int | None,
             p_tag: str | None = None, since: int | None = None,
             a_tag: str | None = None,
-            authors: Sequence[str] | None = None) -> sdk.Filter:
-    """One filter: the kinds, optional authors, `#p`, `#a`, cap and `since` floor.
+            authors: Sequence[str] | None = None,
+            ids: Sequence[str] | None = None) -> sdk.Filter:
+    """One filter: the kinds, optional authors, ids, `#p`, `#a`, cap and `since` floor.
 
     A limit of 0 or None is omitted rather than sent as `limit: 0`: a live subscription
     wants everything from now on, and some relays read an explicit zero as "nothing".
@@ -73,7 +74,9 @@ def _filter(kinds: Sequence[int], author: str | None, limit: int | None,
     `a_tag` is NIP-34's addressable-event filter: a repo's issues and PRs are found by the
     repository announcement address, not by an author who may be any contributor.
     `authors` is an allowlist applied by the relay, not a post-read convenience: a forged
-    event from a key nobody configured never has to be parsed at all.
+    event from a key nobody configured never has to be parsed at all. `ids` is the exact
+    read of named events, which is how a one-event question is asked without paging a
+    repository's whole history to find it.
     """
     filt = sdk.Filter().kinds([sdk.Kind(int(kind)) for kind in kinds])
     if limit:
@@ -91,6 +94,15 @@ def _filter(kinds: Sequence[int], author: str | None, limit: int | None,
                      if str(value or "").strip()})
         if keys:
             filt = filt.authors(keys)
+    if ids:
+        wanted: list[sdk.EventId] = []
+        for value in ids:
+            try:
+                wanted.append(sdk.EventId.parse(str(value)))
+            except Exception:  # noqa: BLE001 - an unreadable id is not a filter
+                continue
+        if wanted:
+            filt = filt.ids(wanted)
     return filt
 
 
@@ -134,6 +146,14 @@ async def fetch_first(*, relays: Iterable[str], kinds: Sequence[int],
             await client.shutdown()
         except Exception:  # noqa: BLE001
             pass
+        # `shutdown` only asks the bindings' workers to stop; a client released with them
+        # still live aborts the process once the Rust runtime goes (see
+        # `sdkloop.CLOSE_SETTLE`). This client is one-shot, so its loop closes right after
+        # this block: give the workers the moment they need to notice.
+        try:
+            await asyncio.sleep(sdkloop.CLOSE_SETTLE)
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001 - a cancelled settle
+            pass
     return None
 
 
@@ -158,6 +178,7 @@ async def fetch_many(*, relays: Iterable[str], kinds: Sequence[int], author: str
                      limit: int = 200, since: int | None = None,
                      timeout: float = 12.0, p_tag: str | None = None,
                      a_tag: str | None = None,
+                     ids: Sequence[str] | None = None,
                      secret: str | None = None) -> list[dict[str, Any]]:
     """Every event matching the filter, from every relay given (deduped by id)."""
     urls = [str(url) for url in relays if url]
@@ -172,7 +193,7 @@ async def fetch_many(*, relays: Iterable[str], kinds: Sequence[int], author: str
             except Exception:  # noqa: BLE001
                 continue
         await client.connect()
-        filt = _filter(kinds, author, limit, p_tag, since, a_tag, authors)
+        filt = _filter(kinds, author, limit, p_tag, since, a_tag, authors, ids)
         events = await asyncio.wait_for(
             client.fetch_events(sdk.ReqTarget.auto([filt]), dt.timedelta(seconds=timeout)),
             timeout + 2)
@@ -190,6 +211,14 @@ async def fetch_many(*, relays: Iterable[str], kinds: Sequence[int], author: str
         try:
             await client.shutdown()
         except Exception:  # noqa: BLE001
+            pass
+        # `shutdown` only asks the bindings' workers to stop; a client released with them
+        # still live aborts the process once the Rust runtime goes (see
+        # `sdkloop.CLOSE_SETTLE`). This client is one-shot, so its loop closes right after
+        # this block: give the workers the moment they need to notice.
+        try:
+            await asyncio.sleep(sdkloop.CLOSE_SETTLE)
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001 - a cancelled settle
             pass
     return list(out.values())
 
@@ -253,6 +282,14 @@ async def fetch_tagged(*, relays: Iterable[str], kinds: Sequence[int], tag: str,
         try:
             await client.shutdown()
         except Exception:  # noqa: BLE001
+            pass
+        # `shutdown` only asks the bindings' workers to stop; a client released with them
+        # still live aborts the process once the Rust runtime goes (see
+        # `sdkloop.CLOSE_SETTLE`). This client is one-shot, so its loop closes right after
+        # this block: give the workers the moment they need to notice.
+        try:
+            await asyncio.sleep(sdkloop.CLOSE_SETTLE)
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001 - a cancelled settle
             pass
     return out
 
@@ -338,6 +375,14 @@ async def stream_events(*, relays: Iterable[str], kinds: Sequence[int],
         try:
             await client.shutdown()
         except Exception:  # noqa: BLE001
+            pass
+        # `shutdown` only asks the bindings' workers to stop; a client released with them
+        # still live aborts the process once the Rust runtime goes (see
+        # `sdkloop.CLOSE_SETTLE`). This client is one-shot, so its loop closes right after
+        # this block: give the workers the moment they need to notice.
+        try:
+            await asyncio.sleep(sdkloop.CLOSE_SETTLE)
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001 - a cancelled settle
             pass
 
 

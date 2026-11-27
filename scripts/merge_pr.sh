@@ -3,6 +3,7 @@
 #
 #   scripts/merge_pr.sh <pr-id|nevent>            apply onto master, gate, push, publish the record
 #   scripts/merge_pr.sh <pr-id|nevent> --check    apply and gate only, never push
+#   scripts/merge_pr.sh <pr-id|nevent> --tip <sha>   check that <sha> is the revision approved
 #
 # Exit: 0 applied (or would), 1 conflict, 2 gate failure, 3 usage/state error,
 #       4 a card workspace (not the operator's), 5 the live checkout moved,
@@ -42,15 +43,19 @@ PYTHON=${PYTHON:-$VENV/bin/python}
 GUARD="$REPO/scripts/live_checkout_guard.sh"
 export PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}"
 
-pr=""; check=0
-for arg in "$@"; do
-  case "$arg" in
+pr=""; check=0; want_tip=""
+while [ $# -gt 0 ]; do
+  case "$1" in
     --check|--dry) check=1 ;;
+    --tip) shift; want_tip="${1:-}"
+           [ -n "$want_tip" ] || { echo "usage: --tip needs a revision"; exit 3; } ;;
+    --tip=*) want_tip="${1#--tip=}" ;;
     -h|--help) awk 'NR > 1 && /^set -u/ {exit} NR > 1 {print}' "$0"; exit 0 ;;
-    *) pr="$arg" ;;
+    *) pr="$1" ;;
   esac
+  shift
 done
-[ -n "$pr" ] || { echo "usage: scripts/merge_pr.sh <pr-id|nevent> [--check]"; exit 3; }
+[ -n "$pr" ] || { echo "usage: scripts/merge_pr.sh <pr-id|nevent> [--check] [--tip <sha>]"; exit 3; }
 
 # A card workspace may not merge. This is the same guard that refuses a worker's push to
 # master (scripts/worker_push_guard.sh), checked here so the documented route is not a way
@@ -99,40 +104,29 @@ case "$status" in
   *) echo "FAIL $pr is ${status:-unknown}, not open"; exit 3 ;;
 esac
 
-# The tip the merge will actually apply, read from the remote now rather than from the
-# bridge's last pass: a push after the approval is exactly the revision the merge must not
-# land on the old word. A branch the origin does not carry gives no tip, and the verdict
-# check then refuses to run (exit 3) rather than judging an approval it cannot match.
-branch=$(timeout 60 ngit pr view "$pr" 2>/dev/null | awk '/^Branch:/ {print $2}')
-tip=""
-if [ -n "$branch" ]; then
-  tip=$(git -C "$REPO" ls-remote origin "refs/heads/$branch" 2>/dev/null | awk '{print $1}')
-  # `ngit pr view` decorates a branch with the proposal it came from (`pr/x(9c043c51)`), and a
-  # remote that only carries the plain name answers nothing for the decorated one. The
-  # undecorated name is the same ref, so try it before deciding the head is unknown.
-  if [ -z "$tip" ]; then
-    plain=$(printf '%s' "$branch" | sed 's/([0-9a-fA-F]*)$//')
-    if [ -n "$plain" ] && [ "$plain" != "$branch" ]; then
-      tip=$(git -C "$REPO" ls-remote origin "refs/heads/$plain" 2>/dev/null | awk '{print $1}')
-    fi
-  fi
-fi
-
-# The verdict: a merge needs an approval that permits *this* tip. Three questions, one answer,
-# and every one of them read from the PR's own record rather than from the bridge's cache:
-# who signed it (`ngit.reviewers`, the repository's maintainers and the review role -- the same
-# list the label pass resolves), what it says (an approval, not a changes request), and which
-# revision it covers (the `Tip:` line the pass publishes with the verdict, compared against the
-# branch head read above). The check is one module, so the merge route and the labels cannot
-# answer the same question differently. `--repo` is where the announce's maintainers are read
-# from: this clone, which is the announced checkout.
+# The verdict: a merge needs an approval that permits *this* revision. Three questions and
+# one answer, every one of them read from the PR's own record rather than from the bridge's
+# cache: who signed it (`ngit.reviewers`, the repository's maintainers and the review role --
+# the same list the label pass resolves), what it says (an approval, not a changes request),
+# and which revision it covers (the `Tip:` line the pass publishes with the verdict,
+# compared against the PR's current head).
+#
+# The head comes from the PR's own events, not from `git ls-remote`: this repository's
+# remote is an ngit remote and advertises no `pr/*` refs, and the commit `ngit pr apply`
+# lands is the one the PR event carries anyway. The guard reads the newest kind-1619
+# revision's `c` tag, or the kind-1618 root's when there is no revision. `--tip` is the
+# deliberate override: name a revision and the approval must cover exactly that one.
+# `--repo` is where the announcement's maintainers and relay hints are read from: this
+# clone, which is the announced checkout.
+tip_args=()
+[ -n "$want_tip" ] && tip_args=(--tip "$want_tip")
 verdict_check=$(PYTHONPATH="${PYTHONPATH:-$REPO/src}" "$PYTHON" \
-  -m hermes_nostr_gateway.ngit_verdict "$pr" --tip "$tip" --repo "$REPO" 2>&1)
+  -m hermes_nostr_gateway.ngit_verdict "$pr" "${tip_args[@]}" --repo "$REPO" 2>&1)
 case $? in
   0) ;;
   9) echo "$verdict_check"; exit 9 ;;
   # Anything else is the check failing to run, not a verdict: a missing interpreter, an
-  # import error or no tip to compare against must not read as "ask a reviewer".
+  # import error, or no tip anywhere to compare against must not read as "ask a reviewer".
   *) echo "$verdict_check"; exit 3 ;;
 esac
 
