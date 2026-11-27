@@ -207,6 +207,13 @@ def _nak_env() -> dict[str, str]:
     return {"PATH": os.environ.get("PATH", "")}
 
 
+#: Reactions that are answers: a person confirming or refusing the thing just asked, with an
+#: emoji instead of a sentence. A reaction outside these is an opinion about a message, not a
+#: decision about a question, and must never become an agent turn.
+REACTION_YES = frozenset({"👍", "✅", "✔", "✔️", "☑️", "+", "＋"})
+REACTION_NO = frozenset({"👎", "❌", "✖", "✖️", "✗", "-", "－"})
+
+
 def is_reaction_frame(frame: dict[str, Any]) -> bool:
     """True when *frame* is a NIP-25 reaction rather than chat.
 
@@ -1078,6 +1085,9 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         # session_key, request_id). A reaction on one of these is a decision about that gate;
         # the request id is what lets the answer name that gate and no other.
         self._approval_prompts: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
+        #: Prompt ids this process already answered; a second reaction on one is a duplicate,
+        #: not a fresh decision about whatever came next.
+        self._answered_prompts: deque[str] = deque(maxlen=64)
         #: conversation → the route its last delivered turn ran on, so the reply can report it
         #: back for the audit trail. Bounded: a busy gateway hears from many peers.
         self._routes: OrderedDict[str, dict[str, str]] = OrderedDict()
@@ -1380,6 +1390,8 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         tracked = self._approvals()
         entry = tracked.get(target) if target else None
         if entry is None:
+            if await self._deliver_reaction_decision(frame, message_id):
+                return
             logger.debug("nostr reaction from %s ignored: not an approval prompt",
                          _short(sender))
             await self._ack(message_id)
@@ -1421,10 +1433,93 @@ class NostrGatewayAdapter(BasePlatformAdapter):
             await self._ack(message_id)
             return
         # One reaction answers one prompt, once: a stale 👍 must never resolve the next gate
-        # this session happens to open.
+        # this session happens to open. Remember the target too, so a second reaction on the
+        # same prompt is not then read as an ordinary "yes" to whatever came next.
+        if target:
+            self._answered().append(target)
         del tracked[target]
         self._resolve_approval(key, choice, request_id, actor=sender)
         await self._ack(message_id)
+
+    def _answered(self) -> deque[str]:
+        """Prompt ids already answered in this process.
+
+        Created on first use: a host that built this adapter narrowly (a test, a one-shot)
+        has no `__init__` state, and a reaction must not fail on a missing deque.
+        """
+        answered = getattr(self, "_answered_prompts", None)
+        if answered is None:
+            answered = self._answered_prompts = deque(maxlen=64)
+        return answered
+
+    async def _deliver_reaction_decision(self, frame: dict[str, Any],
+                                         message_id: str) -> bool:
+        """Deliver an unambiguous yes/no reaction as a short turn; False when it is not one.
+
+        The approval lookup above answers a gate. This is the ordinary case: somebody answered
+        the question just asked with an emoji — in a DM, on a note, or in a Concord channel,
+        where a reaction frame is the only shape the plane offers. Two narrowings keep it from
+        becoming the turn-per-emoji the old blanket drop existed to prevent:
+
+        * only the policy's `instructions` authority qualifies, so a bystander's 👍 stays an
+          opinion (the gateway decides who may instruct; this adds no second allowlist);
+        * only an unambiguous yes/no, so ❤️ and 🔥 are still reactions to a message.
+
+        The text says what the emoji meant, because three turns later "👍" alone is a riddle,
+        and it carries the reacted-to id so the answer is attached to the thing it answers.
+        """
+        if str(frame.get("authority") or "").strip().lower() != "instructions":
+            return False
+        target = str(frame.get("reply_to") or frame.get("target_rumor_id") or "")
+        if target and target in self._answered():
+            # This reaction was already spent answering a gate: a second 👍 on it is a
+            # duplicate, not a fresh decision about whatever was said next.
+            return False
+        content = str(frame.get("content") or frame.get("emoji") or "").strip()
+        if content in REACTION_YES:
+            verdict = "yes"
+        elif content in REACTION_NO:
+            verdict = "no"
+        else:
+            return False
+        sender = str(frame.get("sender") or frame.get("from") or "").strip().lower()
+        conversation = str(frame.get("conversation") or sender)
+        text = f"[reaction] {content} — {verdict}"
+        if target:
+            text += f" (to message {target[:8]})"
+        source = SessionSource(
+            platform=self.platform,
+            chat_id=conversation,
+            chat_name=_short(sender),
+            # A room id is registered as a dm by the gateway (`concord:<community>:<channel>`),
+            # so the reply resolves back into the room it was sent in.
+            chat_type="dm",
+            user_id=sender,
+            user_name=_short(sender),
+            role_authorized=True,
+            message_id=message_id,
+            profile=str(frame.get("profile") or "") or None,
+        )
+        event = MessageEvent(
+            text=text,
+            message_type=MessageType.TEXT,
+            user_id=sender,
+            user_name=_short(sender),
+            source=source,
+            raw_message=frame,
+            message_id=message_id,
+        )
+        if message_id and getattr(self, "_delivered_ids", None) is not None \
+                and message_id in self._delivered_ids:
+            # A replayed frame is not a second decision.
+            await self._ack(message_id)
+            return True
+        logger.info("nostr reaction from %s delivered as a %s", _short(sender), verdict)
+        await self.handle_message(event)
+        if message_id and getattr(self, "_delivered_ids", None) is not None:
+            self._delivered_ids.append(message_id)
+        await self._ack(message_id)
+        return True
 
     async def _refuse_approval(self, chat_id: str, requester: str) -> None:
         """Say who may answer, without resolving anything.
