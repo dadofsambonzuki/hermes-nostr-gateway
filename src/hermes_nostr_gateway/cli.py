@@ -1692,8 +1692,22 @@ def cmd_ngit_audit(cfg: dict[str, Any], args) -> int:
             print(f"ngit: {exc}", file=sys.stderr)
             code = max(code, exc.code)
             continue
+        except bridge.NgitError as exc:
+            print(f"ngit: {channel}: {exc}", file=sys.stderr)
+            code = max(code, 2)
+            continue
         try:
+            if sync.prs is None:
+                print(f"ngit: {channel}: "
+                      + (note or "no PR source configured, so there is nothing to audit"),
+                      file=sys.stderr)
+                code = max(code, 2)
+                continue
             report = sync.audit(since=args.since)
+        except bridge.NgitError as exc:
+            print(f"ngit: {channel}: {exc}", file=sys.stderr)
+            code = max(code, 2)
+            continue
         finally:
             board.close()
         if note:
