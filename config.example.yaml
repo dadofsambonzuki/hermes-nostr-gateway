@@ -212,7 +212,7 @@ bots:
   digest_interval: 15m
 
 groups:
-  family: []
+  operator: []
   team: []
   peer: ["npub1examplepeernpub000000000000000000000000000000000000000000000"]
 
@@ -235,12 +235,12 @@ policies:
     match: {group: unknown}
     reach: drop
     authority: none
-  - name: family-dms
-    match: {group: family, kinds: [14, 1059], dm: true}
+  - name: operator-dms
+    match: {group: operator, kinds: [14, 1059], dm: true}
     reach: immediate
     authority: instructions
-  - name: family-mentions
-    match: {group: family, kinds: [1], mention: true}
+  - name: operator-mentions
+    match: {group: operator, kinds: [1], mention: true}
     reach: immediate
     authority: instructions
   - name: peer-dms
@@ -251,8 +251,15 @@ policies:
   # is addressed to the group, so an allowlisted sender is heard without a mention — the
   # same sender allowlist a DM uses. `plane: marmot` keeps this from also admitting a
   # family member's every line in a Concord room; those stay on `channel-mentions` below.
-  - name: family-marmot
-    match: {group: family, kinds: [9], plane: marmot}
+  - name: operator-marmot
+    match: {group: operator, kinds: [9], plane: marmot}
+    reach: immediate
+    authority: instructions
+  # A reaction is a decision: somebody trusted answering the question that was just asked,
+  # whichever plane it arrives on (a DM, a note reply, a group). Named below `strangers`, so
+  # a stranger's reaction is still refused before this rule can see it.
+  - name: operator-reactions
+    match: {group: operator, kinds: [7]}
     reach: immediate
     authority: instructions
   # A mention from somebody already in a named group. `group: any` is safe only because
