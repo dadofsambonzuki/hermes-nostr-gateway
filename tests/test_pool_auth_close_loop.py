@@ -13,16 +13,14 @@ that will not serve this subscription and re-REQing it is churn.
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 
 import nostr_sdk as sdk
-import pytest
 
 from hermes_nostr_gateway import pool as pool_mod
 from hermes_nostr_gateway.gateway import DM_KINDS
-from hermes_nostr_gateway.pool import AUTH_CLOSE_LIMIT, AUTH_CLOSE_WINDOW_S, PoolWorker, RelayPool
-from test_pool import RELAY, SECRET, FakeClient, make_worker, wait_for
+from hermes_nostr_gateway.pool import AUTH_CLOSE_LIMIT, AUTH_CLOSE_WINDOW_S, RelayPool
+from test_pool import RELAY, SECRET, FakeClient, make_worker
 
 AUTH_CLOSE = "auth-required: all requests must be authenticated"
 
