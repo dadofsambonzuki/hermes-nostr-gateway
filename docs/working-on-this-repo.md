@@ -44,19 +44,21 @@ refused: [the commit trailer](#every-commit-says-which-card-wrote-it),
 [the signature](#a-merge-needs-a-second-signature-covering-the-tip-it-lands).
 
 **A moved hunk is not a conflict.** `ngit pr apply` replays the proposal's patches textually, so two
-PRs that both append to `docs/decisions.md` — or both add a verb to the same table — refuse the
-second one even though the merge is trivial. The script retries once with `git am -3`, in a fresh
-worktree, and `docs/decisions.md` is `merge=union` in `.gitattributes`, so both appends land. Only
-what the three-way merge cannot settle exits 1. Do not resolve one of those by hand in the worktree
-the script made: it is removed on exit. Rebase the branch, push the revision, and re-review the new
-tip.
+PRs that both append to `docs/decisions.md` refuse the second one even though the merge is trivial.
+The script retries once with `git am -3`, in a fresh worktree, and `docs/decisions.md` is
+`merge=union` in `.gitattributes`, so both appends land. The union names that one file: two verbs
+added to the same dispatch chain still conflict under the retry, so that class needs a rebase and a
+person. Only what the three-way merge cannot settle exits 1. Do not resolve one of those by hand in
+the worktree the script made: it is removed on exit. Rebase the branch, push the revision, and
+re-review the new tip.
 
 **A batch is merged in dependency order, leaf first.** Merge the PRs nothing else in the batch
-depends on first, and the rest after them; the retry makes the remainder one pass, because each
-one is a three-way merge against what has already landed rather than a person reading a conflict
-marker. What genuinely depends on an unmerged PR goes last, or is cut from that PR's branch and
-says so with `-o base=` (see the skill's "Several PRs from one base"). The batch needs no special
-mode — the loop is the route:
+depends on first, and the rest after them; for the decision-log append class the retry makes the
+remainder one pass, because each one is a three-way merge against what has already landed rather
+than a person reading a conflict marker. Anything the retry cannot settle — a verb added to the
+same table, a real overlap — still exits 1. What genuinely depends on an unmerged PR goes last, or
+is cut from that PR's branch and says so with `-o base=` (see the skill's "Several PRs from one
+base"). The batch needs no special mode — the loop is the route:
 
 ```sh
 for pr in <leaf-first ids>; do scripts/merge_pr.sh "$pr" || echo "needs a person: $pr"; done

@@ -147,13 +147,15 @@ git worktree add --detach -q "$wt" origin/master || { echo "FAIL worktree"; exit
 
 # `ngit pr apply` replays the proposal's patches with `git am`, which applies textually: a
 # hunk whose context has moved is refused even when the change is additive and the merge
-# would be trivial. Two cards that both append a section to `docs/decisions.md` -- or add a
-# verb to the same dispatch chain -- are exactly that case, and they are most of what a batch
-# of approved PRs hits. So a failed apply is retried once the way a rebase would: the same
-# patch series, applied with a three-way merge (`git am -3`), which reconstructs the base
-# tree and consults `.gitattributes` (`docs/decisions.md` is `merge=union`). A fresh worktree
-# is used because the failed apply leaves its own part-way through an `am`. Exit 1 still means
-# a real conflict: the three-way merge could not settle it either, and a person has to.
+# would be trivial. Two cards that both append a section to `docs/decisions.md` are exactly
+# that case, and they are most of what a batch of approved PRs hits. So a failed apply is
+# retried once the way a rebase would: the same patch series, applied with a three-way merge
+# (`git am -3`), which reconstructs the base tree and consults `.gitattributes`
+# (`docs/decisions.md` is `merge=union`). A fresh worktree is used because the failed apply
+# leaves its own part-way through an `am`. The union names only the decision log: two verbs
+# added to the same dispatch chain still conflict under the retry, so that class needs a
+# rebase and a person. Exit 1 still means a real conflict: the three-way merge could not
+# settle it either.
 if ! (cd "$wt" && timeout 180 ngit pr apply "$pr" >/dev/null 2>&1); then
   git -C "$REPO" worktree remove --force "$wt" >/dev/null 2>&1 || true
   wt=$(mktemp -d "${TMPDIR:-/tmp}/merge-pr.XXXXXX")

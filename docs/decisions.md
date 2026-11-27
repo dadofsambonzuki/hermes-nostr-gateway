@@ -1767,8 +1767,10 @@ application, no merge driver, and a hunk whose context has moved is refused howe
 change is. So `scripts/merge_pr.sh` now retries a failed apply once the way a rebase would: the same
 patch series (`ngit pr apply --stdout`), applied with `git am -3`, which reconstructs the base tree
 and does a real three-way merge — and therefore consults `.gitattributes`. A fresh worktree is used
-because the failed apply leaves its own part-way through an `am`. Exit 1 still means a person: the
-three-way merge could not settle it either.
+because the failed apply leaves its own part-way through an `am`. The union names only the decision
+log: two verbs added to the same dispatch chain still conflict under `git am -3`, so that class
+needs a rebase and a person. Exit 1 still means a person: the three-way merge could not settle it
+either.
 
 Measured on five proposals that each append a section to the same file, all cut from one base:
 plain apply landed **1 of 5**; `git am -3` without the attribute also landed **1** (a three-way
@@ -1782,8 +1784,9 @@ zero needing a person, run through the real script against a sandbox origin.
 The other half of the same measurement: the conflicts were concentrated in three files rather
 than spread, and the biggest was `ngit.py` because the whole bridge was in it.
 
-**`ngit.py` is no longer the module.** It was 5431 lines because the whole bridge was in it, so
-every card edited the file every other card edited: a conflict route no tooling fixes. The pieces
+**`ngit.py` is no longer the module.** It was 5435 lines at the rebase parent (`4d653af`; 5431 at
+the branch point, `c96c8c9`) because the whole bridge was in it, so every card edited the file
+every other card edited: a conflict route no tooling fixes. The pieces
 are now one file per reason to change, which is what `ngit_guard`, `ngit_verdict`, `ngit_labels`,
 `ngit_merge`, `ngit_close` and `ngit_watch` already were — this finishes the split rather than
 inventing a second scheme:
@@ -1796,10 +1799,12 @@ inventing a second scheme:
 | `ngit_config` | the `ngit:` block, and one channel resolved to its checkout and board |
 | `ngit` | the read surface that remains: the binary preflight, `Ngit`, `RelayPrs`, `RelayLabels`, target resolution, `answer` |
 
-**The move is a move.** Every top-level definition in the new modules has the same AST as it had in
-`ngit.py` (checked with `ast.dump`: the only differences are `Sync`, which lost `_fold_repeats` to
-`ngit_fold.fold_repeats`, and its one call site). The full suite passes with only the imports
-changed. `fold_repeats` now takes the link rows rather than reaching into the pass's store, which is
+**The move is a move, with two named exceptions.** 92 of the 94 top-level definitions in the new
+modules have the same AST as they had in `ngit.py` (checked with `ast.dump`). `Sync` lost
+`_fold_repeats` to `ngit_fold.fold_repeats` and calls the function instead of the method; and
+`review_body` gained the review-brief paragraph that asks a PR crossing the fold, the pass and the
+report to say why — card item 4, not a side effect of the move. The full suite passes on the moved
+tree. `fold_repeats` now takes the link rows rather than reaching into the pass's store, which is
 why it can be read as a fold: many reads, one record.
 
 **`cli.py` stays one dispatch chain.** It is the third hot file, but its conflicts are the cheap
@@ -1808,7 +1813,7 @@ thing a reader needs in one place. Splitting it would move the conflict rather t
 cost every future verb two files. Recorded here so the next batch report does not re-open it: if
 `cli.py` becomes the top conflict site, the fix is a dispatch registry, not five modules.
 
-**A PR that touches all three surfaces says why.** The three are a symptom the review can read: a
-change that edits the fold, the pass, the report *and* the log is usually several changes wearing
-one branch, and the ones that genuinely need it should name the surface they cross in their
-description. Most do not need to.
+**A PR that touches the fold, the pass and the report together says why.** The three are a symptom
+the review can read: a change that edits all three is usually several changes wearing one branch,
+and the ones that genuinely need it should name the surface they cross in their description. Most
+do not need to.

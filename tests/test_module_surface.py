@@ -20,7 +20,7 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src/hermes_nostr_gateway"
 
-#: The card's budget. `ngit.py` was 5431 lines the day the split landed.
+#: The card's budget. `ngit.py` was 5435 lines at the split's rebase parent.
 NGIT_BUDGET = 2000
 
 
