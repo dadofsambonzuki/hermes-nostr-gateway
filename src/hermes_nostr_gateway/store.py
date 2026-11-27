@@ -460,7 +460,11 @@ def _json_or_none(raw: Any) -> Any:
 #: a crash, a policy refusal and a digest each have their own lifecycle and must not
 #: borrow this name.
 SETTLED_SUPERSEDED = "superseded"
-SETTLED_REASONS = frozenset({SETTLED_SUPERSEDED})
+#: The replay window (or the replay floor) closed before any adapter took the row. Like
+#: `superseded` this is not a refusal: the message was accepted, its text stays in
+#: `history`, and it never appears in `drops`.
+SETTLED_STALE = "stale"
+SETTLED_REASONS = frozenset({SETTLED_SUPERSEDED, SETTLED_STALE})
 
 #: A typed answer to an approval gate. Never superseded: a gate answered by a message
 #: filed as context is a lost decision. The boundary keeps `/approvals` (Hermes' listing
@@ -929,25 +933,40 @@ class Store:
         rows = self.db.execute("SELECT * FROM relay_stats ORDER BY relay").fetchall()
         return [dict(r) for r in rows]
 
+    #: A row some delivery path may still take: undelivered, unblocked and not a
+    #: refusal. A `reach: drop` row with no `blocked_reason` is still a refusal — `drops`
+    #: lists it and `stats` counts it as blocked — so it must never read as queued:
+    #: nothing would deliver it and nothing would replay it.
+    _PENDING_SQL = ("delivered_at IS NULL AND blocked_reason IS NULL"
+                    " AND COALESCE(reach, '') != 'drop'")
+    #: Every refusal, in the two shapes the store records one: a `blocked_reason`, or an
+    #: explicit `reach: drop` with none. The same predicate `drops` and `stats` use.
+    _REFUSED_SQL = "(blocked_reason IS NOT NULL OR reach = 'drop')"
+
     def plane_report(self) -> list[dict[str, Any]]:
         """Per-plane counters: what arrived, when, and what is not yet delivered.
 
         One row per plane that has ever held a rumor, so a plane with no traffic has
         no row here — `health.plane_health` fills the gap with zeros rather than
-        pretending the plane does not exist. `oldest_pending_at` is the age of the
-        oldest message still waiting for the adapter: that, not the total, is what
-        says whether delivery is running behind.
+        pretending the plane does not exist. `pending` counts rows a delivery path may
+        still take; a refusal is `blocked`, never pending, or `health` would report a
+        backlog that no code path could ever drain. `oldest_pending_at` is the age of
+        the oldest message still waiting for the adapter: that, not the total, is what
+        says whether delivery is running behind. `stale` counts messages the daemon
+        settled after they aged out of the replay window (`settled_reason: stale`):
+        they are no longer pending, and `health` reports them as abandoned.
         """
         rows = self.db.execute(
             "SELECT plane,"
             " COUNT(*) AS events,"
-            " SUM(delivered_at IS NULL AND blocked_reason IS NULL) AS pending,"
-            " SUM(blocked_reason IS NOT NULL) AS blocked,"
+            f" SUM({self._PENDING_SQL}) AS pending,"
+            f" SUM({self._REFUSED_SQL}) AS blocked,"
             " SUM(authority = 'self') AS sent,"
             " MAX(created_at) AS last_event_at,"
             " MAX(received_at) AS last_received_at,"
-            " MIN(CASE WHEN delivered_at IS NULL AND blocked_reason IS NULL"
-            "     THEN received_at END) AS oldest_pending_at"
+            f" MIN(CASE WHEN {self._PENDING_SQL} THEN received_at END)"
+            " AS oldest_pending_at,"
+            f" COALESCE(SUM(settled_reason = '{SETTLED_STALE}'), 0) AS stale"
             " FROM rumors GROUP BY plane ORDER BY plane"
         ).fetchall()
         return [dict(row) for row in rows]
@@ -1556,6 +1575,32 @@ class Store:
             self.db.execute("ROLLBACK")
             raise
 
+    def settle_stale_pending(self, max_age_minutes: int, *, now: int | None = None) -> int:
+        """Settle every row the replay can no longer offer, so none reads as queued.
+
+        A replay is bounded by arrival time (`replay.max_age_minutes`) and by the store's
+        replay floor, deliberately: a reconnect must not become a history lesson. But a row
+        outside both bounds was never offered, never acked and never settled, so
+        `plane_report` counted it as pending for ever and `health` reported a backlog that
+        no code path could drain. The row was accepted by policy, not refused, so the
+        honest end is `delivered_at` with `settled_reason: stale`: settled without a turn,
+        the text still in `history`, and never in `drops`.
+
+        Only undelivered rows are touched, so a second pass settles nothing and the first
+        pass's timestamp stands. The bounds are the replay query's own, not a second
+        definition: a row this settles is exactly a row `_replay_rows` would never return.
+        """
+        stamp = int(time.time()) if now is None else int(now)
+        cutoff = stamp - max(int(max_age_minutes), 0) * 60
+        cur = self.db.execute(
+            "UPDATE rumors SET delivered_at = ?, settled_reason = ?"
+            " WHERE delivered_at IS NULL AND blocked_reason IS NULL"
+            " AND reach = 'immediate' AND authority != 'self'"
+            " AND (received_at < ? OR received_at < ?)",
+            (stamp, SETTLED_STALE, cutoff, self.replay_floor()),
+        )
+        return cur.rowcount
+
     def skip_pending(self) -> int:
         """Declare the current backlog already answered, at a handover or an import.
 
@@ -1942,7 +1987,7 @@ class Store:
     )
     #: A drop is a message policy decided not to deliver. Both shapes count: an explicit
     #: `reach: drop` (which leaves `blocked_reason` null) and a row carrying a reason.
-    _DROP_SQL = "(reach = 'drop' OR blocked_reason IS NOT NULL)"
+    _DROP_SQL = _REFUSED_SQL
 
     def _drop_filters(self, *, plane: str | None, reason: str | None,
                       since: int | None) -> tuple[str, list[Any]]:
@@ -2505,12 +2550,12 @@ class Store:
     def stats(self) -> dict[str, Any]:
         # A refusal is never "pending delivery": a `reach: drop` row carries no
         # blocked_reason, so before this it sat in the pending count for ever even
-        # though no path would ever deliver or replay it.
+        # though no path would ever deliver or replay it. The predicate is shared with
+        # `plane_report` so `status` and `health` cannot disagree about a backlog.
         row = self.db.execute(
             "SELECT COUNT(*) AS total,"
-            " SUM(delivered_at IS NULL AND blocked_reason IS NULL"
-            "     AND COALESCE(reach, '') != 'drop') AS pending,"
-            " SUM(blocked_reason IS NOT NULL OR reach = 'drop') AS blocked FROM rumors"
+            f" SUM({self._PENDING_SQL}) AS pending,"
+            f" SUM({self._REFUSED_SQL}) AS blocked FROM rumors"
         ).fetchone()
         invites = self.db.execute(
             "SELECT COUNT(*) AS n, SUM(status = 'held') AS held FROM concord_invites"

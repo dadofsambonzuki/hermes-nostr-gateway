@@ -406,6 +406,9 @@ class PlaneHealth:
     events: int = 0
     pending: int = 0
     blocked: int = 0
+    #: Messages the daemon settled after they aged out of the replay window undelivered.
+    #: They are not pending — no path would take them — and they are not refusals.
+    stale: int = 0
     sent: int = 0
     last_event_at: int | None = None
     age_s: int | None = None
@@ -423,6 +426,7 @@ class PlaneHealth:
             "events": self.events,
             "pending": self.pending,
             "blocked": self.blocked,
+            "stale": self.stale,
             "sent": self.sent,
             "last_event_at": self.last_event_at,
             "age_s": self.age_s,
@@ -445,6 +449,9 @@ def plane_health(rows: Iterable[dict[str, Any]], *, planes: Iterable[str] | None
     * **stuck backlog** — the oldest undelivered message is older than
       `pending_stale_minutes`. The adapter is not consuming; the messages are not lost
       but nobody is being told about them.
+    * **abandoned messages** — rows the daemon settled after they aged out of the replay
+      window (`settled_reason: stale`). They are no longer pending, and saying nothing
+      would hide a message the sender believes was delivered; the line names them.
     * **no transport** — `transport` is set by the caller when no read relay is
       delivering, which leaves every plane silent for a reason that is not the plane's.
     * **`blocked` never degrades.** A blocked row is the policy working — a stranger,
@@ -474,6 +481,9 @@ def plane_health(rows: Iterable[dict[str, Any]], *, planes: Iterable[str] | None
         if (pending and oldest_s is not None and pending_stale_minutes
                 and oldest_s >= pending_stale_minutes * 60):
             reasons.append(f"{pending} message(s) pending for {human_age(oldest_s)}")
+        stale = int(row.get("stale") or 0)
+        if stale:
+            reasons.append(f"{stale} message(s) abandoned undelivered: past the replay window")
         if transport:
             reasons.append(transport)
         last_event_at = _stamp(_float(row.get("last_event_at")))
@@ -482,6 +492,7 @@ def plane_health(rows: Iterable[dict[str, Any]], *, planes: Iterable[str] | None
             events=int(row.get("events") or 0),
             pending=pending,
             blocked=int(row.get("blocked") or 0),
+            stale=stale,
             sent=int(row.get("sent") or 0),
             last_event_at=last_event_at,
             age_s=int(now - last_event_at) if last_event_at else None,

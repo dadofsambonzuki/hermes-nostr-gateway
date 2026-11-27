@@ -315,6 +315,43 @@ def test_the_store_counts_pending_blocked_and_last_event_per_plane(tmp_path):
     assert rows["marmot"]["pending"] == 0 and rows["marmot"]["events"] == 1
 
 
+def test_a_refused_row_is_blocked_not_pending_and_health_reports_no_backlog(tmp_path):
+    """A `reach: drop` row carries no `blocked_reason`, but it is still a refusal.
+
+    `stats` always read it that way and `plane_report` did not, so `hng status` said
+    "0 pending" while `hng health` said "2 message(s) pending for 10d" about rows no
+    code path would ever deliver or replay.
+    """
+    with Store(tmp_path / "refused.db", identity="me") as store:
+        add(store, "refused", at=NOW - 10 * 86400, reach="drop")
+        rows = store.plane_report()
+        stats = store.stats()
+        report = health_report(planes=["nip17"], plane_rows=rows, daemon=True, now=NOW)
+
+    assert rows[0]["pending"] == 0 and rows[0]["blocked"] == 1
+    assert stats["pending"] == 0 and stats["blocked"] == 1, "status and health must agree"
+    plane = report["planes"]["nip17"]
+    assert plane["pending"] == 0 and plane["blocked"] == 1
+    assert plane["reasons"] == [], "a refusal is the policy working, not a stuck backlog"
+    assert report["verdict"] == "ok"
+
+
+def test_a_message_settled_stale_is_reported_as_abandoned_not_queued(tmp_path):
+    """Settling it out of `pending` must not hide a message nobody delivered."""
+    with Store(tmp_path / "abandoned.db", identity="me") as store:
+        add(store, "aged", at=NOW - 3 * 3600)
+        assert store.settle_stale_pending(120, now=NOW) == 1
+        report = health_report(planes=["nip17"], plane_rows=store.plane_report(),
+                               daemon=True, now=NOW)
+
+    plane = report["planes"]["nip17"]
+    assert plane["pending"] == 0, "nothing will drain it, so it is not queued"
+    assert plane["stale"] == 1
+    assert plane["reasons"] == [
+        "1 message(s) abandoned undelivered: past the replay window"]
+    assert report["verdict"] == "degraded", "a message lost after acceptance is a fault"
+
+
 def test_wraps_are_counted_by_plane_through_their_rumor(tmp_path):
     with Store(tmp_path / "wraps.db", identity="me") as store:
         add(store, "lost", at=NOW - 100)

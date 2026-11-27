@@ -167,7 +167,7 @@ socket 0600, directory 0700. No TCP in v1; no HTTP.
 |---|---|---|
 | `identities.list` | — | `npub`, transports, relay counts |
 | `status` | — | version, uptime, queue depth, per-relay state, allowlist size |
-| `health` | `quiet_minutes?`, `pending_stale_minutes?` | per plane: last event + age, pending, blocked, degraded + reasons; relay totals; one `summary` line |
+| `health` | `quiet_minutes?`, `pending_stale_minutes?` | per plane: last event + age, pending, blocked, stale (abandoned) + degraded reasons; relay totals; one `summary` line |
 | `send` | `identity`, `to`, `text`, `transport=auto`, `reply_to?`, `attachments?: [{path, alt?}]`, `route?` | `rumor_id`, `event_ids`, `relays_ok[]`, `relays_failed[]`, `sent_at`, `attachments[]`, `route?` |
 | `react` | `identity`, `to`, `rumor_id`, `emoji="+"` | `reaction_rumor_id`, per-relay results |
 | `media.get` | `identity`, `sha256` or `url` (or `rumor_id`) | `path`, `mime`, `size`, verified `sha256`, `cached` |
@@ -244,6 +244,12 @@ a consumer that sees a cursor jump knows it missed acked-but-undelivered frames.
 At-least-once, consumer-acked. A frame is delivered when it is inserted; the cursor advances
 only on `ack`. On reconnect the gateway replays from `acked+1` — so a crash between insert and
 ack re-delivers rather than loses. Consumers must be idempotent on `rumor_id` / `reaction_id`.
+
+The replay is bounded: a row that ages out of the replay window (`replay.max_age_minutes`) or
+sits below the store's replay floor is settled `stale` — `delivered_at` and `settled_reason:
+stale`, no turn, text kept in `history` — by the daemon's housekeeping pass, and `health` reports
+it as an abandoned message rather than as pending. A `reach: drop` row is a refusal: it counts as
+`blocked`, never as pending, whether or not it carries a `blocked_reason`.
 
 Outbox: send is durable before it is attempted. Failures retry with exponential backoff
 (1, 2, 5, 15, 60 s; 6 attempts, then `state=dead` plus a `delivery` frame with `ok:false`).

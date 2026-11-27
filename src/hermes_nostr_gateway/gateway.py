@@ -2060,6 +2060,13 @@ class Gateway:
 
     async def retry_failed(self) -> int:
         import json as _json
+        # Housekeeping first: a row the replay window can no longer offer must stop
+        # counting as queued even when there is no wrap to retry
+        # (`Store.settle_stale_pending`). It is the same five-minute pass that bounds the
+        # outbox, and it settles rows exactly once.
+        settled = self.store.settle_stale_pending(self.replay_max_age_minutes)
+        if settled:
+            log.info("settled %d message(s) past the replay window as stale", settled)
         # A relay that never connects must not swallow a message. Before the TTL gives
         # up on a leg, the same signed wrap is offered to a relay still in the write set
         # (`store.retarget_wraps`), and only a message no relay has taken is moved.
