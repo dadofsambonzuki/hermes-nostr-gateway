@@ -1628,7 +1628,7 @@ def _ngit_command(cfg: dict[str, Any], args, work) -> int:
     if note:
         report.notes.append(note)
     if args.json:
-        # `next` is attached here rather than in `ngit.Report`: the bridge's record is what
+        # `next` is attached here rather than in `ngit_report.Report`: the bridge's record is what
         # happened, and turning it into an instruction is this layer's job.
         payload = report.as_dict()
         payload["next"] = advice.pass_next(report)
