@@ -54,7 +54,11 @@ row per relay. `expired_legs` and `exhausted` are legs — a message two relays 
 refused contributes one dead leg and no loss — while `lost` is messages: a wrap id with no
 `sent` leg anywhere and nothing left that will be tried. A lost message is one line per
 `(peer, relay)`, with the age of the oldest, never one per wrap; a dead leg whose message
-arrived elsewhere is one line at info. Read `lost` before reporting a lost DM, and read
+arrived elsewhere is one line at info. A pair line's delivery clause is a fact about
+`sent_elsewhere` (how many of that pair's messages have a `sent` leg anywhere), not about
+`lost == 0`: `no message was sent anywhere — moving to a fallback relay or waiting out the
+retry TTL` is a real state, and with no daemon running it stands for the whole TTL. Read
+`lost` before reporting a lost DM, and read
 `retryable` (not the raw `failed` count) before saying the queue is draining: a leg at the
 attempt cap is waiting out the TTL, not being retried. A relay that never connects does not
 swallow a message — the retry pass re-offers the same signed wrap to a relay from

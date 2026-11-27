@@ -1682,6 +1682,15 @@ until something writes. `hng health` and `hng status` render the same dict throu
 `health.outbox_lines()`, so the two cannot disagree about whether the queue is draining, and a
 lost message is one line per `(peer, relay)` with the age of the oldest — not one per wrap.
 
+`lost == 0` is "nothing is lost", never "everything was delivered", and the line said the
+second: a message whose only leg died at a dead relay while a relay it had never been offered
+to was still configured came out as "every message was sent on another relay" with `sent: 0`.
+Each failure entry therefore carries `sent_elsewhere`, the number of its messages with a `sent`
+leg anywhere, and the clause is worded on that alone: all of them arrived elsewhere, or none
+did and the message is moving to a fallback / waiting out the TTL, or a stated fraction did.
+The false state was reachable for a whole TTL with no daemon running, which is exactly when
+`hng status` is read.
+
 A relay that never connects must not swallow a message, so the retry pass moves it instead of
 expiring it in place: `store.retarget_wraps()` offers the same signed event (never a re-wrap, spec
 §7) to a relay in `relays.publish` the message has not been offered to yet, one new leg per pass,
