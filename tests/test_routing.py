@@ -21,6 +21,7 @@ import adapter_harness as harness
 from hermes_nostr_gateway import cli
 from hermes_nostr_gateway.gateway import Gateway
 from hermes_nostr_gateway.planes.concord.channels import ChannelStream
+from hermes_nostr_gateway.planes.concord.plane import ChannelReaction
 from hermes_nostr_gateway.routing import (
     KnownChannel,
     Router,
@@ -484,6 +485,43 @@ def test_a_frame_carries_the_route_its_turn_was_asked_for(tmp_path, keys, monkey
         assert frame["route"]["key"] == "WORK_KEY"
         assert frame["route"]["rule"] == "channel"
         assert "work-value" not in json.dumps(frame)
+    finally:
+        gw.store.close()
+
+
+def test_a_reaction_frame_carries_the_route_too(tmp_path, keys):
+    """A decision turn is a turn: it runs on the conversation's route, not the default model."""
+    gw = gateway_for(tmp_path, CONFIG)
+    learn_channel(gw)
+    try:
+        frame = gw.frame_for(ChannelReaction(
+            id="r2", sender="ab" * 32, target="r1", emoji="👍", conversation=chat(OPS),
+            authority="instructions"))
+
+        assert frame["type"] == "reaction"
+        assert (frame["route"]["provider"], frame["route"]["key"]) == ("p3", "WORK_KEY")
+        assert frame["route"]["rule"] == "channel"
+        assert "work-value" not in json.dumps(frame)
+        assert frame["emoji"] == "👍", "routing adds a field, it does not rewrite the reaction"
+    finally:
+        gw.store.close()
+
+
+def test_a_reaction_whose_route_cannot_be_honoured_is_blocked_and_final(
+        tmp_path, monkeypatch):
+    """A reaction has no row, so its refusal cannot be replayed; the adapter must settle it."""
+    monkeypatch.delenv("WORK_KEY", raising=False)
+    gw = gateway_for(tmp_path, CONFIG)
+    learn_channel(gw)
+    try:
+        frame = gw.frame_for(ChannelReaction(
+            id="r2", sender="ab" * 32, target="r1", emoji="👍", conversation=chat(OPS),
+            authority="instructions"))
+
+        assert frame["type"] == "blocked"
+        assert frame["reason"] == "route_key_missing"
+        assert frame["final"] is True
+        assert "emoji" not in frame, "a refused frame must never look like chat"
     finally:
         gw.store.close()
 

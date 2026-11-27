@@ -88,6 +88,15 @@ def routed(gateway: Gateway, frame_: dict, conversation: str) -> dict:
                            sender=PEER, message_id=frame_["id"])
 
 
+def reaction(conversation: str | None = None, **extra) -> dict:
+    """The `reaction` frame the Concord plane builds: a decision, never chat."""
+    data = {"type": "reaction", "plane": "concord", "id": "d" * 64, "from": PEER,
+            "conversation": conversation or f"concord:{COMMUNITY}:{CHANNEL_ID}",
+            "target_rumor_id": "e" * 64, "emoji": "👍", "authority": "instructions"}
+    data.update(extra)
+    return data
+
+
 def pending(store: Store, *, plane: str, conversation: str = GROUP) -> None:
     store.add(Inbound(id="e" * 64, wrapper_id="w" * 64, sender=PEER, kind=9,
                       created_at=int(time.time()), content="hello",
@@ -126,6 +135,34 @@ def test_no_profiles_block_changes_nothing(tmp_path):
     gateway = Gateway(config_for(tmp_path, None))
     out = routed(gateway, frame("nip17", PEER), PEER)
     assert "profile" not in out and out["type"] == "message"
+
+
+def test_a_reaction_runs_as_the_profile_of_its_conversation(tmp_path):
+    """A decision turn must run under the identity its conversation's messages run under."""
+    cfg = config_for(tmp_path, {
+        "default": "default",
+        "planes": {"concord": "default"},
+        "channels": [{"community": COMMUNITY, "channel": CHANNEL_ID, "profile": "ops"}],
+    })
+    gateway = Gateway(cfg)
+    gateway.concord.channels = held_channels  # the live plane's own list, without a refresh
+    conversation = f"concord:{COMMUNITY}:{CHANNEL_ID}"
+    out = routed(gateway, reaction(), conversation)
+    assert out["type"] == "reaction"
+    assert out["profile"] == "ops"
+    assert out["emoji"] == "👍", "routing adds a field, it does not rewrite the reaction"
+
+
+def test_a_reaction_whose_profile_is_gone_is_refused_and_final(tmp_path):
+    """A reaction frame has no row, so its refusal cannot be replayed: it is settled."""
+    gateway = Gateway(config_for(tmp_path, {"default": "default",
+                                            "planes": {"concord": "ops"}}))
+    (tmp_path / "hermes" / "profiles" / "ops" / ".env").unlink()
+    out = routed(gateway, reaction(), f"concord:{COMMUNITY}:{CHANNEL_ID}")
+    assert out["type"] == "blocked"
+    assert out["reason"] == "profile_unknown"
+    assert out["final"] is True
+    assert "emoji" not in out, "a refused frame must never look like chat"
 
 
 def test_a_profile_deleted_after_load_refuses_the_frame(tmp_path):

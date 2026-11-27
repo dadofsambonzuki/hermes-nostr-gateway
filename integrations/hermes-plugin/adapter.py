@@ -1159,19 +1159,25 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         return (target == self._home_chat() or target == self._control_chat()
                 or target in self._peers)
 
-    def _remember_peer(self, value: str) -> None:
-        """Record a destination that has written here, on disk as well as in memory.
+    def _remember_peer(self, *values: str) -> None:
+        """Record destinations that have written here, on disk as well as in memory.
 
         `_peers` is the rule; the file is what carries it across a restart. Written only
         for a new destination, so an inbound burst from a known peer touches no disk.
+        Variadic because a delivery path usually knows two at once: the sender and the
+        room it wrote in.
         """
-        key = (value or "").strip().lower()
-        if not key or key in self._peers:
-            return
-        self._peers.add(key)
+        peers = getattr(self, "_peers", None)
+        if peers is None:  # built by `__new__` in a test or a wrapper
+            peers = self._peers = set()
         memory = getattr(self, "_peer_memory", None)
-        if memory is not None:
-            memory.add(key)
+        for value in values:
+            key = (value or "").strip().lower()
+            if not key or key in peers:
+                continue
+            peers.add(key)
+            if memory is not None:
+                memory.add(key)
 
     def _dedupe(self) -> DeliveryDedupe:
         """This process' replay memory (an adapter built by __new__ in a test has none yet)."""
@@ -1376,13 +1382,19 @@ class NostrGatewayAdapter(BasePlatformAdapter):
                            f"request {request_id}" if request_id else "no gate for that session")
         return int(count or 0)
 
-    async def _deliver_reaction(self, frame: dict[str, Any], message_id: str) -> None:
+    async def _deliver_reaction(self, frame: dict[str, Any],
+                                message_id: str) -> Optional[str]:
         """Answer an approval prompt with a reaction, and never with an agent run.
 
         A reaction is not chat. `👍` on a prompt is the decision `/approve` types; a reaction
         on anything else, from anyone but the conversation the prompt went to, or with an
         emoji that is not an answer is dropped — and the ack is unconditional, so the gateway
-        never replays a reaction into the agent as a message.
+        never replays a reaction into the agent as a message. The one exception is the
+        decision turn `_deliver_reaction_decision` accepts: that is a real turn, and a route
+        it cannot honour yet is held (`_HELD_ROUTE`), never run on another model.
+
+        Returns the hold reason when the decision has to wait, and None when the frame is
+        settled.
         """
         sender = str(frame.get("sender") or frame.get("from") or "").strip().lower()
         target = str(frame.get("reply_to") or frame.get("target_rumor_id") or "")
@@ -1390,12 +1402,13 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         tracked = self._approvals()
         entry = tracked.get(target) if target else None
         if entry is None:
-            if await self._deliver_reaction_decision(frame, message_id):
-                return
+            handled, hold = await self._deliver_reaction_decision(frame, message_id)
+            if handled:
+                return hold
             logger.debug("nostr reaction from %s ignored: not an approval prompt",
                          _short(sender))
             await self._ack(message_id)
-            return
+            return None
         chat_id, session_key, request_id = entry
         # Who may answer: the policy's `instructions` authority, always. In a DM the chat
         # id is also the peer, so only that key counts -- another author's reaction is an
@@ -1453,8 +1466,8 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         return answered
 
     async def _deliver_reaction_decision(self, frame: dict[str, Any],
-                                         message_id: str) -> bool:
-        """Deliver an unambiguous yes/no reaction as a short turn; False when it is not one.
+                                         message_id: str) -> tuple[bool, Optional[str]]:
+        """Deliver an unambiguous yes/no reaction as a short turn, or say it is not one.
 
         The approval lookup above answers a gate. This is the ordinary case: somebody answered
         the question just asked with an emoji — in a DM, on a note, or in a Concord channel,
@@ -1467,23 +1480,58 @@ class NostrGatewayAdapter(BasePlatformAdapter):
 
         The text says what the emoji meant, because three turns later "👍" alone is a riddle,
         and it carries the reacted-to id so the answer is attached to the thing it answers.
+
+        Returns `(handled, hold)`: `(False, None)` when the reaction is not a decision (the
+        caller acks it as an opinion), `(True, None)` when it was delivered or finally
+        refused, and `(True, _HELD_ROUTE)` when the conversation's route cannot be honoured
+        yet — the frame is left unacked so the gateway offers it again once it can.
         """
         if str(frame.get("authority") or "").strip().lower() != "instructions":
-            return False
+            return False, None
         target = str(frame.get("reply_to") or frame.get("target_rumor_id") or "")
         if target and target in self._answered():
             # This reaction was already spent answering a gate: a second 👍 on it is a
             # duplicate, not a fresh decision about whatever was said next.
-            return False
+            return False, None
         content = str(frame.get("content") or frame.get("emoji") or "").strip()
         if content in REACTION_YES:
             verdict = "yes"
         elif content in REACTION_NO:
             verdict = "no"
         else:
-            return False
+            return False, None
         sender = str(frame.get("sender") or frame.get("from") or "").strip().lower()
         conversation = str(frame.get("conversation") or sender)
+        # Which identity the conversation's turns run as. The gateway resolves it for reaction
+        # frames too (`profiles:` there); a frame from a daemon too old to do that carries none,
+        # exactly like an older message frame. Refused here when Hermes does not have it, for
+        # the same reason the ordinary path refuses: a routed room's decision must never land in
+        # another agent's memory.
+        profile = str(frame.get("profile") or "").strip()
+        if profile and profile_missing(profile):
+            logger.error(
+                "nostr reaction %s names profile %r, which Hermes does not have; refused "
+                "rather than run as the default profile (check `hng profiles --check`)",
+                (message_id or "")[:12] or "(no id)", profile)
+            await self._ack(message_id)
+            return True, None
+        # Where this decision's turn is meant to run, asked exactly as the ordinary path asks
+        # (`_deliver`): a route that cannot be honoured is not a turn, and a decision run on a
+        # model nobody chose is the silent substitution the routing block exists to prevent.
+        route, refusal = route_for_turn(frame)
+        if refusal:
+            logger.error("nostr reaction turn not run for %s: %s", _short(sender), refusal)
+            return True, _HELD_ROUTE
+        if route:
+            self._remember_route(conversation, route)
+            logger.info("nostr reaction turn for %s on %s", _short(sender), route_note(route))
+        if profile and conversation:
+            self._remember_chat_profile(conversation, profile)
+        # Register the conversation the decision answers in, exactly as the ordinary path does
+        # (`_deliver`). `_peers` is in-memory and empty after a restart, and a question the
+        # daemon posted on our behalf (`hng send`) never registered its room: without this the
+        # turn runs and its reply is refused as an unknown destination — silently.
+        self._remember_peer(sender, conversation)
         text = f"[reaction] {content} — {verdict}"
         if target:
             text += f" (to message {target[:8]})"
@@ -1498,7 +1546,7 @@ class NostrGatewayAdapter(BasePlatformAdapter):
             user_name=_short(sender),
             role_authorized=True,
             message_id=message_id,
-            profile=str(frame.get("profile") or "") or None,
+            profile=profile or None,
         )
         event = MessageEvent(
             text=text,
@@ -1508,18 +1556,21 @@ class NostrGatewayAdapter(BasePlatformAdapter):
             source=source,
             raw_message=frame,
             message_id=message_id,
+            # The route the decision turn runs on travels with the event, so the host applies it
+            # per turn and can audit it — same field, same names-only shape, as a message turn.
+            metadata=dict({"nostr_route": route} if route else {}),
         )
         if message_id and getattr(self, "_delivered_ids", None) is not None \
                 and message_id in self._delivered_ids:
             # A replayed frame is not a second decision.
             await self._ack(message_id)
-            return True
+            return True, None
         logger.info("nostr reaction from %s delivered as a %s", _short(sender), verdict)
         await self.handle_message(event)
         if message_id and getattr(self, "_delivered_ids", None) is not None:
             self._delivered_ids.append(message_id)
         await self._ack(message_id)
-        return True
+        return True, None
 
     async def _refuse_approval(self, chat_id: str, requester: str) -> None:
         """Say who may answer, without resolving anything.
@@ -1767,8 +1818,9 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         """
         if frame.get("type") == "reaction":
             # A reaction is a decision on a prompt, never chat (see §approval
-            # reactions): handle it before anything can turn it into a run.
-            await self._deliver_reaction(frame, frame.get("id") or "")
+            # reactions): handle it before anything can turn it into a run. A decision whose
+            # route cannot be honoured is held like any other turn.
+            return await self._deliver_reaction(frame, frame.get("id") or "")
         elif frame.get("type") == "message":
             return await self._deliver(frame)
         elif frame.get("type") == "blocked":
@@ -1980,17 +2032,14 @@ class NostrGatewayAdapter(BasePlatformAdapter):
             return None
         if is_reaction_frame(frame):
             # A kind-7 rumor rides the NIP-17 plane's ordinary message frame, but it is an
-            # answer to a prompt, not something a person said: it must never start a turn.
-            await self._deliver_reaction(frame, message_id)
-            return None
+            # answer to a prompt, not something a person said: it must never start a turn
+            # by accident. A held decision turn is the one thing here that stays unacked.
+            return await self._deliver_reaction(frame, message_id)
         if is_digest_frame(frame):
             return await self._deliver_digest(frame, message_id)
         sender = frame.get("sender") or ""
         conversation = frame.get("conversation") or sender
-        if sender:
-            self._remember_peer(sender)
-        if conversation:
-            self._remember_peer(conversation)
+        self._remember_peer(sender, conversation)
         if message_id:
             # The recovery re-ask names the same kind the policy matched here; after a
             # restart the map is empty and the daemon falls back to the plane's default.

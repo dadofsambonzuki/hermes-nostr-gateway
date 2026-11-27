@@ -1519,7 +1519,7 @@ class Gateway:
         A channel's kind-7 reaction arrives here as a `ChannelReaction`, which brings its
         own `type: reaction` frame and has no row behind it: the plane never stores one, so
         there is nothing to look up and nothing to replay — the adapter either matches it to
-        a gate it is holding or drops it.
+        a gate it is holding, runs the decision it carries, or drops it.
         """
         if msg.reach == "drop" or msg.blocked_reason:
             return {
@@ -1629,9 +1629,22 @@ class Gateway:
         nobody chose, or under an identity nobody chose, is the silent substitution both blocks
         exist to prevent. Either one failing makes a `blocked` frame, which is stored and
         visible but never becomes a run, so a replay after the fix still delivers it.
+
+        A reaction is routed too. A yes/no reaction can become a turn (the adapter's decision),
+        and a decision run on a model nobody chose, or under an identity nobody chose, is the
+        same substitution whether the trigger was a sentence or an emoji. A `reaction` frame
+        carries no row — `ChannelReaction` is never stored — so its refusal is `final`: nothing
+        will offer it again, and the adapter must settle it instead of holding it for a replay
+        that cannot come. A message frame's refusal stays replayable, as it always was.
         """
-        if frame.get("type") != "message":
+        kind = frame.get("type")
+        if kind not in ("message", "reaction"):
             return frame
+        rowless = kind == "reaction"
+        # A reaction arrives as a `ChannelReaction`, which has no `plane` attribute — its frame
+        # says which plane it came from, and the routing and profile rules must be asked about
+        # that plane, not about the empty string (which matches only the default rule).
+        plane = plane or str(frame.get("plane") or "")
         origin = sender or frame.get("sender") or frame.get("from") or ""
         rumor_id = message_id or frame.get("id")
         routed = dict(frame)
@@ -1640,7 +1653,8 @@ class Gateway:
         # offers it again — as this same refusal while the condition lasts. `final: false` says
         # so on the frame, so the adapter holds it rather than settling a row that is still
         # coming back. The flag is the row's fate and nothing else: a refusal reason added here
-        # later is replayable without anyone remembering to add it to a list.
+        # later is replayable without anyone remembering to add it to a list. A reaction has no
+        # row to come back, so its refusal is final by construction.
         if self.routing:
             resolution = self.route_for(plane, conversation)
             if resolution.error:
@@ -1648,7 +1662,7 @@ class Gateway:
                           resolution.error, resolution.detail)
                 return {"type": "blocked", "plane": plane, "from": origin,
                         "reason": resolution.error, "why": resolution.detail,
-                        "rumor_id": rumor_id, "final": False}
+                        "rumor_id": rumor_id, "final": rowless}
             routed["route"] = resolution.to_frame()
         if self.profiles:
             known = self.concord.channels() if plane == "concord" else None
@@ -1659,7 +1673,7 @@ class Gateway:
                           profile.error, profile.detail)
                 return {"type": "blocked", "plane": plane, "from": origin,
                         "reason": profile.error, "detail": profile.detail,
-                        "rumor_id": rumor_id, "final": False}
+                        "rumor_id": rumor_id, "final": rowless}
             routed.update(profile.frame())
         return routed
 

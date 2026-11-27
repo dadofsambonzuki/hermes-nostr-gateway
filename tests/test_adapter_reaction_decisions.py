@@ -7,11 +7,18 @@ a reaction frame is the only shape the plane offers.
 
 The two narrowings are the point: only the policy's `instructions` authority (a bystander's
 👍 is an opinion) and only an unambiguous yes/no (🔥 stays a reaction to a message).
+
+A decision is a turn, so it needs what every turn needs: a destination the reply can go
+back to, and the conversation's route and profile — never the default model or the default
+identity by accident. The route itself is resolved in the daemon; the tests for that are in
+`test_gateway_profiles.py`.
 """
 
 from __future__ import annotations
 
+import logging
 from collections import OrderedDict, deque
+from typing import Any
 
 import adapter_harness as harness
 
@@ -22,13 +29,16 @@ OTHER = "cd" * 32
 ROOM = "concord:" + "12" * 32 + ":" + "34" * 32
 REACTION_ID = "f" * 64
 TARGET = "e" * 64
+ROUTE_KEY = "REACTION_ROUTE_KEY"
+ROUTE = {"provider": "p3", "model": "model-b", "key": ROUTE_KEY, "rule": "channel",
+         "why": "channel rule"}
 
 
-def _adapter():
+def _adapter(*, peers=(PEER,)):
     """A bare adapter with the hooks a reaction frame touches."""
     inst = adapter.NostrGatewayAdapter.__new__(adapter.NostrGatewayAdapter)
     inst.platform = "nostr"
-    inst._peers = {PEER}
+    inst._peers = set(peers)
     inst._delivered_ids = deque(maxlen=512)
     inst._approval_prompts = OrderedDict()
     inst._home_hex = ""
@@ -36,10 +46,15 @@ def _adapter():
     inst.acked = []
     inst.delivered = []
     inst.resolved = []
+    inst.sent = []
 
     async def _request(payload, timeout=30.0):
         if payload.get("op") == "ack":
             inst.acked.extend(payload.get("ids") or [])
+            return {"type": "ok", "ok": True}
+        if payload.get("op") == "send":
+            inst.sent.append(payload)
+            return {"type": "ok", "ok": True, "message_id": "sent-1"}
         return {"type": "ok", "ok": True}
 
     async def handle_message(event):
@@ -53,8 +68,8 @@ def _adapter():
 
 
 def _frame(*, content="👍", authority="instructions", sender=PEER, conversation=ROOM,
-           reply_to=TARGET, message_id=REACTION_ID):
-    return {
+           reply_to=TARGET, message_id=REACTION_ID, route=None, profile="") -> dict[str, Any]:
+    frame: dict[str, Any] = {
         "type": "reaction",
         "sender": sender,
         "conversation": conversation,
@@ -63,10 +78,15 @@ def _frame(*, content="👍", authority="instructions", sender=PEER, conversatio
         "authority": authority,
         "message_id": message_id,
     }
+    if route:
+        frame["route"] = dict(route)
+    if profile:
+        frame["profile"] = profile
+    return frame
 
 
 async def _react(inst, frame):
-    await inst._deliver_reaction(frame, frame["message_id"])
+    return await inst._deliver_reaction(frame, frame["message_id"])
 
 
 # -- a decision reaches the agent ------------------------------------------
@@ -98,6 +118,83 @@ async def test_a_dm_reaction_answers_in_the_dm():
     await _react(inst, _frame(content="✅", conversation=PEER))
 
     assert inst.delivered[0].source.chat_id == PEER
+
+
+# -- the decision's own reply has a destination ----------------------------
+
+async def test_a_room_the_adapter_never_heard_from_cannot_be_addressed():
+    """The failure mode, pinned: a fresh boot remembers no conversation at all."""
+    inst = _adapter(peers=())
+    result = await inst.send(ROOM, "yes, go ahead")
+
+    assert result.raw_response["skipped"] == "unknown_destination"
+    assert inst.sent == []
+
+
+async def test_a_decision_makes_its_conversation_addressable():
+    """A question posted by the daemon (`hng send`) never registered its room here.
+
+    So the reaction that answers it is the only thing that can: without registering the
+    conversation the turn runs and its reply is refused as an unknown destination.
+    """
+    inst = _adapter(peers=())  # a fresh boot, nothing has written here yet
+    await _react(inst, _frame(content="👍"))
+
+    assert ROOM in inst._peers
+    result = await inst.send(ROOM, "yes, go ahead")
+
+    assert result.success is True
+    assert result.raw_response.get("delivered") is not False
+    assert "skipped" not in result.raw_response
+    assert [payload["to"] for payload in inst.sent] == [ROOM]
+
+
+# -- the decision runs where the conversation runs -------------------------
+
+async def test_a_routed_reaction_runs_on_its_route(monkeypatch):
+    monkeypatch.setattr(adapter, "_get_scoped_secret", lambda name, default=None: "value")
+    inst = _adapter()
+    await _react(inst, _frame(route=ROUTE))
+
+    event = inst.delivered[0]
+    assert event.metadata["nostr_route"]["model"] == "model-b"
+    # The reply reports the same route, so the send row says what the turn used.
+    assert inst._route_for_chat(ROOM)["provider"] == "p3"
+
+
+async def test_a_route_that_cannot_be_honoured_holds_the_decision(monkeypatch, caplog):
+    """`$KEY is not set` is a hold for a reaction exactly as it is for a message."""
+    monkeypatch.setattr(adapter, "_get_scoped_secret", lambda name, default=None: default)
+    inst = _adapter()
+    with caplog.at_level(logging.ERROR):
+        hold = await _react(inst, _frame(route=ROUTE))
+
+    assert hold == adapter._HELD_ROUTE
+    assert inst.delivered == []
+    assert inst.acked == []  # unacked: the gateway offers the decision again
+    assert any(ROUTE_KEY in record.message for record in caplog.records)
+
+
+async def test_a_routed_reaction_runs_as_its_profile():
+    harness.stub_profiles({"default", "ops"})
+    inst = _adapter()
+    await _react(inst, _frame(profile="ops"))
+
+    assert inst.delivered[0].source.profile == "ops"
+    # The room's prompt keys are built for the identity its turns run under.
+    assert inst._chat_profiles[ROOM] == "ops"
+
+
+async def test_a_reaction_naming_a_profile_hermes_lacks_is_refused(caplog):
+    harness.stub_profiles({"default"})
+    inst = _adapter()
+    with caplog.at_level(logging.ERROR):
+        await _react(inst, _frame(profile="ghost"))
+
+    assert inst.delivered == []
+    assert inst.acked == [REACTION_ID], "a refusal is final; do not replay it forever"
+    assert any("ghost" in record.message and "does not have" in record.message
+               for record in caplog.records)
 
 
 # -- what stays an opinion ------------------------------------------------
@@ -139,3 +236,17 @@ async def test_a_reaction_on_a_live_prompt_still_resolves_the_gate():
     assert inst.delivered == []          # a gate answer is not chat
     assert len(inst.resolved) == 1
     assert TARGET not in inst._approval_prompts  # consumed: one reaction, one gate
+
+
+async def test_a_second_reaction_on_an_answered_prompt_is_not_a_turn():
+    """The spent-prompt guard: the gate is gone, and the next 👍 is not a fresh yes."""
+    inst = _adapter()
+    inst._approval_prompts[TARGET] = (ROOM, f"agent:main:nostr:dm:{ROOM}", "req-1")
+
+    await _react(inst, _frame(content="👍"))
+    assert inst.delivered == [], "the first reaction answered the gate"
+
+    await _react(inst, _frame(content="👍", message_id="a" * 64))
+
+    assert inst.delivered == [], "a spent prompt is not a decision about what came next"
+    assert inst.acked == [REACTION_ID, "a" * 64]
