@@ -224,6 +224,71 @@ async def test_retry_pass_expires_a_wrap_past_the_ttl_without_republishing(
         gw.store.close()
 
 
+async def test_the_retry_pass_moves_a_stranded_message_to_a_configured_fallback(
+        tmp_path, monkeypatch, caplog):
+    """The Gateway wires `retarget_wraps` into its retry pass, and says what it saw.
+
+    The store can move a stranded message on its own, so a `retry_failed` that dropped
+    the call would leave every store test green while a dead relay swallowed messages in
+    production. This drives the daemon's pass twice: the message is moved to a second
+    relay from `relays.publish` and published there, and the log never claims a delivery
+    it has not watched happen — first the failed attempt, then the successful one.
+    """
+    import logging
+
+    monkeypatch.setattr(Gateway, "_load_follows", lambda self: ())
+    cfg = config_for(tmp_path, sdk.Keys.generate().public_key().to_hex())
+    cfg["retry"] = {"ttl_hours": 24}
+    dead, fallback = "wss://down.example", "wss://backup.example"
+    cfg["relays"] = {"read": [], "publish": [dead, fallback]}
+    gw = Gateway(cfg, socket_path=tmp_path / "gateway.sock")
+    now = int(time.time())
+    wrap = {"id": "d" * 64, "kind": 1059}
+
+    class FlakyPublisher:
+        """Stands in for the transport: records every attempt, and can fail them."""
+
+        def __init__(self):
+            self.published: list[tuple[str, list[str]]] = []
+            self.ok = False
+
+        async def publish(self, event, relays):
+            self.published.append((event["id"], list(relays)))
+            return {url: (self.ok, None if self.ok else "connection refused")
+                    for url in relays}
+
+        async def aclose(self):
+            return None
+
+    gw.publisher = FlakyPublisher()
+    caplog.set_level(logging.INFO, logger="hng.gateway")
+    try:
+        gw.store.record_wrap(wrap, "rumor-1", "aa" * 32, [dead], now=now - 600)
+        for _ in range(6):
+            gw.store.mark_wrap(wrap["id"], dead, ok=False, error="relay not connected")
+
+        # The relay it was offered to never took it; this pass moves the same wrap.
+        assert await gw.retry_failed() == 0
+        assert gw.publisher.published == [(wrap["id"], [fallback])], (
+            "moved to a relay still in the write set, then published from there")
+        [line] = [r.getMessage() for r in caplog.records if "gave up" in r.getMessage()]
+        assert "no message was sent anywhere" in line, line
+        assert "every message was sent on another relay" not in line, line
+        assert gw.store.wrap_counts() == {"failed": 2}
+
+        caplog.clear()
+        gw.publisher.ok = True
+        assert await gw.retry_failed() == 1
+        rows = {(row["id"], row["relay"]): row for row in
+                gw.store.db.execute("SELECT * FROM outbound_wraps")}
+        assert rows[(wrap["id"], fallback)]["status"] == "sent"
+        [line] = [r.getMessage() for r in caplog.records if "gave up" in r.getMessage()]
+        assert "every message was sent on another relay" in line, (
+            "the dead leg is still worth naming once the message has arrived elsewhere")
+    finally:
+        gw.store.close()
+
+
 def test_a_retry_ttl_must_be_positive(tmp_path, monkeypatch):
     monkeypatch.setattr(Gateway, "_load_follows", lambda self: ())
     cfg = config_for(tmp_path, sdk.Keys.generate().public_key().to_hex())

@@ -366,6 +366,112 @@ def test_the_outbox_counts_lost_messages_not_dead_relay_legs(tmp_path):
     assert (failure["legs"], failure["messages"], failure["lost"]) == (2, 2, 1)
     assert failure["expired"] == 2
     assert failure["last_error"] == "relay not connected"
+    assert failure["sent_elsewhere"] == 1, \
+        "one of the pair's two messages was taken by wss://ok: that is the count a " \
+        "renderer needs before it says anything about delivery"
+
+
+def test_a_never_sent_pair_is_not_reported_as_sent_on_another_relay(tmp_path):
+    """`lost == 0` means nothing is lost, never that everything arrived.
+
+    One wrap, one leg, six failed attempts at a dead relay inside the TTL, and a second
+    relay configured but never tried: the retry pass will move the message there, so it
+    is not lost — but nothing was sent anywhere, and the pair line must not say it was.
+    This is the state a daemon-less `hng status` sits in for the whole TTL.
+    """
+    from hermes_nostr_gateway.health import outbox_lines
+
+    dead, fallback = "wss://dead.example", "wss://ok.example"
+    wrap = "w" + "d" * 63
+    with Store(tmp_path / "unsent.db", identity="me") as store:
+        add(store, "stranded", at=NOW - 600)
+        store.record_wrap({"id": wrap, "kind": 1059}, "stranded", SENDER, [dead],
+                          now=NOW - 600)
+        for _ in range(6):
+            store.mark_wrap(wrap, dead, ok=False, error="relay not connected")
+        store.db.execute("UPDATE outbound_wraps SET last_attempt = ? WHERE id = ?",
+                         (NOW - 600, wrap))
+        outbox = store.outbox_report(86400, fallback_relays=[dead, fallback], now=NOW)
+
+    assert outbox["counts"] == {"failed": 1}
+    assert outbox["lost"] == 0, "a configured relay still has a turn at it"
+    [failure] = outbox["failures"]
+    assert (failure["exhausted"], failure["expired"]) == (1, 0)
+    assert (failure["messages"], failure["lost"], failure["sent_elsewhere"]) == (1, 0, 0)
+
+    summary, line = outbox_lines(outbox, now=NOW)
+    assert "outbox: 0 sent" in summary, "nothing has been sent anywhere yet"
+    assert "sent on another relay" not in line, \
+        "nothing was sent anywhere: the clause stated a delivery that never happened"
+    assert "no message was sent anywhere" in line
+    assert "gave up (oldest 10m ago)" in line
+
+
+def test_a_pair_line_says_what_it_knows_about_delivery_not_what_it_assumes():
+    """Three pairs, three facts: all arrived elsewhere, none sent, and a mixture.
+
+    The middle one is the state the old wording lied about. `sent_elsewhere` is the only
+    thing that earns the delivery clause; the rest say what is true of a message with no
+    `sent` leg anywhere.
+    """
+    from hermes_nostr_gateway.health import outbox_lines
+
+    def pair(**overrides):
+        entry = {"plane": "nip17", "recipient": SENDER, "relay": OTHER, "legs": 2,
+                 "messages": 1, "lost": 0, "sent_elsewhere": 1, "expired": 1,
+                 "exhausted": 0, "oldest_at": NOW - 600, "last_error": "timeout"}
+        entry.update(overrides)
+        return entry
+
+    outbox = {
+        "counts": {"sent": 3, "expired": 4},
+        "retryable": 0, "exhausted": 1, "expired_legs": 4, "lost": 0,
+        "oldest_lost_at": None,
+        "failures": [
+            pair(relay="wss://delivered.example", messages=2, sent_elsewhere=2),
+            pair(relay="wss://never-sent.example", messages=1, sent_elsewhere=0,
+                 expired=0, exhausted=1),
+            pair(relay="wss://mixed.example", messages=2, sent_elsewhere=1),
+        ],
+    }
+    lines = outbox_lines(outbox, now=NOW)
+    [delivered] = [line for line in lines if "delivered.example" in line]
+    assert delivered.endswith("every message was sent on another relay")
+    [never] = [line for line in lines if "never-sent.example" in line]
+    assert "sent on another relay" not in never
+    assert "no message was sent anywhere" in never
+    [mixed] = [line for line in lines if "mixed.example" in line]
+    assert "1 of 2 message(s) reached another relay" in mixed
+    assert "every message" not in mixed
+    assert "the rest were not sent anywhere" in mixed
+
+
+def test_a_pair_reports_the_error_of_its_latest_attempt_not_its_latest_row(tmp_path):
+    """The leg walked last is not the leg answered last: `created_at` is not `last_attempt`.
+
+    Two messages for one peer on one relay, iterated in `created_at` order. The row
+    created *first* was attempted most recently, so assigning `last_error` in row order
+    keeps the stale one — the fact an operator uses to tell a refusal from a timeout.
+    """
+    dead = "wss://down.example"
+    with Store(tmp_path / "latest.db", identity="me") as store:
+        for n, (made, attempted, error) in enumerate([
+            (NOW - 300, NOW - 10, "fresh: connection closed"),
+            (NOW - 200, NOW - 100, "stale: not attempted since"),
+        ]):
+            add(store, f"m{n}", at=made)
+            store.record_wrap({"id": f"{n:064x}", "kind": 1059}, f"m{n}", SENDER,
+                              [dead], now=made)
+            store.mark_wrap(f"{n:064x}", dead, ok=False, error=error)
+            store.db.execute(
+                "UPDATE outbound_wraps SET last_attempt = ? WHERE id = ?",
+                (attempted, f"{n:064x}"))
+        outbox = store.outbox_report(86400, now=NOW)
+
+    [failure] = outbox["failures"]
+    assert failure["messages"] == 2
+    assert failure["last_error"] == "fresh: connection closed", \
+        "the newest attempt's error, not the error of the row walked last"
 
 
 def test_a_message_whose_relay_never_connects_moves_to_a_configured_fallback(tmp_path):

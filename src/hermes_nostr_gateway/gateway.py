@@ -2119,10 +2119,24 @@ class Gateway:
                     plane, int(row["lost"]), peer, legs, relay, ago,
                     row.get("last_error") or "none recorded")
             else:
+                # Not lost is not delivered: `sent_elsewhere` is the count of messages
+                # this pair saw a `sent` leg for anywhere, and only that earns the
+                # delivery clause. Everything else says what is actually true of it.
+                messages = int(row.get("messages") or 0)
+                arrived = int(row.get("sent_elsewhere") or 0)
+                if arrived and arrived >= messages:
+                    clause = "every message was sent on another relay"
+                elif arrived:
+                    clause = (f"{arrived} of {messages} message(s) reached another relay; "
+                              f"the rest were not sent anywhere — moving to a fallback "
+                              f"relay or waiting out the retry TTL")
+                else:
+                    clause = ("no message was sent anywhere — moving to a fallback relay "
+                              "or waiting out the retry TTL")
                 log.info(
-                    "%s: %d leg(s) to %s for %s gave up (oldest %s, %s); every message was "
-                    "sent on another relay",
-                    plane, legs, relay, peer, ago, row.get("last_error") or "no error")
+                    "%s: %d leg(s) to %s for %s gave up (oldest %s, %s); %s",
+                    plane, legs, relay, peer, ago, row.get("last_error") or "no error",
+                    clause)
             reported += 1
         return reported
 

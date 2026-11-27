@@ -1057,7 +1057,9 @@ class Store:
         alarm raised on a message the next pass is about to save.
 
         `failures` is one row per `(plane, peer, relay)` — the fact someone can act on,
-        rather than one line per message.
+        rather than one line per message. Each row says how many of its messages have a
+        `sent` leg anywhere (`sent_elsewhere`) apart from how many are `lost`, because a
+        renderer needs both to avoid claiming a delivery it has not seen.
         """
         stamp = int(time.time()) if now is None else int(now)
         cutoff = stamp - int(ttl_seconds)
@@ -1126,6 +1128,14 @@ class Store:
             entry.pop("_last_attempt")
             entry["messages"] = len(ids)
             entry["lost"] = len(ids & lost_ids)
+            # Whether a message reached a relay *anywhere* is a different question from
+            # whether it is lost, and `lost == 0` answers only the second one. A pair can
+            # hold a message that was never sent anywhere and is not lost yet: its only
+            # leg died while a fallback relay is still untried, or while another leg is
+            # still being retried. A renderer that reads `lost == 0` as "delivered"
+            # states a delivery fact it has not checked, so the count of messages with a
+            # `sent` leg somewhere travels with the entry.
+            entry["sent_elsewhere"] = len(ids & sent_ids)
             out.append(entry)
 
         lost_ages = [min(int(leg["created_at"] or 0) for leg in by_id[wrap_id])

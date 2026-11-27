@@ -680,8 +680,24 @@ def outbox_lines(outbox: dict[str, Any] | None, *, now: float | None = None,
             lines.append(f"{indent}! {row['lost']} message(s) to {peer} never reached a "
                          f"relay: {legs} leg(s) to {relay} gave up{age}{detail}")
         else:
+            # `lost == 0` says nothing is lost, never that everything arrived. A message
+            # whose only leg died while a fallback relay is untried (or another leg is
+            # still pending) is neither: saying "sent on another relay" about it is a
+            # delivery fact this line has not checked, and it is the state a daemon-less
+            # `hng status` sits in for the whole TTL. `sent_elsewhere` is the check.
+            messages = int(row.get("messages") or 0)
+            arrived = int(row.get("sent_elsewhere") or 0)
+            if arrived and arrived >= messages:
+                clause = "every message was sent on another relay"
+            elif arrived:
+                clause = (f"{arrived} of {messages} message(s) reached another relay; the "
+                          f"rest were not sent anywhere — moving to a fallback relay or "
+                          f"waiting out the retry TTL")
+            else:
+                clause = ("no message was sent anywhere — moving to a fallback relay or "
+                          "waiting out the retry TTL")
             lines.append(f"{indent}! {legs} leg(s) to {relay} for {peer} gave up{age}; "
-                         f"every message was sent on another relay")
+                         f"{clause}")
     return lines
 
 
