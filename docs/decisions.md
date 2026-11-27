@@ -1747,3 +1747,32 @@ advertised one.
 record — a checkout that is not announced on Nostr, relays that answer nothing — the guard
 exits 3 and the merge route stops. The warning that used to stand in for the check is gone:
 once the tip can be read, a route that cannot check must not merge.
+## Merging costs more than the changes: a moved hunk is a three-way merge, and the log is union
+
+A batch of approved PRs was costing more than the changes in it, and the cost was concentrated
+rather than spread. Of the PRs merged on 2026-11-08, nearly all "conflicted" in `ngit.py`,
+`cli.py` or `docs/decisions.md`, and almost all of those were **additive** — both sides appended a
+decision, or added a different verb. Git was refusing a merge it could have made, and the person
+paid for it once per PR.
+
+**The decision log merges by union.** `docs/decisions.md` is append-only by convention: every card
+adds its section at the end, so two cards that do it at once are not a disagreement. `.gitattributes`
+now says `merge=union` for that one path, and a three-way merge keeps both sides' lines instead of
+writing a conflict marker. Nothing else is weakened: the attribute names one file, and a union merge
+of two appends is the semantics the file already had by hand.
+
+**The attribute is only half, because this repository does not merge.** The remote is an ngit
+remote, so the route is `ngit pr apply`, which replays a proposal's patches with `git am` — textual
+application, no merge driver, and a hunk whose context has moved is refused however additive the
+change is. So `scripts/merge_pr.sh` now retries a failed apply once the way a rebase would: the same
+patch series (`ngit pr apply --stdout`), applied with `git am -3`, which reconstructs the base tree
+and does a real three-way merge — and therefore consults `.gitattributes`. A fresh worktree is used
+because the failed apply leaves its own part-way through an `am`. Exit 1 still means a person: the
+three-way merge could not settle it either.
+
+Measured on five proposals that each append a section to the same file, all cut from one base:
+plain apply landed **1 of 5**; `git am -3` without the attribute also landed **1** (a three-way
+merge conflicts where both sides append); `git am -3` with `merge=union` landed **5 of 5**, with
+every section present. The pair is what removes the class, and
+`test_a_batch_of_five_appends_lands_with_no_person_needed` is the measurement — five proposals,
+zero needing a person, run through the real script against a sandbox origin.

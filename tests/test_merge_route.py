@@ -701,3 +701,104 @@ def test_a_folded_id_reads_the_root_its_row_names(tmp_path: Path) -> None:
     assert link["source_id"] == PR
     assert link["task_id"] == "t_rootcard"
     assert link["folded_from"] == OTHER_PR
+
+# -- a batch of five, measured -------------------------------------------------
+#
+# The cost this section is about is not any one change: it is that a batch of approved PRs
+# each paid a conflict in the same three files, and most of those conflicts were additive --
+# both sides appended a decision, both added a verb. Two mechanisms remove that cost, and the
+# test below measures them together: the three-way retry in `scripts/merge_pr.sh`, and
+# `.gitattributes`' `docs/decisions.md merge=union`, which is what makes that merge keep both
+# sections. The fake `ngit` here replays a branch with `git format-patch`/`git am` -- the same
+# textual apply the real one does -- so the second and later appends fail exactly as they do
+# on the real route, and the retry is what gets them in.
+
+#: A fake `ngit` that applies a proposal the way the real one does, and prints the patches
+#: with `--stdout` when the merge route retries.
+BATCH_NGIT = """#!/bin/sh
+case "${1:-} ${2:-}" in
+  "pr view")
+    if [ "${4:-}" = "--json" ]; then
+      file="${FAKE_PR_JSON_DIR:-}/${3:-}.json"
+      [ -f "$file" ] || exit 1
+      cat "$file"
+    else
+      printf 'Status:   open\\n'
+      printf 'Branch:   %s\\n' "$(cat "${FAKE_PR_BRANCH_DIR:-}/${3:-}" 2>/dev/null)"
+    fi
+    ;;
+  "pr apply")
+    id=${3:-}
+    mode=""
+    if [ "$id" = "--stdout" ]; then mode=--stdout; id=${4:-}; fi
+    [ "${4:-}" = "--stdout" ] && mode=--stdout
+    branch=$(cat "${FAKE_PR_BRANCH_DIR:-}/${id}" 2>/dev/null) || exit 1
+    if [ "$mode" = "--stdout" ]; then
+      git format-patch -q --stdout "origin/master..refs/heads/$branch"
+      exit $?
+    fi
+    mbox=$(mktemp)
+    git format-patch -q --stdout "origin/master..refs/heads/$branch" > "$mbox" || exit 1
+    git am "$mbox" >/dev/null 2>&1
+    exit $?
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"""
+
+
+def test_a_batch_of_five_appends_lands_with_no_person_needed(tmp_path: Path) -> None:
+    made = make_repo(tmp_path)
+    bridge = make_bridge(tmp_path, made.repo, cards={})
+    repo = made.repo
+    (repo / ".gitattributes").write_text((REPO / ".gitattributes").read_text(), encoding="utf-8")
+    (repo / "docs").mkdir()
+    (repo / "docs/decisions.md").write_text(
+        "# Decisions\n\n## The first decision\n\nWhy it was made.\n", encoding="utf-8")
+    git(repo, "add", ".gitattributes", "docs/decisions.md")
+    git(repo, "commit", "-qm", "docs: the decision log")
+    git(repo, "push", "-q", "origin", "HEAD:refs/heads/master")
+
+    branches, verdicts = made.bindir / "branches", made.bindir / "verdicts"
+    branches.mkdir()
+    verdicts.mkdir()
+    proposals: list[str] = []
+    for number in range(1, 6):
+        branch = f"pr/batch-{number}"
+        git(repo, "checkout", "-q", "-B", branch, "master")
+        with (repo / "docs/decisions.md").open("a", encoding="utf-8") as handle:
+            handle.write(f"\n## Batch decision {number}\n\nCard {number}'s reasoning.\n")
+        git(repo, "commit", "-qam", f"batch: decision {number}", "--trailer", "Card: operator")
+        git(repo, "push", "-q", "origin", f"refs/heads/{branch}:refs/heads/{branch}")
+        pr_id = f"{number:064x}"
+        proposals.append(pr_id)
+        (branches / pr_id).write_text(branch + "\n", encoding="utf-8")
+        tip = git(repo, "rev-parse", f"refs/heads/{branch}").stdout.strip()
+        (verdicts / f"{pr_id}.json").write_text(json.dumps({
+            "author": "1" * 64,
+            "comments": [{"id": "c" * 64, "author": "2" * 64,
+                          "body": f"Verdict: approved\n\nTip: {tip}", "created_at": 1}],
+        }), encoding="utf-8")
+    git(repo, "checkout", "-q", "master")
+    (made.bindir / "ngit").write_text(BATCH_NGIT, encoding="utf-8")
+    (made.bindir / "ngit").chmod(0o755)
+    # The applied record is a relay write; this test measures the merge, not the publish.
+    (made.venv / "bin" / "hng").write_text(
+        "#!/bin/sh\necho 'applied record published'\nexit 0\n", encoding="utf-8")
+    (made.venv / "bin" / "hng").chmod(0o755)
+
+    env = merge_env(made, bridge, FAKE_PR_JSON_DIR=str(verdicts),
+                    FAKE_PR_BRANCH_DIR=str(branches))
+    results = [(pr_id, merge(made, pr_id, env=env)) for pr_id in proposals]
+
+    needed = [(pr_id, result) for pr_id, result in results if result.returncode != 0]
+    assert not needed, [(pr_id, result.stdout, result.stderr) for pr_id, result in needed]
+    retried = [result for _, result in results if "RETRY" in result.stdout]
+    assert len(retried) == 4, "only the first append kept its context; four had moved"
+    published = git(made.origin, "show", "master:docs/decisions.md").stdout
+    for number in range(1, 6):
+        assert f"## Batch decision {number}" in published
+        assert f"Card {number}'s reasoning." in published
+    assert "<<<<<<<" not in published

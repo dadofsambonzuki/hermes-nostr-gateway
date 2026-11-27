@@ -30,18 +30,38 @@ scripts/merge_pr.sh <pr-id|nevent>            # apply onto master, gate, push
 scripts/merge_pr.sh <pr-id|nevent> --check    # apply and gate only
 ```
 
-Exit codes: 0 applied (or would), 1 conflict, 2 gate failure or a refused push, 3 usage or state
-error, 4 a card workspace (not the operator's), 5 the live checkout moved mid-run, 6 a commit
-carries no card trailer (none at all, or one that names something that is not a card), 7 the card
-is not in `review` or `done`, 8 merged but the applied record (kind-1631) did not publish, 9 no
-approved verdict from a permitted reviewer covering this tip, 10 merged and applied but the
-resolved record (kind-1631) for an issue the card came from did not publish. One code, one
-meaning: 5 says the checkout moved and the operator backs it out, 8 says the content is in
-`master` and the record is missing, 10 says the PR is recorded and the issue it answered still
-reads open, and 6, 7 and 9 are the authorship route refusing — each names the part it refused:
-[the commit trailer](#every-commit-says-which-card-wrote-it),
+Exit codes: 0 applied (or would), 1 a conflict the three-way retry could not settle, 2 gate failure
+or a refused push, 3 usage or state error, 4 a card workspace (not the operator's), 5 the live
+checkout moved mid-run, 6 a commit carries no card trailer (none at all, or one that names something
+that is not a card), 7 the card is not in `review` or `done`, 8 merged but the applied record
+(kind-1631) did not publish, 9 no approved verdict from a permitted reviewer covering this tip, 10
+merged and applied but the resolved record (kind-1631) for an issue the card came from did not
+publish. One code, one meaning: 5 says the checkout moved and the operator backs it out, 8 says the
+content is in `master` and the record is missing, 10 says the PR is recorded and the issue it
+answered still reads open, and 6, 7 and 9 are the authorship route refusing — each names the part it
+refused: [the commit trailer](#every-commit-says-which-card-wrote-it),
 [the card](#a-merge-needs-the-card-in-review-or-done),
 [the signature](#a-merge-needs-a-second-signature-covering-the-tip-it-lands).
+
+**A moved hunk is not a conflict.** `ngit pr apply` replays the proposal's patches textually, so two
+PRs that both append to `docs/decisions.md` — or both add a verb to the same table — refuse the
+second one even though the merge is trivial. The script retries once with `git am -3`, in a fresh
+worktree, and `docs/decisions.md` is `merge=union` in `.gitattributes`, so both appends land. Only
+what the three-way merge cannot settle exits 1. Do not resolve one of those by hand in the worktree
+the script made: it is removed on exit. Rebase the branch, push the revision, and re-review the new
+tip.
+
+**A batch is merged in dependency order, leaf first.** Merge the PRs nothing else in the batch
+depends on first, and the rest after them; the retry makes the remainder one pass, because each
+one is a three-way merge against what has already landed rather than a person reading a conflict
+marker. What genuinely depends on an unmerged PR goes last, or is cut from that PR's branch and
+says so with `-o base=` (see the skill's "Several PRs from one base"). The batch needs no special
+mode — the loop is the route:
+
+```sh
+for pr in <leaf-first ids>; do scripts/merge_pr.sh "$pr" || echo "needs a person: $pr"; done
+```
+
 
 **A merge is for the tip a reviewer approved.** The guard reads the tip from the verdict comment
 itself — the `Tip: <sha>` line the pass publishes with it — and refuses when it differs from the
