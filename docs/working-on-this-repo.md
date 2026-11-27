@@ -303,6 +303,20 @@ and the alternatives that were weighed are in `docs/decisions.md`.
 `scripts/merge_pr.sh` refuses in a card workspace too (exit 4), so the documented merge route
 is not a way around the guard.
 
+## A merge publishes `applied`, not `closed`
+
+`ngit pr apply` replays the patch series, so the merge lands as **new commits** and the
+proposal's tip is never an ancestor of `master`. ngit therefore cannot infer that the PR
+landed, and the merge route must say so explicitly:
+
+- **kind 1631 (`applied`)** with the commit it landed — this is what "merged" means, and it
+  is what a client renders as applied.
+- **kind 1632 (`closed`)** is for a proposal withdrawn without a merge. Using it for a landing
+  reads as a withdrawal to anyone who did not watch the merge happen.
+
+Both `scripts/merge_pr.sh` and the operator helper publish 1631 on success. Backfilling a PR
+that was closed-as-applied earlier is the same event with the earlier commit.
+
 ## Gates
 
 `ruff check src tests scripts benchmarks` and `pytest -q`. Both must pass on the *merged tree*,
