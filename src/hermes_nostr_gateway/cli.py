@@ -1461,6 +1461,7 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
     from dataclasses import replace
 
     from . import ngit as bridge
+    from . import ngit_config, ngit_pass
     from . import ngit_labels as labels
     from . import ngit_verdict as verdicts_mod
     from .gateway import default_socket_path
@@ -1470,7 +1471,7 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
     # Configuration first: a missing assignee, an unmapped channel or a board that is not
     # there is the operator's to fix and does not depend on what this host has installed,
     # so it is refused before the host is read at all -- exit 2, and nothing touched.
-    ngit_cfg = bridge.BridgeConfig.from_config(cfg.get("ngit"))
+    ngit_cfg = ngit_config.BridgeConfig.from_config(cfg.get("ngit"))
     assignee = str(args.assignee or ngit_cfg.assignee or "").strip()
     if not assignee:
         raise _PassRefused("set ngit.assignee (the profile a ready task is dispatched to) "
@@ -1599,7 +1600,7 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
     notifier = bridge.DaemonNotifier(
         os.path.expanduser(str(getattr(args, "socket", None) or cfg.get("socket")
                               or default_socket_path())))
-    sync = bridge.Sync(
+    sync = ngit_pass.Sync(
         store=store, board=board, control=ControlConfig.from_config(cfg.get("control")),
         config=ngit_cfg, target=target,
         issues=checkout.issues, detail=checkout.detail,
@@ -1782,7 +1783,7 @@ def _status_context(cfg: dict[str, Any], args, repo: Path) -> tuple[str, str, An
     announcement's hints and the gateway's read relays.
     """
     from . import ngit as bridge
-    from . import pr_status
+    from . import ngit_config, pr_status
 
     secret = _status_secret(cfg, args)
     signer = pr_status.signer_pubkey(secret)
@@ -1791,7 +1792,7 @@ def _status_context(cfg: dict[str, Any], args, repo: Path) -> tuple[str, str, An
         raise bridge.NgitError(
             f"{repo} has no NIP-34 address (ngit repo --json named no coordinate):"
             " there is no repository to publish a status against")
-    ngit_cfg = bridge.BridgeConfig.from_config(cfg.get("ngit"))
+    ngit_cfg = ngit_config.BridgeConfig.from_config(cfg.get("ngit"))
     relays = tuple(ngit_cfg.relays or ())
     if not relays:
         relays = tuple(dict.fromkeys((*repository.relays, *read_relays(cfg))))[:8]
@@ -1810,14 +1811,14 @@ def _publish_pr_status(cfg: dict[str, Any], args, *, kind: str) -> int:
     the bridge sees.
     """
     from . import ngit as bridge
-    from . import pr_status
+    from . import ngit_fold, pr_status
 
     repo = Path(os.path.expanduser(str(args.repo or os.getcwd())))
     label = "applied-record" if kind == "applied" else "close-record"
     try:
         secret, signer, repository, relays, hint = _status_context(cfg, args, repo)
         detail = pr_status.pr_detail(repo, args.pr)
-        pr_id = bridge.event_hex(str(detail.get("id") or ""))
+        pr_id = ngit_fold.event_hex(str(detail.get("id") or ""))
         if not pr_id:
             raise bridge.NgitError(f"ngit pr view {args.pr} named no event id")
         authors = [key for key in (as_hex(str(detail.get("author") or "")), signer) if key]
@@ -1878,6 +1879,7 @@ def _issue_author(repo: Path, issue_id: str) -> str:
     answer leaves one name off rather than publishing nothing.
     """
     from . import ngit as bridge
+    from . import ngit_fold
 
     try:
         data = bridge.run_ngit(repo, ["issue", "view", issue_id])
@@ -1885,7 +1887,7 @@ def _issue_author(repo: Path, issue_id: str) -> str:
         return ""
     if not isinstance(data, dict):
         return ""
-    return str(bridge.issue_from_json({**data, "id": data.get("id") or issue_id}).author or "")
+    return str(ngit_fold.issue_from_json({**data, "id": data.get("id") or issue_id}).author or "")
 
 
 def _resolved_publisher(*, repo: Path, address: str, relays: Sequence[str], hint: str,
@@ -1930,7 +1932,7 @@ def cmd_ngit_resolved(cfg: dict[str, Any], args) -> int:
     the issue's own status first, so a resolution published once is not published twice.
     """
     from . import ngit as bridge
-    from . import pr_status
+    from . import ngit_config, ngit_fold, pr_status
 
     repo = Path(os.path.expanduser(str(args.repo or os.getcwd())))
     card = str(getattr(args, "card", "") or "").strip()
@@ -1939,20 +1941,20 @@ def cmd_ngit_resolved(cfg: dict[str, Any], args) -> int:
     _crypto, store, _policy, _plane = build(cfg)
     try:
         if card:
-            link = store.ngit_link_for_task(card, kind=bridge.KIND_ISSUE)
+            link = store.ngit_link_for_task(card, kind=ngit_fold.KIND_ISSUE)
             if link is None:
                 # A card with no issue link: nothing to resolve, and the merge route runs
                 # this for every card it finds, so it must not be an error.
                 return 0
-            issue_id = bridge.event_hex(str(link.get("source_id") or ""))
+            issue_id = ngit_fold.event_hex(str(link.get("source_id") or ""))
             issue_author = str(_link_detail(link).get("author") or "")
         else:
-            issue_id = bridge.event_hex(issue_ref)
+            issue_id = ngit_fold.event_hex(issue_ref)
             if not issue_id:
                 print(f"ngit resolved: {issue_ref!r} is not an event id or nevent",
                       file=sys.stderr)
                 return 1
-            link = store.ngit_link_for_source(bridge.KIND_ISSUE, issue_id)
+            link = store.ngit_link_for_source(ngit_fold.KIND_ISSUE, issue_id)
             issue_author = str(_link_detail(link).get("author") or "")
     finally:
         store.close()
@@ -1968,11 +1970,11 @@ def cmd_ngit_resolved(cfg: dict[str, Any], args) -> int:
             raise bridge.NgitError(
                 f"issue {issue_id[:8]} is linked in {linked_repo}, but {repo} is"
                 f" {repository.address}: resolve it from the checkout it was filed in")
-        ngit_cfg = bridge.BridgeConfig.from_config(cfg.get("ngit"))
+        ngit_cfg = ngit_config.BridgeConfig.from_config(cfg.get("ngit"))
         maintainers = tuple(dict.fromkeys((*ngit_cfg.maintainers, *repository.maintainers)))
         authors = [key for key in (as_hex(issue_author), signer) if key]
         commit = pr_status.full_commit(args.commit)
-        proposal = bridge.event_hex(str(getattr(args, "pr", "") or ""))
+        proposal = ngit_fold.event_hex(str(getattr(args, "pr", "") or ""))
         if getattr(args, "dry_run", False):
             # A dry run decides the whole thing and prints the event it would publish,
             # having asked the same question the publish would ask.

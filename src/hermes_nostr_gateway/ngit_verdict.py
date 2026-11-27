@@ -703,7 +703,7 @@ def permitted_reviewers(config: Mapping[str, Any], *,
     before it reads a verdict.
     """
     from .cli import review_allowlist  # noqa: PLC0415 - cli imports this module's publisher
-    from .ngit import BridgeConfig  # noqa: PLC0415 - same reason, one level down
+    from .ngit_config import BridgeConfig  # noqa: PLC0415 - same reason, one level down
 
     return review_allowlist(BridgeConfig.from_config((config or {}).get("ngit")), maintainers)
 

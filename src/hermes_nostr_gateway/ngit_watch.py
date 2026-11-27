@@ -55,15 +55,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 
-from .ngit import (
-    DEFAULT_WATCH_DEBOUNCE_S,
+from .ngit import Ngit
+from .ngit_config import DEFAULT_WATCH_DEBOUNCE_S, BridgeConfig
+from .ngit_fold import (
     KIND_APPLIED,
     KIND_CLOSED,
     KIND_COMMENT,
     KIND_ISSUE,
     KIND_PR,
-    BridgeConfig,
-    Ngit,
 )
 from .projects import Project, ProjectMap
 

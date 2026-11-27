@@ -22,7 +22,18 @@ import nostr_sdk as sdk
 import pytest
 
 from git_sandbox import git as sandbox_git
-from hermes_nostr_gateway import cli, kanban, ngit, ngit_labels, ngit_verdict, pr_status
+from hermes_nostr_gateway import (
+    cli,
+    kanban,
+    ngit,
+    ngit_config,
+    ngit_fold,
+    ngit_labels,
+    ngit_pass,
+    ngit_report,
+    ngit_verdict,
+    pr_status,
+)
 from hermes_nostr_gateway import roles as roles_mod
 from hermes_nostr_gateway.applied import Evidence
 from hermes_nostr_gateway.control import ControlConfig
@@ -46,48 +57,48 @@ CHANNEL_ID = "cd" * 32
 
 
 def npub(hex_key: str) -> str:
-    return ngit.npub_of(hex_key)
+    return ngit_fold.npub_of(hex_key)
 
 
 def event_id(seed: str) -> str:
     return (seed * 64)[:64]
 
 
-def nevent(hex_id: str, kind: int = ngit.KIND_ISSUE, author: str = REPO_OWNER) -> str:
-    return ngit.nevent_of({"id": hex_id, "pubkey": author, "kind": kind})
+def nevent(hex_id: str, kind: int = ngit_fold.KIND_ISSUE, author: str = REPO_OWNER) -> str:
+    return ngit_fold.nevent_of({"id": hex_id, "pubkey": author, "kind": kind})
 
 
 def make_issue(seed: str, *, author: str = TRUSTED_HEX, subject: str = "Fix the thing",
                body: str = "It is broken.", comments: tuple = (),
-               status: str = "open") -> ngit.Issue:
+               status: str = "open") -> ngit_fold.Issue:
     identifier = event_id(seed)
-    return ngit.Issue(id=nevent(identifier), hex=identifier, author=npub(author),
+    return ngit_fold.Issue(id=nevent(identifier), hex=identifier, author=npub(author),
                       subject=subject, body=body, comments=comments,
                       comment_count=len(comments), status=status)
 
 
 def make_comment(seed: str, *, author: str = TRUSTED_HEX, body: str = "Same here.",
-                 created_at: int = 1) -> ngit.Comment:
+                 created_at: int = 1) -> ngit_fold.Comment:
     identifier = event_id(seed)
-    return ngit.Comment(id=nevent(identifier, kind=ngit.KIND_COMMENT),
+    return ngit_fold.Comment(id=nevent(identifier, kind=ngit_fold.KIND_COMMENT),
                         hex=identifier, author=npub(author), body=body,
                         created_at=created_at)
 
 
 def make_pr(seed: str, *, author: str = TRUSTED_HEX, subject: str = "Add a widget",
             branch: str = "pr/widget", created_at: int = 1000,
-            commit: str = "") -> ngit.PullRequest:
+            commit: str = "") -> ngit_fold.PullRequest:
     identifier = event_id(seed)
-    return ngit.PullRequest(id=identifier, author=npub(author), subject=subject,
+    return ngit_fold.PullRequest(id=identifier, author=npub(author), subject=subject,
                             branch=branch, created_at=created_at, commit=commit,
-                            nevent=nevent(identifier, kind=ngit.KIND_PR, author=author))
+                            nevent=nevent(identifier, kind=ngit_fold.KIND_PR, author=author))
 
 
-def bridge_config(**kwargs) -> ngit.BridgeConfig:
+def bridge_config(**kwargs) -> ngit_config.BridgeConfig:
     """A BridgeConfig with the allowlists these fixtures assume, unless a test overrides."""
     kwargs.setdefault("maintainers", (TRUSTED_HEX,))
     kwargs.setdefault("reviewers", (TRUSTED_HEX,))
-    return ngit.BridgeConfig(**kwargs)
+    return ngit_config.BridgeConfig(**kwargs)
 
 
 BOARD_SCHEMA = """
@@ -219,7 +230,7 @@ class Harness:
         self.board = Board(home / "kanban" / "boards" / BOARD / "kanban.db")
         self.messages: list[tuple[str, str]] = []
         self.issues = list(issues)
-        self.details: dict[str, ngit.Issue] = {}
+        self.details: dict[str, ngit_fold.Issue] = {}
         self.detail_calls: list[str] = []
         self.prs_data = prs
         #: The second read: statuses for the PR ids the store already links, by `#e`.
@@ -227,7 +238,7 @@ class Harness:
         self.since_seen: list[int] = []
         #: The trailing status sweep's source. Empty unless a test says otherwise; an
         #: exception instance makes it raise, which is how the best-effort half is pinned.
-        self.sweep_data = sweep if sweep is not None else ngit.PrFeed()
+        self.sweep_data = sweep if sweep is not None else ngit_fold.PrFeed()
         self.sweep_since: list[int] = []
         self.label_calls: list[tuple[str, str, tuple[str, ...], tuple[str, ...]]] = []
         self.labeler = labeler or self._label
@@ -282,11 +293,11 @@ class Harness:
         self.notifier = notifier or (lambda who, text, key="": self.messages.append((who, text)))
         self.repo = home.parent / "checkout"
         self.repo.mkdir(exist_ok=True)
-        self.target = ngit.Target(conversation=f"concord:{COMMUNITY}:{CHANNEL}",
+        self.target = ngit_config.Target(conversation=f"concord:{COMMUNITY}:{CHANNEL}",
                                   repo=self.repo, board=BOARD, project=PROJECT,
                                   address=ADDRESS, default_branch="master")
 
-    def detail(self, ref: ngit.Issue) -> ngit.Issue:
+    def detail(self, ref: ngit_fold.Issue) -> ngit_fold.Issue:
         self.detail_calls.append(ref.hex)
         return self.details.get(ref.hex, ref)
 
@@ -299,9 +310,9 @@ class Harness:
         nobody", which the production rule rightly refuses. A revision/close defaults to
         the PR's own author, because that is the only key allowed to move or withdraw it.
         """
-        if isinstance(item, ngit.Merge) and not item.author:
+        if isinstance(item, ngit_fold.Merge) and not item.author:
             return replace(item, author=TRUSTED_HEX)
-        if isinstance(item, (ngit.Closed, ngit.Revision)) and not item.author:
+        if isinstance(item, (ngit_fold.Closed, ngit_fold.Revision)) and not item.author:
             return replace(item, author=owner or TRUSTED_HEX)
         return item
 
@@ -309,8 +320,8 @@ class Harness:
         self.since_seen.append(since)
         # Tests set `prs_data` either as a PrFeed or as the older (prs, merges) pair; the
         # harness is the one place the shape is allowed to be loose.
-        feed = self.prs_data if isinstance(self.prs_data, ngit.PrFeed) \
-            else ngit.PrFeed(*self.prs_data)
+        feed = self.prs_data if isinstance(self.prs_data, ngit_fold.PrFeed) \
+            else ngit_fold.PrFeed(*self.prs_data)
         owners = {pr.id: pr.author for pr in feed.prs}
         return replace(feed, merges=[self._signed(m) for m in feed.merges],
                        closed=[self._signed(c, owners.get(c.pr_id, "")) for c in feed.closed],
@@ -397,7 +408,7 @@ class Harness:
 
     def no_gate(self) -> None:
         """Turn the ready-label gate off, for the `held`/`asked` lifecycle it replaced."""
-        self.config = ngit.BridgeConfig(assignee=self.config.assignee,
+        self.config = ngit_config.BridgeConfig(assignee=self.config.assignee,
                                         lookback_hours=self.config.lookback_hours,
                                         ready_label="", owns=self.config.owns)
 
@@ -420,7 +431,7 @@ class Harness:
         return self._sync().reconcile(**kwargs)
 
     def _sync(self):
-        return ngit.Sync(
+        return ngit_pass.Sync(
             store=self.store, board=self.board, control=self.control,
             config=self.config, target=self.target,
             issues=lambda: list(self.issues), detail=self.detail,
@@ -474,7 +485,7 @@ def test_trusted_author_creates_a_ready_task(harness):
     assert issue.id in task["body"]
     # One notice, not a question.
     assert harness.messages == [(harness.target.conversation,
-                                 ngit.notice_message(issue, task["id"]))]
+                                 ngit_report.notice_message(issue, task["id"]))]
     assert report.issues["created"] == 1 and report.issues["ready"] == 1
     assert report.errors == []
 
@@ -527,7 +538,7 @@ def test_question_is_retried_when_the_channel_was_unreachable(home, store):
         # It never reached the channel, so the next sync may ask: once, not twice.
         second = made.sync()
         assert second.errors == []
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_ISSUE, issue.hex)["state"] == "asked"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_ISSUE, issue.hex)["state"] == "asked"
     finally:
         made.close()
 
@@ -557,7 +568,7 @@ def test_a_held_question_survives_a_restart(home, tmp_path):
         assert second.messages == []
         assert report.issues["existing"] == 1
         assert len(second.tasks()) == 1
-        assert second_store.ngit_link(ADDRESS, ngit.KIND_ISSUE, issue.hex)["state"] == "asked"
+        assert second_store.ngit_link(ADDRESS, ngit_fold.KIND_ISSUE, issue.hex)["state"] == "asked"
     finally:
         second.close()
         second_store.close()
@@ -579,7 +590,7 @@ def test_yes_promotes_with_an_audit_comment(home, store):
         assert made.task(task_id)["status"] == "ready"
         audit = [c["body"] for c in made.comments(task_id)]
         assert any("Authorised by" in body and npub(TRUSTED_HEX) in body for body in audit)
-        assert store.ngit_link(ADDRESS, ngit.KIND_ISSUE, issue.hex)["state"] == "authorised"
+        assert store.ngit_link(ADDRESS, ngit_fold.KIND_ISSUE, issue.hex)["state"] == "authorised"
         # Answering again changes nothing and writes no second audit line.
         again = ngit.answer(store, made.control, ref=issue.id, yes=True,
                             by=npub(TRUSTED_HEX), home=home)
@@ -604,7 +615,7 @@ def test_no_leaves_it_blocked_with_the_reason(home, store):
         assert result["status"] == "blocked"
         assert made.task(task_id)["status"] == "blocked"
         assert any("not our roadmap" in c["body"] for c in made.comments(task_id))
-        assert store.ngit_link(ADDRESS, ngit.KIND_ISSUE, issue.hex)["state"] == "declined"
+        assert store.ngit_link(ADDRESS, ngit_fold.KIND_ISSUE, issue.hex)["state"] == "declined"
         # A declined issue is never asked about again.
         made.sync()
         assert len(made.messages) == 1
@@ -738,7 +749,7 @@ def test_a_deleted_task_does_not_resurrect(harness):
 
     assert harness.tasks() == []
     assert report.issues["deleted"] == 1
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_ISSUE, issue.hex)["state"] == "deleted"
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_ISSUE, issue.hex)["state"] == "deleted"
     # And it stays gone on every later poll.
     harness.sync()
     assert harness.tasks() == []
@@ -827,7 +838,7 @@ def test_merged_pr_posts_one_follow_up(harness):
     harness.sync()
     assert len(harness.messages) == 1
 
-    merge = ngit.Merge(pr_id=pr.id, commit="d" * 40, created_at=1100)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="d" * 40, created_at=1100)
     harness.prs_data = ([pr], [merge])
     report = harness.sync()
 
@@ -844,7 +855,7 @@ def test_merged_pr_posts_one_follow_up(harness):
 
 def test_a_pr_first_seen_merged_gets_one_message(harness):
     pr = make_pr("a9", created_at=1000)
-    merge = ngit.Merge(pr_id=pr.id, commit="e" * 40, created_at=1050)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="e" * 40, created_at=1050)
     harness.prs_data = ([pr], [merge])
 
     harness.sync()
@@ -856,7 +867,7 @@ def test_a_pr_first_seen_merged_gets_one_message(harness):
 
 
 def test_a_merge_for_a_pr_this_bridge_never_announced_is_not_replayed(harness):
-    merge = ngit.Merge(pr_id=event_id("b0"), commit="f" * 40, created_at=1000)
+    merge = ngit_fold.Merge(pr_id=event_id("b0"), commit="f" * 40, created_at=1000)
     harness.prs_data = ([], [merge])
 
     report = harness.sync()
@@ -878,10 +889,10 @@ def test_a_pr_signal_that_could_not_be_sent_is_retried_once(home, store):
     try:
         first = made.sync()
         assert first.errors and "not delivered" in first.errors[0]
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "pending"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "pending"
         second = made.sync()
         assert second.errors == []
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "signalled"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "signalled"
         # The failed attempt sent nothing, so the retry is the first message that landed.
         assert second.posted == 1
     finally:
@@ -929,7 +940,7 @@ def test_a_busy_daemon_leaves_the_notice_queued_without_an_error(home, store):
         assert busy.errors == [] and busy.failed == 0
         assert any("queued for the next pass" in note for note in busy.notes)
         assert channel.messages == []
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "pending"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "pending"
 
         quiet = made.sync()
         assert quiet.posted == 1
@@ -979,7 +990,7 @@ def test_a_queued_notice_is_delivered_when_the_relay_has_nothing_new(home, store
         second = made.sync()
         assert made.since_seen[-1] == 5000 - ngit.CURSOR_OVERLAP_S
         assert second.posted == 1 and second.prs["pending"] == 0
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "signalled"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "signalled"
         assert len(channel.messages) == 1
     finally:
         made.close()
@@ -1006,9 +1017,9 @@ def test_a_merge_supersedes_a_review_line_that_never_went_out(home, store):
     made = Harness(home, store, prs=([pr], []), notifier=channel)
     try:
         made.sync()
-        assert made.store.ngit_notice_count(ADDRESS, kind=ngit.KIND_PR) == 1
+        assert made.store.ngit_notice_count(ADDRESS, kind=ngit_fold.KIND_PR) == 1
 
-        merge = ngit.Merge(pr_id=pr.id, commit="a" * 40, created_at=1100)
+        merge = ngit_fold.Merge(pr_id=pr.id, commit="a" * 40, created_at=1100)
         made.prs_data = ([pr], [merge])
         report = made.sync()
 
@@ -1016,7 +1027,7 @@ def test_a_merge_supersedes_a_review_line_that_never_went_out(home, store):
         assert len(channel.messages) == 1
         assert "merged as " + "a" * 40 in channel.messages[0][1]
         assert "ready for review" not in channel.messages[0][1]
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "merged"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "merged"
     finally:
         made.close()
 
@@ -1030,7 +1041,7 @@ def test_a_refusal_is_an_error_and_the_notice_is_retried_after_the_fix(home, sto
         assert refused.failed == 1 and refused.errors
         assert "not delivered" in refused.errors[0]
         assert refused.prs["pending"] == 1
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "pending"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "pending"
 
         channel.fail = None
         fixed = made.sync()
@@ -1056,7 +1067,7 @@ def test_a_busy_daemon_does_not_lose_an_issue_notice(home, store):
         assert second.posted == 1
         assert len(channel.messages) == 1
         assert "->" in channel.messages[0][1]
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_ISSUE, issue.hex)["state"] == "ready"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_ISSUE, issue.hex)["state"] == "ready"
     finally:
         made.close()
 
@@ -1092,9 +1103,9 @@ def test_a_dry_run_reports_the_queue_and_posts_nothing(home, store):
         assert report.posted == 0
         assert report.prs["pending"] == 1
         assert channel.messages == []
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "pending"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "pending"
         # A dry run leaves the queue as it found it.
-        assert made.store.ngit_notice_count(ADDRESS, kind=ngit.KIND_PR) == 1
+        assert made.store.ngit_notice_count(ADDRESS, kind=ngit_fold.KIND_PR) == 1
     finally:
         made.close()
 
@@ -1105,14 +1116,14 @@ def test_a_pending_link_with_no_notice_is_requeued(home, store):
     channel = Recorder()
     made = Harness(home, store, prs=((), ()), notifier=channel)
     try:
-        made.store.ngit_link_save(ADDRESS, ngit.KIND_PR, pr.id, board=BOARD, state="pending",
+        made.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, pr.id, board=BOARD, state="pending",
                                   detail={"nevent": pr.nevent, "subject": pr.subject,
                                           "author": pr.author, "branch": pr.branch})
         report = made.sync()
 
         assert report.posted == 1
         assert len(channel.messages) == 1 and pr.subject in channel.messages[0][1]
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "signalled"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "signalled"
         assert any("requeued" in note for note in report.notes)
     finally:
         made.close()
@@ -1311,7 +1322,7 @@ def test_a_new_pr_gets_one_review_task_and_one_message(harness):
     assert report.prs["signalled"] == 1 and report.prs["tasks"] == 1
     assert report.errors == []
     # The link points at the task, which is what a merge later closes.
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["task_id"] == task["id"]
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["task_id"] == task["id"]
 
 
 def test_a_second_pass_makes_neither_a_task_nor_a_message(harness):
@@ -1360,11 +1371,11 @@ def test_a_review_task_carries_no_model_of_its_own(harness):
 
 
 def test_review_config_defaults():
-    default = ngit.BridgeConfig.from_config({})
+    default = ngit_config.BridgeConfig.from_config({})
     assert default.review_assignee == "default"
     assert default.reviews is True
 
-    chosen = ngit.BridgeConfig.from_config({"review_assignee": "reviewer"})
+    chosen = ngit_config.BridgeConfig.from_config({"review_assignee": "reviewer"})
     assert chosen.review_assignee == "reviewer"
 
 
@@ -1374,7 +1385,7 @@ def test_a_merge_completes_the_review_task(harness):
     harness.sync()
     task = review_tasks(harness)[0]
 
-    merge = ngit.Merge(pr_id=pr.id, commit="d" * 40, created_at=1100)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="d" * 40, created_at=1100)
     harness.prs_data = ([pr], [merge])
     report = harness.sync()
 
@@ -1412,7 +1423,7 @@ def test_a_merge_that_could_not_close_the_task_closes_it_on_the_next_poll(harnes
         return real_complete(task_id, **kwargs)
 
     harness.board.complete = flaky_complete
-    merge = ngit.Merge(pr_id=pr.id, commit="f" * 40, created_at=1100)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="f" * 40, created_at=1100)
     harness.prs_data = ([pr], [merge])
 
     first = harness.sync()
@@ -1431,7 +1442,7 @@ def test_a_merge_that_could_not_close_the_task_closes_it_on_the_next_poll(harnes
 
 def test_a_pr_first_seen_merged_gets_one_message_and_no_review_task(harness):
     pr = make_pr("b7", created_at=1000)
-    merge = ngit.Merge(pr_id=pr.id, commit="e" * 40, created_at=1050)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="e" * 40, created_at=1050)
     harness.prs_data = ([pr], [merge])
 
     harness.sync()
@@ -1553,8 +1564,8 @@ def test_an_applied_check_is_not_repeated_while_the_tip_and_base_stand_still(har
 
     # A new tip is a new question -- asked on the pass after the one that recorded it,
     # because the revision is written to the link after this check has run.
-    harness.prs_data = ngit.PrFeed(
-        revisions=[ngit.Revision(pr_id=pr.id, commit="c0ffe1", created_at=2000)])
+    harness.prs_data = ngit_fold.PrFeed(
+        revisions=[ngit_fold.Revision(pr_id=pr.id, commit="c0ffe1", created_at=2000)])
     harness.sync()
     harness.sync()
     assert harness.applied.probes == ["c0ffee", "c0ffee", "c0ffe1"]
@@ -1563,12 +1574,12 @@ def test_an_applied_check_is_not_repeated_while_the_tip_and_base_stand_still(har
 def test_a_dry_run_asks_the_checkout_and_writes_nothing(harness):
     """`--dry-run` may read the object graph; it may not stamp the answer on the link."""
     pr, _task = pr_with_review_task(harness)
-    before = harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["detail"]
+    before = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["detail"]
     harness.prs_data = ([], [])
 
     harness.sync(dry_run=True)
 
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["detail"] == before
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["detail"] == before
     assert harness.applied.probes == ["c0ffee", "c0ffee"]  # asked, not remembered
 
 
@@ -1577,8 +1588,8 @@ def test_a_close_does_not_overrule_content_that_is_on_the_branch(harness):
     pr, task_id = pr_with_review_task(harness)
     harness.applied.base = "base-after-merge"
     harness.applied.answers["c0ffee"] = APPLIED_BY_PATCH
-    stopped = ngit.Closed(pr_id=pr.id, event_id="9" * 64, created_at=1200)
-    harness.prs_data = ngit.PrFeed(closed=[stopped])
+    stopped = ngit_fold.Closed(pr_id=pr.id, event_id="9" * 64, created_at=1200)
+    harness.prs_data = ngit_fold.PrFeed(closed=[stopped])
 
     harness.sync()
 
@@ -1590,8 +1601,8 @@ def test_a_closed_pr_with_nothing_on_master_still_needs_a_person(harness):
     """The close guard survives: a proposal that did not land is a decision, not a completion."""
     pr, task_id = pr_with_review_task(harness)
     harness.applied.base = "base-after-nothing"
-    stopped = ngit.Closed(pr_id=pr.id, event_id="9" * 64, created_at=1200)
-    harness.prs_data = ngit.PrFeed(closed=[stopped])
+    stopped = ngit_fold.Closed(pr_id=pr.id, event_id="9" * 64, created_at=1200)
+    harness.prs_data = ngit_fold.PrFeed(closed=[stopped])
 
     harness.sync()
 
@@ -1653,10 +1664,10 @@ def test_a_link_whose_note_records_the_merge_repairs_its_stuck_guard(harness):
     pr, task_id = pr_with_review_task(harness)
     # A pass that saw the merge wrote it on the row, then could not finish the card (a
     # locked board); the event is now behind the cursor, so only the row knows.
-    link = harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)
     detail = json.loads(link["detail"])
     detail["merge"] = "a" * 40
-    harness.store.ngit_link_save(ADDRESS, ngit.KIND_PR, pr.id, board=BOARD,
+    harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, pr.id, board=BOARD,
                                  state="signalled", task_id=task_id, detail=detail)
     assert guard_triggers(harness) == [f"ngit_pr_done_{task_id}"]
 
@@ -1673,7 +1684,7 @@ def test_a_merge_releases_the_guard_and_names_the_commit(harness):
     pr, task_id = pr_with_review_task(harness)
     assert guard_triggers(harness) == [f"ngit_pr_done_{task_id}"]
 
-    merge = ngit.Merge(pr_id=pr.id, commit="a" * 40, created_at=1100)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="a" * 40, created_at=1100)
     harness.prs_data = ([], [merge])
     report = harness.sync()
 
@@ -1757,7 +1768,7 @@ def test_a_merge_completes_every_card_for_the_pr_root(harness):
     pr, first = pr_with_review_task(harness)
     second = hand_queued_review_task(harness, pr)
 
-    merge = ngit.Merge(pr_id=pr.id, commit="b" * 40, created_at=1100)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="b" * 40, created_at=1100)
     harness.prs_data = ([], [merge])
     report = harness.sync()
 
@@ -1774,7 +1785,7 @@ def test_a_merge_completes_a_parked_review_card(harness):
     assert harness.board.block(task_id, kind="dependency", author="review",
                                comment="approved at c0ffee; waiting for the merge") is True
 
-    merge = ngit.Merge(pr_id=pr.id, commit="e" * 40, created_at=1100)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="e" * 40, created_at=1100)
     harness.prs_data = ([], [merge])
     harness.sync()
 
@@ -1789,7 +1800,7 @@ def test_a_merge_unblocks_a_card_that_waited_on_it(harness):
         title=f"After PR {pr.id[:8]} merges: mirror the guard",
         body="Stage the same shape the PR ships.", assignee="default", status="blocked")
 
-    merge = ngit.Merge(pr_id=pr.id, commit="c" * 40, created_at=1100)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="c" * 40, created_at=1100)
     harness.prs_data = ([], [merge])
     report = harness.sync()
 
@@ -1805,7 +1816,7 @@ def test_a_merge_leaves_a_blocked_card_that_only_mentions_the_pr_alone(harness):
         body=f"Related to PR {pr.id[:8]}, but blocked on a person's decision.",
         assignee="default", status="blocked")
 
-    merge = ngit.Merge(pr_id=pr.id, commit="d" * 40, created_at=1100)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="d" * 40, created_at=1100)
     harness.prs_data = ([], [merge])
     harness.sync()
 
@@ -1815,7 +1826,7 @@ def test_a_merge_leaves_a_blocked_card_that_only_mentions_the_pr_alone(harness):
 def test_a_merge_without_a_commit_leaves_the_card_open(harness):
     """`applied` without a merge commit is not evidence: the card cannot name what landed."""
     pr, task_id = pr_with_review_task(harness)
-    merge = ngit.Merge(pr_id=pr.id, commit="", created_at=1100)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="", created_at=1100)
     harness.prs_data = ([], [merge])
     report = harness.sync()
 
@@ -1826,8 +1837,8 @@ def test_a_merge_without_a_commit_leaves_the_card_open(harness):
 def test_a_closed_pr_blocks_the_card_with_the_closing_event(harness):
     """A close is not a merge: the card waits for a person, and says which event closed it."""
     pr, task_id = pr_with_review_task(harness)
-    stopped = ngit.Closed(pr_id=pr.id, event_id="9" * 64, created_at=1200)
-    harness.prs_data = ngit.PrFeed(closed=[stopped])
+    stopped = ngit_fold.Closed(pr_id=pr.id, event_id="9" * 64, created_at=1200)
+    harness.prs_data = ngit_fold.PrFeed(closed=[stopped])
     report = harness.sync()
 
     row = harness.task(task_id)
@@ -1842,17 +1853,17 @@ def test_a_closed_pr_blocks_the_card_with_the_closing_event(harness):
 def test_a_close_after_a_merge_does_not_undo_it(harness):
     """Applied is final: a stale 1632 cannot reopen or block a card a merge finished."""
     pr, task_id = pr_with_review_task(harness)
-    merge = ngit.Merge(pr_id=pr.id, commit="f" * 40, created_at=1100)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="f" * 40, created_at=1100)
     harness.prs_data = ([], [merge])
     harness.sync()
     assert harness.task(task_id)["status"] == "done"
 
-    stopped = ngit.Closed(pr_id=pr.id, event_id="9" * 64, created_at=1200)
-    harness.prs_data = ngit.PrFeed(closed=[stopped])
+    stopped = ngit_fold.Closed(pr_id=pr.id, event_id="9" * 64, created_at=1200)
+    harness.prs_data = ngit_fold.PrFeed(closed=[stopped])
     harness.sync()
 
     assert harness.task(task_id)["status"] == "done"
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "merged"
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "merged"
 
 
 # -- statuses that name the PR by `e` and carry no repository `a` -------------
@@ -1887,7 +1898,7 @@ class _RecordingRelay:
 
 
 def _proposal_event(seed: str, *, tip: str = "a" * 40) -> dict:
-    return {"id": event_id(seed), "kind": ngit.KIND_PR, "pubkey": TRUSTED_HEX,
+    return {"id": event_id(seed), "kind": ngit_fold.KIND_PR, "pubkey": TRUSTED_HEX,
             "created_at": 1000,
             "tags": [["a", ADDRESS], ["subject", "Add a widget"],
                      ["branch-name", "pr/widget"], ["c", tip]]}
@@ -1899,12 +1910,12 @@ def _applied_event(seed: str, pr_id: str, commit: str, *, created_at: int = 2000
     tags = [["e", pr_id], ["merge-commit-id", commit], ["alt", "PR applied"]]
     if a_tag:
         tags.append(["a", a_tag])
-    return {"id": event_id(seed), "kind": ngit.KIND_APPLIED, "pubkey": TRUSTED_HEX,
+    return {"id": event_id(seed), "kind": ngit_fold.KIND_APPLIED, "pubkey": TRUSTED_HEX,
             "created_at": created_at, "tags": tags}
 
 
 def _closed_event(seed: str, pr_id: str, *, created_at: int = 2000) -> dict:
-    return {"id": event_id(seed), "kind": ngit.KIND_CLOSED, "pubkey": TRUSTED_HEX,
+    return {"id": event_id(seed), "kind": ngit_fold.KIND_CLOSED, "pubkey": TRUSTED_HEX,
             "created_at": created_at,
             "tags": [["e", pr_id], ["alt", "PR closed"]]}
 
@@ -1931,10 +1942,10 @@ def test_an_applied_status_with_no_repo_tag_completes_the_pr_card(home, store):
         row = made.task(task_id)
         assert row["status"] == "done" and "b" * 40 in str(row["result"])
         assert report.prs["completed"] == 1
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "merged"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "merged"
         # The second fetch asked the relay about this PR and no other; the `#a` read stands.
         assert relay.asks[0]["a_tag"] == ADDRESS
-        assert relay.asks[1] == {"kinds": [ngit.KIND_APPLIED, ngit.KIND_CLOSED],
+        assert relay.asks[1] == {"kinds": [ngit_fold.KIND_APPLIED, ngit_fold.KIND_CLOSED],
                                  "tag": "e", "values": [pr.id]}
     finally:
         made.close()
@@ -1957,7 +1968,7 @@ def test_a_closed_status_with_no_repo_tag_blocks_the_pr_card(home, store):
         assert row["status"] == "blocked" and row["block_kind"] == "dependency"
         assert any(close["id"] in comment["body"] for comment in made.comments(task_id))
         assert report.prs["blocked"] == 1
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "closed"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "closed"
         with pytest.raises(sqlite3.IntegrityError) as refused:
             made.board.db.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (task_id,))
         assert "closed without a merge" in str(refused.value)
@@ -1996,20 +2007,20 @@ def test_a_status_naming_an_unknown_pr_changes_nothing(home, store):
 def test_a_status_returned_by_both_reads_is_counted_once():
     """The `#a` and `#e` reads overlap; a replayed older status must not undo a newer one."""
     pr_id = event_id("c9")
-    merge = ngit.Merge(pr_id=pr_id, commit="b" * 40, created_at=2000,
+    merge = ngit_fold.Merge(pr_id=pr_id, commit="b" * 40, created_at=2000,
                        event_id=event_id("ca"))
-    older = ngit.Merge(pr_id=pr_id, commit="a" * 40, created_at=1000,
+    older = ngit_fold.Merge(pr_id=pr_id, commit="a" * 40, created_at=1000,
                        event_id=event_id("cb"))
 
-    both = ngit.merge_feeds(ngit.PrFeed(merges=[merge]), ngit.PrFeed(merges=[merge]))
+    both = ngit_fold.merge_feeds(ngit_fold.PrFeed(merges=[merge]), ngit_fold.PrFeed(merges=[merge]))
     assert both.merges == [merge]
     # A status that names a commit is the evidence a card finishes on: an older one, or a
     # newer one with no commit, does not replace it.
-    assert ngit.merge_feeds(ngit.PrFeed(merges=[merge]),
-                            ngit.PrFeed(merges=[older])).merges == [merge]
-    assert ngit.merge_feeds(
-        ngit.PrFeed(merges=[merge]),
-        ngit.PrFeed(merges=[ngit.Merge(pr_id=pr_id, created_at=3000)])).merges == [merge]
+    assert ngit_fold.merge_feeds(ngit_fold.PrFeed(merges=[merge]),
+                            ngit_fold.PrFeed(merges=[older])).merges == [merge]
+    assert ngit_fold.merge_feeds(
+        ngit_fold.PrFeed(merges=[merge]),
+        ngit_fold.PrFeed(merges=[ngit_fold.Merge(pr_id=pr_id, created_at=3000)])).merges == [merge]
 
 # -- the trailing status sweep ------------------------------------------------
 #
@@ -2038,24 +2049,24 @@ def test_a_close_behind_the_cursor_heals_on_the_next_pass(harness):
     now = SWEEP_NOW
     harness.now = lambda: now
     pr, task_id = pr_with_review_task(harness)
-    stopped = ngit.Closed(pr_id=pr.id, event_id="9" * 64,
+    stopped = ngit_fold.Closed(pr_id=pr.id, event_id="9" * 64,
                           created_at=now - 20 * 3600)        # deep inside the 24h window
     reached = now - 2 * 3600                                 # the poll has read past the close
     harness.store.ngit_set_cursor(ADDRESS, "prs", reached)
     # The poll carries nothing: its window starts long after the close was published.
-    harness.prs_data = ngit.PrFeed()
-    harness.sweep_data = ngit.PrFeed(closed=[stopped])
+    harness.prs_data = ngit_fold.PrFeed()
+    harness.sweep_data = ngit_fold.PrFeed(closed=[stopped])
 
     report = harness.sync()
 
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "closed"
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "closed"
     row = harness.task(task_id)
     assert row["status"] == "blocked" and row["block_kind"] == "dependency"
     assert any("9" * 64 in comment["body"] for comment in harness.comments(task_id))
     assert report.prs["blocked"] == 1 and report.prs["swept"] == 1
     # The sweep read a window that reaches back past the close: its floor is exactly the
     # pinned clock minus the window, which is what makes this independent of the run date.
-    assert harness.sweep_since[-1] == SWEEP_NOW - ngit.DEFAULT_SWEEP_HOURS * 3600
+    assert harness.sweep_since[-1] == SWEEP_NOW - ngit_config.DEFAULT_SWEEP_HOURS * 3600
     assert harness.sweep_since[-1] <= stopped.created_at
     # ... because the window is (nearly) the whole default day, not a sliver of it: this is
     # the line a shortened `sweep_hours` breaks, and the reason the close above is 20h old.
@@ -2091,7 +2102,7 @@ def test_a_close_with_no_content_closes_its_pr_just_the_same():
     reasoned, silent = real_closes()
     assert reasoned["content"] and not silent["content"]  # the fixture's whole point
     for event in (reasoned, silent):
-        stopped = ngit.closed_from_event(event)
+        stopped = ngit_fold.closed_from_event(event)
         assert stopped is not None
         assert stopped.event_id == event["id"]
         assert stopped.pr_id == root_tag(event)
@@ -2147,11 +2158,11 @@ def test_a_close_behind_the_cursor_is_invisible_without_the_sweep(harness):
     """The same pass without the sweep: this is the state the bridge was stuck in for hours."""
     pr, task_id = pr_with_review_task(harness)
     harness.store.ngit_set_cursor(ADDRESS, "prs", 1794174410)
-    harness.prs_data = ngit.PrFeed()
+    harness.prs_data = ngit_fold.PrFeed()
 
     report = harness.sync()
 
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "signalled"
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "signalled"
     assert harness.task(task_id)["status"] == "ready"
     assert report.prs["blocked"] == 0
 
@@ -2161,9 +2172,9 @@ def test_the_sweep_never_re_announces_a_pr(harness):
     pr, task_id = pr_with_review_task(harness)
     assert len(harness.tasks()) == 1 and len(harness.messages) == 1
 
-    merge = ngit.Merge(pr_id=pr.id, commit="d" * 40, created_at=1100)
-    harness.prs_data = ngit.PrFeed()
-    harness.sweep_data = ngit.PrFeed(merges=[merge])
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="d" * 40, created_at=1100)
+    harness.prs_data = ngit_fold.PrFeed()
+    harness.sweep_data = ngit_fold.PrFeed(merges=[merge])
     harness.sync()
 
     assert harness.task(task_id)["status"] == "done"
@@ -2180,9 +2191,9 @@ def test_the_sweep_never_re_announces_a_pr(harness):
 
 def test_the_sweep_does_not_narrate_a_pr_the_bridge_never_announced(harness):
     """A status for an unknown PR root is not news: the bridge narrates what it watched."""
-    harness.sweep_data = ngit.PrFeed(
-        merges=[ngit.Merge(pr_id="7" * 64, commit="e" * 40, created_at=1100)],
-        closed=[ngit.Closed(pr_id="8" * 64, event_id="9" * 64, created_at=1200)])
+    harness.sweep_data = ngit_fold.PrFeed(
+        merges=[ngit_fold.Merge(pr_id="7" * 64, commit="e" * 40, created_at=1100)],
+        closed=[ngit_fold.Closed(pr_id="8" * 64, event_id="9" * 64, created_at=1200)])
 
     report = harness.sync()
 
@@ -2193,14 +2204,14 @@ def test_the_sweep_does_not_narrate_a_pr_the_bridge_never_announced(harness):
 def test_the_report_carries_the_sweeps_own_count(harness):
     """Acceptance (3): `--dry-run --json` shows the sweep ran, and it writes nothing."""
     pr, task_id = pr_with_review_task(harness)
-    harness.sweep_data = ngit.PrFeed(
-        closed=[ngit.Closed(pr_id=pr.id, event_id="9" * 64, created_at=1200)])
+    harness.sweep_data = ngit_fold.PrFeed(
+        closed=[ngit_fold.Closed(pr_id=pr.id, event_id="9" * 64, created_at=1200)])
     before = harness.store.ngit_cursor(ADDRESS, ngit.SWEEP_CURSOR)
 
     report = harness.sync(dry_run=True)
     payload = report.as_dict()
 
-    assert payload["sweep_hours"] == ngit.DEFAULT_SWEEP_HOURS == 24
+    assert payload["sweep_hours"] == ngit_config.DEFAULT_SWEEP_HOURS == 24
     assert payload["prs"]["swept"] == 1 and payload["prs"]["would_close"] == 1
     assert any(line.startswith("sweep:   1 applied/closed") for line in report.lines())
     # A dry run writes nothing, the sweep's cursor included, and the card is untouched.
@@ -2234,7 +2245,7 @@ def test_the_sweep_window_extends_over_the_gap_since_the_last_sweep(harness):
 
 
 def test_sweep_hours_zero_turns_the_sweep_off(harness):
-    harness.config = ngit.BridgeConfig(assignee="default", lookback_hours=0, sweep_hours=0)
+    harness.config = ngit_config.BridgeConfig(assignee="default", lookback_hours=0, sweep_hours=0)
 
     report = harness.sync()
 
@@ -2247,12 +2258,12 @@ def test_the_sweep_source_asks_for_the_two_status_kinds_only():
     """The relay read names applied and closed, with the repository address, and nothing else."""
     seen: dict = {}
     events = [
-        {"id": "a" * 64, "kind": ngit.KIND_APPLIED, "pubkey": REPO_OWNER, "created_at": 1000,
+        {"id": "a" * 64, "kind": ngit_fold.KIND_APPLIED, "pubkey": REPO_OWNER, "created_at": 1000,
          "tags": [["a", ADDRESS], ["e", "b" * 64], ["merge-commit", "c" * 40]]},
-        {"id": "d" * 64, "kind": ngit.KIND_CLOSED, "pubkey": REPO_OWNER, "created_at": 1100,
+        {"id": "d" * 64, "kind": ngit_fold.KIND_CLOSED, "pubkey": REPO_OWNER, "created_at": 1100,
          "tags": [["a", ADDRESS], ["e", "b" * 64]]},
         # A proposal in the same answer is ignored: the sweep's source never reads one.
-        {"id": "e" * 64, "kind": ngit.KIND_PR, "pubkey": REPO_OWNER, "created_at": 1200,
+        {"id": "e" * 64, "kind": ngit_fold.KIND_PR, "pubkey": REPO_OWNER, "created_at": 1200,
          "tags": [["a", ADDRESS], ["subject", "Old news"], ["branch-name", "pr/old"],
                   ["c", "f" * 40]]},
     ]
@@ -2263,7 +2274,7 @@ def test_the_sweep_source_asks_for_the_two_status_kinds_only():
 
     feed = ngit.RelayPrs(["wss://relay.example"], ADDRESS, fetcher=fetcher).sweep(500)
 
-    assert seen["kinds"] == [ngit.KIND_APPLIED, ngit.KIND_CLOSED]
+    assert seen["kinds"] == [ngit_fold.KIND_APPLIED, ngit_fold.KIND_CLOSED]
     assert seen["a_tag"] == ADDRESS and seen["since"] == 500
     assert [(merge.pr_id, merge.commit) for merge in feed.merges] == [("b" * 64, "c" * 40)]
     assert [stopped.pr_id for stopped in feed.closed] == ["b" * 64]
@@ -2272,10 +2283,10 @@ def test_the_sweep_source_asks_for_the_two_status_kinds_only():
 
 def test_a_swept_status_never_replaces_a_newer_one_the_poll_carried():
     """Overlap is normal; the newer event wins, so a replayed older copy cannot undo it."""
-    newer = ngit.Merge(pr_id="a" * 64, commit="b" * 40, created_at=2000)
-    older = ngit.Merge(pr_id="a" * 64, commit="c" * 40, created_at=1000)
+    newer = ngit_fold.Merge(pr_id="a" * 64, commit="b" * 40, created_at=2000)
+    older = ngit_fold.Merge(pr_id="a" * 64, commit="c" * 40, created_at=1000)
 
-    merged = ngit.with_statuses(ngit.PrFeed(merges=[newer]), ngit.PrFeed(merges=[older]))
+    merged = ngit_fold.with_statuses(ngit_fold.PrFeed(merges=[newer]), ngit_fold.PrFeed(merges=[older]))
 
     assert [(merge.commit, merge.created_at) for merge in merged.merges] == [("b" * 40, 2000)]
 
@@ -2322,7 +2333,7 @@ def test_a_revision_after_an_approval_reopens_the_card_and_the_guard(harness):
     assert guard_triggers(harness) == []
 
     revision = revision_of(pr, "b" * 40, created_at=3000, event="2")
-    harness.prs_data = ngit.PrFeed(revisions=[revision])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision])
     report = harness.sync()
 
     assert report.prs["reopened"] == 1
@@ -2460,7 +2471,7 @@ def test_a_task_that_cannot_be_made_still_posts_the_notice(home, store):
         assert len(made.messages) == 1
         task = review_tasks(made)[0]
         assert again.prs["tasks"] == 1 and again.prs["review_errors"] == 0
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["task_id"] == task["id"]
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["task_id"] == task["id"]
     finally:
         made.close()
 
@@ -2522,7 +2533,7 @@ def test_default_branch_says_nothing_where_git_cannot(tmp_path):
 
 def label_detail(harness, pr_id: str) -> dict:
     """What the link row says about the label: the last set published and its events."""
-    link = harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr_id) or {}
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr_id) or {}
     return json.loads(link.get("detail") or "{}")
 
 
@@ -2622,7 +2633,7 @@ def test_a_label_left_over_from_a_previous_writer_is_corrected_by_one_pass(harne
     detail = label_detail(harness, pr.id)
     detail["label"] = ["in-review"]
     detail["label_events"] = [old]
-    harness.store.ngit_link_save(ADDRESS, ngit.KIND_PR, pr.id, state="signalled",
+    harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, pr.id, state="signalled",
                                  board=BOARD, detail=detail)
     review_verdict(harness, pr.id, "approved", event_id="a" * 64, created_at=2000)
 
@@ -2693,7 +2704,7 @@ def test_the_pass_leaves_one_label_when_a_pr_carries_both_shapes(harness, wanted
               for shape, (value, event_id) in carried.items()]
 
     def fetch(**kwargs):
-        return [] if kwargs["kinds"] == [ngit.KIND_COMMENT] \
+        return [] if kwargs["kinds"] == [ngit_fold.KIND_COMMENT] \
             else relay_answer(events, kwargs.get("a_tag") or "")
 
     harness.state = ngit.RelayLabels(["wss://a.example"], ADDRESS, fetcher=fetch)
@@ -2780,9 +2791,9 @@ def test_a_revision_after_a_verdict_needs_review_not_a_second_label(harness):
     harness.sync()
     approved = tuple(label_detail(harness, pr.id)["label_events"])
 
-    revision = ngit.Revision(pr_id=pr.id, commit="d1ff" * 10, created_at=3000,
+    revision = ngit_fold.Revision(pr_id=pr.id, commit="d1ff" * 10, created_at=3000,
                              event_id="1" * 64)
-    harness.prs_data = ngit.PrFeed(revisions=[revision])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision])
     report = harness.sync()
 
     assert harness.label_calls[-1] == (pr.id, ADDRESS, ("review-required",), approved)
@@ -2869,7 +2880,7 @@ def test_a_merge_leaves_the_last_verdict_in_place_and_closes_the_task(harness):
     harness.sync()
     published = len(harness.label_calls)
 
-    merge = ngit.Merge(pr_id=pr.id, commit="d" * 40, created_at=3000)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="d" * 40, created_at=3000)
     harness.prs_data = ([pr], [merge])
     report = harness.sync()
 
@@ -2910,7 +2921,7 @@ def test_a_label_that_could_not_be_published_is_retried_not_believed(home, store
 def test_a_pr_announced_before_labels_existed_is_not_retrofitted(home, store):
     made = Harness(home, store)
     pr = make_pr("e4", commit="c2")
-    made.store.ngit_link_save(ADDRESS, ngit.KIND_PR, pr.id, state="signalled", board=BOARD,
+    made.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, pr.id, state="signalled", board=BOARD,
                               detail={"subject": pr.subject})
     made.prs_data = ([], [])
     try:
@@ -2946,7 +2957,7 @@ def test_a_dry_run_publishes_no_label(harness):
 def test_a_pr_first_seen_already_merged_gets_no_label(harness):
     """`review-required` on a PR that is already merged would be a lie in the LABELS column."""
     pr = make_pr("e7", commit="c5")
-    merge = ngit.Merge(pr_id=pr.id, commit="d" * 40, created_at=1100)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="d" * 40, created_at=1100)
     harness.prs_data = ([pr], [merge])
 
     harness.sync()
@@ -2974,23 +2985,23 @@ def test_a_late_review_task_does_not_drop_the_label_state(harness):
     # and a recorded failure to make one. `ngit_link_save` keeps a task id it is not given
     # (`COALESCE`), so the row is cut back by hand -- otherwise `_late_review_task` returns
     # on the id the previous poll wrote and the merge is never exercised.
-    link = harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)
     detail = label_detail(harness, pr.id)
     detail["task_error"] = "database is locked"
-    harness.store.ngit_link_save(ADDRESS, ngit.KIND_PR, pr.id, state="signalled",
+    harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, pr.id, state="signalled",
                                  board=BOARD, detail=detail)
     harness.board.db.execute("UPDATE tasks SET idempotency_key = NULL WHERE id = ?",
                              (link["task_id"],))
     harness.store.db.execute(
         "UPDATE ngit_links SET task_id = NULL WHERE repo = ? AND kind = ? AND source_id = ?",
-        (ADDRESS, ngit.KIND_PR, pr.id))
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["task_id"] is None
+        (ADDRESS, ngit_fold.KIND_PR, pr.id))
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["task_id"] is None
 
     harness.prs_data = ([pr], [])
     harness.sync()
 
     after = label_detail(harness, pr.id)
-    late = harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["task_id"]
+    late = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["task_id"]
     assert late and late != link["task_id"]
     assert after["label"] == ["review-required"]
     assert after["label_events"] == detail["label_events"]
@@ -2998,26 +3009,26 @@ def test_a_late_review_task_does_not_drop_the_label_state(harness):
 
 
 def test_the_label_vocabulary_is_a_config_default():
-    assert ngit.BridgeConfig.from_config({}).labels is True
-    assert ngit.BridgeConfig.from_config({"labels": False}).labels is False
+    assert ngit_config.BridgeConfig.from_config({}).labels is True
+    assert ngit_config.BridgeConfig.from_config({"labels": False}).labels is False
 
 
 # -- one card per PR: a revision reopens it, never duplicates -----------------
 
 def pr_links(harness) -> list[dict]:
     """Every PR link the bridge holds for the one repository, regardless of the PR."""
-    return harness.store.ngit_links(ADDRESS, ngit.KIND_PR)
+    return harness.store.ngit_links(ADDRESS, ngit_fold.KIND_PR)
 
 
 def root_links(harness) -> list[dict]:
     """The PR roots the bridge owns a card for; a fold's alias row is not one."""
     return [row for row in pr_links(harness)
-            if not str(row["state"]).startswith(ngit.SKIPPED_PREFIX)]
+            if not str(row["state"]).startswith(ngit_fold.SKIPPED_PREFIX)]
 
 
-def revision_of(pr, tip: str, *, created_at: int = 2000, event: str = "1") -> ngit.Revision:
-    return ngit.Revision(pr_id=pr.id, commit=tip, created_at=created_at,
-                         event_id=event * 64)
+def revision_of(pr, tip: str, *, created_at: int = 2000, event: str = "1") -> ngit_fold.Revision:
+    return ngit_fold.Revision(pr_id=pr.id, commit=tip, created_at=created_at,
+                              event_id=event * 64)
 
 
 def test_two_passes_over_two_revisions_keep_one_card_and_one_link(harness):
@@ -3030,7 +3041,7 @@ def test_two_passes_over_two_revisions_keep_one_card_and_one_link(harness):
     for number, tip in enumerate(("b" * 40, "c" * 40), start=2):
         # The worker finished its review and handed the card back.
         set_review_status(harness, task_id, "review")
-        harness.prs_data = ngit.PrFeed(revisions=[
+        harness.prs_data = ngit_fold.PrFeed(revisions=[
             revision_of(pr, tip, created_at=1000 * number, event=str(number))])
         report = harness.sync()
 
@@ -3056,7 +3067,7 @@ def test_a_revision_naming_the_same_tip_again_changes_nothing(harness):
     harness.sync()
     task_id = review_tasks(harness)[0]["id"]
     set_review_status(harness, task_id, "review")
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
     harness.sync()
     comments = len(harness.comments(task_id))
 
@@ -3071,10 +3082,10 @@ def test_a_second_1618_that_names_its_root_is_read_as_a_revision():
     """ngit can publish a republished proposal as another 1618 carrying `E`/`P`."""
     root, update = event_id("d1"), event_id("d2")
     events = [
-        {"id": root, "kind": ngit.KIND_PR, "pubkey": REPO_OWNER, "created_at": 1000,
+        {"id": root, "kind": ngit_fold.KIND_PR, "pubkey": REPO_OWNER, "created_at": 1000,
          "tags": [["a", ADDRESS], ["subject", "Add a widget"],
                   ["branch-name", "pr/widget"], ["c", "a" * 40]]},
-        {"id": update, "kind": ngit.KIND_PR, "pubkey": REPO_OWNER, "created_at": 2000,
+        {"id": update, "kind": ngit_fold.KIND_PR, "pubkey": REPO_OWNER, "created_at": 2000,
          "tags": [["a", ADDRESS], ["E", root], ["P", REPO_OWNER], ["c", "b" * 40],
                   ["alt", "git Pull Request Update"]]},
     ]
@@ -3100,7 +3111,7 @@ def test_one_poll_carrying_a_proposal_and_its_republish_makes_one_card(harness):
     assert links[root.id]["state"] == "signalled"
     # The re-publish is a row, not silence: it says which root it is the same work as, and
     # it carries that root's card.
-    assert links[repeat.id]["state"].startswith(ngit.SKIPPED_PREFIX)
+    assert links[repeat.id]["state"].startswith(ngit_fold.SKIPPED_PREFIX)
     assert json.loads(links[repeat.id]["detail"])["folded_into"] == root.id
     assert links[repeat.id]["task_id"] == review_tasks(harness)[0]["id"]
     assert report.prs["tasks"] == 1 and report.prs["revisions"] == 1
@@ -3128,7 +3139,7 @@ _NGIT_REPUSH_TIPS = ("1d7aa4ad88d10ff1fa0c724667fc7c91537c5cf7",
                      "0ad9f8dad061e7505f9acad6d7f2bf9b6c6a6c6a")
 _NGIT_REPUSH = (
     {"id": "5e1f9dbe4280cb804d5d0197472e5c5d6914d68e3df2127b07d5d48aaad63051",
-     "kind": ngit.KIND_PR,
+     "kind": ngit_fold.KIND_PR,
      "pubkey": "740fcd907b10beedb9530aecf8cde87b274edd4706eafce108aa4fbb45cd2e29",
      "created_at": 1794152305,
      "content": "The authorship half of the merge route had one part: a verdict signed by a "
@@ -3140,7 +3151,7 @@ _NGIT_REPUSH = (
               ["c", _NGIT_REPUSH_TIPS[0]],
               ["merge-base", "9b52622679dccf34e7fe646da8ac9fe70beaf112"]]},
     {"id": "08baeaaf6792bd3d1361ceed725d03271f3a2ad77d284963a41dbb93a5451b63",
-     "kind": ngit.KIND_PR,
+     "kind": ngit_fold.KIND_PR,
      "pubkey": "740fcd907b10beedb9530aecf8cde87b274edd4706eafce108aa4fbb45cd2e29",
      "created_at": 1794152413,
      "content": "The rules are in `working-on-this-repo.md` and `queue-and-prs.md`; this is the "
@@ -3250,7 +3261,7 @@ def test_a_republished_proposal_of_a_merged_pr_is_a_new_pr(harness):
     harness.prs_data = ([pr], [])
     harness.sync()
     task_id = review_tasks(harness)[0]["id"]
-    merge = ngit.Merge(pr_id=pr.id, commit="d" * 40, created_at=1500)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="d" * 40, created_at=1500)
     harness.prs_data = ([pr], [merge])
     harness.sync()
     assert harness.task(task_id)["status"] == "done"
@@ -3317,7 +3328,7 @@ def test_the_incident_repush_leaves_a_row_saying_which_root_it_repeats(home, sto
     assert len(harness.tasks()) == 1 and len(root_links(harness)) == 1
     links = {row["source_id"]: row for row in pr_links(harness)}
     alias = links[events[1]["id"]]
-    assert alias["state"] == f"{ngit.SKIPPED_PREFIX}folded onto {events[0]['id'][:8]}"
+    assert alias["state"] == f"{ngit_fold.SKIPPED_PREFIX}folded onto {events[0]['id'][:8]}"
     assert json.loads(alias["detail"])["folded_into"] == events[0]["id"]
     assert alias["task_id"] == task_id
     assert report.prs["folded"] == 1
@@ -3353,7 +3364,7 @@ def test_a_revision_does_not_edit_a_card_that_is_still_running(harness):
     task_id = review_tasks(harness)[0]["id"]
     set_review_status(harness, task_id, "running")
 
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
     report = harness.sync()
 
     assert harness.task(task_id)["status"] == "running"
@@ -3369,7 +3380,7 @@ def test_a_revision_does_not_release_a_held_card(harness):
     task_id = review_tasks(harness)[0]["id"]
     set_review_status(harness, task_id, "blocked")
 
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
     report = harness.sync()
 
     assert harness.task(task_id)["status"] == "blocked"
@@ -3428,7 +3439,7 @@ def test_an_approved_verdict_finishes_the_review_card(harness):
     assert report.prs["approved"] == 1
     assert any("approved, and finished" in note for note in report.notes)
     # Finished is not merged: no merge event was invented for it.
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] != "merged"
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] != "merged"
 
 
 def test_an_approval_is_one_completion_however_many_passes_see_it(harness):
@@ -3573,7 +3584,7 @@ def test_a_fix_card_is_not_mistaken_for_the_pr_s_review_card(harness):
     assert [card["id"] for card in harness.board.pr_cards(pr.id)] == [task_id]
     assert [card["id"] for card in harness.board.fix_cards(pr.id)] == [fix_id]
     # The revision reopens the review card, not the fix: the next claim must review.
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=4000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=4000)])
     report = harness.sync()
 
     assert harness.task(task_id)["status"] == "ready"
@@ -3583,7 +3594,7 @@ def test_a_fix_card_is_not_mistaken_for_the_pr_s_review_card(harness):
 
 def test_a_verdict_for_a_pr_this_instance_does_not_own_opens_no_fix_card(harness):
     """The fix belongs to the queue that opened the PR; the pass says once that it skipped it."""
-    harness.config = ngit.BridgeConfig(assignee="default", lookback_hours=0,
+    harness.config = ngit_config.BridgeConfig(assignee="default", lookback_hours=0,
                                        reviewers=(TRUSTED_HEX,), owns=(OTHER_HEX,))
     pr, task_id = pr_with_review_task(harness)
     review_verdict(harness, pr.id, ngit_labels.CHANGES_REQUESTED, event_id="c" * 64,
@@ -3605,7 +3616,7 @@ def test_a_verdict_for_a_pr_this_instance_does_not_own_opens_no_fix_card(harness
 
 def test_the_ownership_default_is_this_instance_s_own_identity(harness):
     """`ngit.owns` unset is the gateway's own key, not "everybody" and not "nobody"."""
-    harness.config = ngit.BridgeConfig(assignee="default", lookback_hours=0,
+    harness.config = ngit_config.BridgeConfig(assignee="default", lookback_hours=0,
                                        reviewers=(TRUSTED_HEX,))
     harness.control = ControlConfig.from_config(
         {"trusted_npubs": [npub(TRUSTED_HEX), npub(SELF_HEX)]})
@@ -3624,15 +3635,15 @@ def test_the_ownership_default_is_this_instance_s_own_identity(harness):
 
 
 def test_owns_from_falls_back_to_the_identity_and_never_to_everybody():
-    assert ngit.owns_from(ngit.BridgeConfig(), SELF_HEX) == (SELF_HEX,)
-    assert ngit.owns_from(ngit.BridgeConfig(owns=(TRUSTED_HEX,)), SELF_HEX) == (TRUSTED_HEX,)
+    assert ngit_config.owns_from(ngit_config.BridgeConfig(), SELF_HEX) == (SELF_HEX,)
+    assert ngit_config.owns_from(ngit_config.BridgeConfig(owns=(TRUSTED_HEX,)), SELF_HEX) == (TRUSTED_HEX,)
     # An instance with no identity at all has nothing to compare against: no filter.
-    assert ngit.owns_from(ngit.BridgeConfig(), "") == ()
+    assert ngit_config.owns_from(ngit_config.BridgeConfig(), "") == ()
 
 
 def test_the_fix_card_goes_to_ngit_review_fix_assignee_when_it_names_one(harness):
     """`ngit.assignee` unless `ngit.review_fix_assignee` says where fixes go."""
-    harness.config = ngit.BridgeConfig(assignee="default", lookback_hours=0,
+    harness.config = ngit_config.BridgeConfig(assignee="default", lookback_hours=0,
                                        reviewers=(TRUSTED_HEX,), owns=(TRUSTED_HEX,),
                                        review_fix_assignee="fixer")
     pr, task_id = pr_with_review_task(harness)
@@ -3654,7 +3665,7 @@ def test_a_merge_finishes_a_fix_card_that_is_still_queued(harness):
     harness.sync()
     fix_id = fix_tasks(harness)[0]["id"]
 
-    merge = ngit.Merge(pr_id=pr.id, commit="d" * 40, created_at=4000)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="d" * 40, created_at=4000)
     harness.prs_data = ([pr], [merge])
     harness.sync()
 
@@ -3671,7 +3682,7 @@ def test_a_parked_fix_card_is_finished_and_the_review_card_reopened(harness):
     harness.sync()
     fix_id = fix_tasks(harness)[0]["id"]
     # The push lands first, so the revision is already recorded when the park arrives.
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=4000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=4000)])
     harness.sync()
     assert harness.board.block(
         fix_id, kind="needs_input", author="default",
@@ -3710,7 +3721,7 @@ def test_a_close_blocks_a_fix_card_rather_than_leaving_it_queued(harness):
     harness.sync()
     fix_id = fix_tasks(harness)[0]["id"]
 
-    harness.prs_data = ngit.PrFeed(closed=[ngit.Closed(pr_id=pr.id, event_id="e" * 64,
+    harness.prs_data = ngit_fold.PrFeed(closed=[ngit_fold.Closed(pr_id=pr.id, event_id="e" * 64,
                                                        created_at=4000)])
     harness.sync()
 
@@ -3745,7 +3756,7 @@ def test_a_revision_reopens_a_verdict_parked_card(harness):
     park_with_verdict(harness, task_id, "changes-requested")
     assert harness.task(task_id)["status"] == "blocked"
 
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
     report = harness.sync()
 
     row = harness.task(task_id)
@@ -3764,7 +3775,7 @@ def test_a_revision_leaves_a_card_blocked_on_a_question_alone(harness):
         task_id, kind="needs_input", author="holly",
         comment="Which of the two incompatible claims is the intended behaviour? A person.")
 
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
     report = harness.sync()
 
     assert harness.task(task_id)["status"] == "blocked"
@@ -3818,7 +3829,7 @@ def test_a_re_review_carries_the_earlier_verdict_its_tip_and_its_findings(harnes
     harness.sync()
     assert harness.task(task_id)["status"] == "review"     # parked on the verdict; a fix card is queued
 
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
     harness.sync()
 
     row = harness.task(task_id)
@@ -3845,7 +3856,7 @@ def test_a_re_review_quotes_the_author_reply_that_moved_the_tip(harness):
                    created_at=2000)
     harness.prs_data = ([], [])
     harness.sync()
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
     harness.sync()
     assert harness.board.block(
         task_id, kind="needs_input", author="default",
@@ -3868,7 +3879,7 @@ def test_a_long_review_history_is_capped_and_the_brief_says_so(harness):
     harness.prs_data = ([], [])
     harness.sync()          # the verdict pass reads all seven and re-queues the fix
 
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
     harness.sync()
 
     body = harness.task(task_id)["body"]
@@ -3889,7 +3900,7 @@ def test_a_re_review_after_an_approval_reviews_the_delta_without_a_finding_list(
     harness.sync()
     set_review_status(harness, task_id, "review")
 
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
     harness.sync()
 
     body = harness.task(task_id)["body"]
@@ -3924,7 +3935,7 @@ def test_a_hand_queued_re_review_gets_the_history_in_its_thread(harness):
     task_id = hand_queued_review_task(harness, pr)
     set_review_status(harness, task_id, "review")
 
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=3000)])
     harness.sync()
 
     comment = harness.comments(task_id)[-1]["body"]
@@ -3945,7 +3956,7 @@ def test_an_older_verdict_is_placed_on_the_tip_it_was_given_for(harness):
 
     for number, tip in enumerate(("b" * 40, "c" * 40), start=1):
         set_review_status(harness, task_id, "review")
-        harness.prs_data = ngit.PrFeed(revisions=[
+        harness.prs_data = ngit_fold.PrFeed(revisions=[
             revision_of(pr, tip, created_at=2000 * number, event=str(number))])
         harness.sync()
 
@@ -3970,10 +3981,10 @@ def test_an_older_verdict_is_placed_on_the_tip_it_was_given_for(harness):
 
 def record_tip(harness, pr_id: str, tip: str, *, at: int) -> None:
     """The link's note as a revision that landed would have left it (the event was consumed)."""
-    link = harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr_id)
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr_id)
     detail = json.loads(link["detail"] or "{}")
     detail["tip"], detail["tip_at"] = tip, at
-    harness.store.ngit_link_save(ADDRESS, ngit.KIND_PR, pr_id,
+    harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, pr_id,
                                  state=str(link["state"]), detail=detail)
 
 
@@ -3994,7 +4005,7 @@ def test_reconcile_finishes_a_card_parked_on_a_verdict_the_pass_never_saw(harnes
     assert [(card.task_id, card.to) for card in report.cards] == [(task_id, "done")]
     assert report.errors == []
     # Finished is not merged, and the label stays the next sync's to write.
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] != "merged"
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] != "merged"
     assert len(harness.label_calls) == label_calls
     # The anchor records which verdict the card answered.
     assert label_detail(harness, pr.id)["verdict_event"] == event
@@ -4107,7 +4118,7 @@ def test_a_verdict_a_newer_tip_has_superseded_returns_the_card_to_review(harness
     record_tip(harness, pr.id, "b" * 40, at=3000)
     # The review role's own profile, as a deployment with a separate review bot has it: the
     # card must go back to that desk, not to the implementer's.
-    harness.config = ngit.BridgeConfig(assignee="default", lookback_hours=0,
+    harness.config = ngit_config.BridgeConfig(assignee="default", lookback_hours=0,
                                        review_assignee="review")
     harness.board.db.execute("UPDATE tasks SET assignee = 'review' WHERE id = ?", (task_id,))
 
@@ -4135,7 +4146,7 @@ def test_a_done_card_on_a_pr_that_never_merged_reopens(harness):
     set_review_status(harness, task_id, "done", force=True)
     harness.board.db.execute("UPDATE tasks SET completed_at = 1 WHERE id = ?", (task_id,))
 
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
     report = harness.sync()
 
     row = harness.task(task_id)
@@ -4156,7 +4167,7 @@ def test_reopening_keeps_the_model_pin_and_resets_the_failure_count(harness):
         " consecutive_failures = 3, last_failure_error = 'boom' WHERE id = ?",
         ("deepseek-v4.1-flash", "opencode-go", task_id))
 
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
     harness.sync()
 
     row = harness.task(task_id)
@@ -4172,13 +4183,13 @@ def test_a_late_update_against_an_applied_pr_changes_nothing(harness):
     harness.prs_data = ([pr], [])
     harness.sync()
     task_id = review_tasks(harness)[0]["id"]
-    merge = ngit.Merge(pr_id=pr.id, commit="d" * 40, created_at=1500)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="d" * 40, created_at=1500)
     harness.prs_data = ([pr], [merge])
     harness.sync()
     assert harness.task(task_id)["status"] == "done"
     before = [comment["body"] for comment in harness.comments(task_id)]
 
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
     report = harness.sync()
 
     assert harness.task(task_id)["status"] == "done"
@@ -4197,13 +4208,13 @@ def test_a_revision_cannot_reopen_while_the_merge_notice_is_still_queued(home, s
         made.prs_data = ([pr], [])
         made.sync()
         task_id = review_tasks(made)[0]["id"]
-        merge = ngit.Merge(pr_id=pr.id, commit="d" * 40, created_at=1500)
+        merge = ngit_fold.Merge(pr_id=pr.id, commit="d" * 40, created_at=1500)
         made.prs_data = ([pr], [merge])
         made.sync()
         assert made.task(task_id)["status"] == "done"
-        assert made.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "pending"
+        assert made.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "pending"
 
-        made.prs_data = ngit.PrFeed(revisions=[
+        made.prs_data = ngit_fold.PrFeed(revisions=[
             revision_of(pr, "b" * 40, created_at=2000)])
         report = made.sync()
 
@@ -4215,7 +4226,7 @@ def test_a_revision_cannot_reopen_while_the_merge_notice_is_still_queued(home, s
 
 def test_a_revision_of_a_pr_this_bridge_never_announced_creates_nothing(harness):
     pr = make_pr("fe", commit="a" * 40)
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
 
     report = harness.sync()
 
@@ -4231,7 +4242,7 @@ def test_a_dry_run_counts_a_reopen_and_writes_nothing(harness):
     set_review_status(harness, task_id, "review")
     comments = len(harness.comments(task_id))
 
-    harness.prs_data = ngit.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision_of(pr, "b" * 40, created_at=2000)])
     report = harness.sync(dry_run=True)
 
     assert report.prs["revisions"] == 1 and report.prs["would_reopen"] == 1
@@ -4357,7 +4368,7 @@ def test_overrides_win_over_the_mapping(tmp_path):
 
 def test_issue_list_json_is_read_as_ngit_prints_it():
     identifier = event_id("d1")
-    issue = ngit.issue_from_json({
+    issue = ngit_fold.issue_from_json({
         "author": npub(TRUSTED_HEX), "comment_count": 2, "id": nevent(identifier),
         "labels": ["bug"], "status": "open", "subject": "A subject"})
 
@@ -4367,13 +4378,13 @@ def test_issue_list_json_is_read_as_ngit_prints_it():
 
 
 def test_issue_view_json_carries_the_body_and_comments():
-    ref = ngit.issue_from_json({"author": npub(TRUSTED_HEX), "id": nevent(event_id("d2")),
+    ref = ngit_fold.issue_from_json({"author": npub(TRUSTED_HEX), "id": nevent(event_id("d2")),
                                 "subject": "A subject", "comment_count": 1})
-    detail = ngit.issue_detail_from_json({
+    detail = ngit_fold.issue_detail_from_json({
         "author": npub(TRUSTED_HEX), "id": ref.id, "subject": "A subject",
         "description": "The body.", "comment_count": 1, "status": "open",
         "comments": [{"author": npub(STRANGER_HEX), "body": "A comment",
-                      "created_at": 7, "id": nevent(event_id("d3"), ngit.KIND_COMMENT),
+                      "created_at": 7, "id": nevent(event_id("d3"), ngit_fold.KIND_COMMENT),
                       "reply_to": None}],
     }, ref)
 
@@ -4384,8 +4395,8 @@ def test_issue_view_json_carries_the_body_and_comments():
 
 
 def test_pull_request_event_is_read_from_its_tags():
-    pr = ngit.pull_request_from_event({
-        "id": event_id("d4"), "pubkey": TRUSTED_HEX, "kind": ngit.KIND_PR,
+    pr = ngit_fold.pull_request_from_event({
+        "id": event_id("d4"), "pubkey": TRUSTED_HEX, "kind": ngit_fold.KIND_PR,
         "created_at": 10, "content": "The description.",
         "tags": [["a", ADDRESS], ["subject", "A PR subject"], ["branch-name", "pr/x"]]})
 
@@ -4395,8 +4406,8 @@ def test_pull_request_event_is_read_from_its_tags():
 
 
 def test_applied_event_names_the_root_pr_and_the_merge_commit():
-    merge = ngit.merge_from_event({
-        "id": event_id("d5"), "pubkey": REPO_OWNER, "kind": ngit.KIND_APPLIED,
+    merge = ngit_fold.merge_from_event({
+        "id": event_id("d5"), "pubkey": REPO_OWNER, "kind": ngit_fold.KIND_APPLIED,
         "created_at": 20, "content": "",
         "tags": [["e", event_id("d6"), "", "root"], ["merge-commit", "a" * 40]]},
         [REPO_OWNER])
@@ -4411,8 +4422,8 @@ def test_a_merged_pr_is_read_from_the_tag_ngit_publishes():
     `merge-commit-id` and the merge commit as a second `r` -- NIP-34's `merge-commit`
     spelling is never published by ngit 3.0.4."""
     merge_commit = "992291e33c9c1159ea53a52e9994a78f03ab80ee"
-    merge = ngit.merge_from_event({
-        "id": event_id("d8"), "pubkey": REPO_OWNER, "kind": ngit.KIND_APPLIED,
+    merge = ngit_fold.merge_from_event({
+        "id": event_id("d8"), "pubkey": REPO_OWNER, "kind": ngit_fold.KIND_APPLIED,
         "created_at": 30, "content": "",
         "tags": [
             ["alt", "git proposal merged / applied"],
@@ -4435,8 +4446,8 @@ def test_a_merged_pr_is_read_from_the_tag_ngit_publishes():
 def test_an_applied_patch_names_the_first_commit_it_was_replayed_as():
     """ngit switches the tag to `applied-as-commits` when it replays a patch under fresh
     commit ids; there is no merge commit to name, and the first commit is the one used."""
-    merge = ngit.merge_from_event({
-        "id": event_id("db"), "pubkey": REPO_OWNER, "kind": ngit.KIND_APPLIED,
+    merge = ngit_fold.merge_from_event({
+        "id": event_id("db"), "pubkey": REPO_OWNER, "kind": ngit_fold.KIND_APPLIED,
         "created_at": 40, "content": "",
         "tags": [["e", event_id("dc"), "", "root"],
                  ["applied-as-commits", "1" * 40, "2" * 40],
@@ -4447,7 +4458,7 @@ def test_an_applied_patch_names_the_first_commit_it_was_replayed_as():
 
 
 def test_an_applied_event_without_a_root_reference_is_ignored():
-    merge = ngit.merge_from_event({"id": event_id("d7"), "kind": ngit.KIND_APPLIED,
+    merge = ngit_fold.merge_from_event({"id": event_id("d7"), "kind": ngit_fold.KIND_APPLIED,
                                   "tags": [["a", ADDRESS]]})
     assert merge is None
 
@@ -4715,7 +4726,7 @@ LABEL_PR = "ab" * 32
 
 def relay_comment(relay: str, *, event_id: str, body: str, created_at: int,
                   pubkey: str = TRUSTED_HEX) -> tuple[str, dict]:
-    return (relay, {"id": event_id, "kind": ngit.KIND_COMMENT, "content": body,
+    return (relay, {"id": event_id, "kind": ngit_fold.KIND_COMMENT, "content": body,
                     "created_at": created_at, "relay": relay, "pubkey": pubkey,
                     "tags": [["E", LABEL_PR], ["K", "1618"]]})
 
@@ -4746,7 +4757,7 @@ def test_the_relay_read_takes_the_newest_verdict_and_keeps_each_relay_s_answer()
 
     def fetch(**kwargs):
         calls.append(kwargs)
-        if kwargs["kinds"] == [ngit.KIND_COMMENT]:
+        if kwargs["kinds"] == [ngit_fold.KIND_COMMENT]:
             return [relay_comment("wss://a.example", event_id="c" * 64,
                                   body="Verdict: changes-requested", created_at=1000),
                     relay_comment("wss://b.example", event_id="d" * 64,
@@ -4771,7 +4782,7 @@ def test_the_relay_read_takes_the_newest_verdict_and_keeps_each_relay_s_answer()
 
 def test_a_label_for_another_pr_or_another_namespace_is_not_this_pr_s():
     def fetch(**kwargs):
-        if kwargs["kinds"] == [ngit.KIND_COMMENT]:
+        if kwargs["kinds"] == [ngit_fold.KIND_COMMENT]:
             return []
         return [relay_label("wss://a.example", value="approved", event_id="l" * 64,
                             pr_id="cd" * 32),
@@ -4792,7 +4803,7 @@ def test_the_label_read_sees_a_label_that_carries_no_repository_tag():
     still dropped -- the tolerance is "this repository or none", not "any".
     """
     def fetch(**kwargs):
-        if kwargs["kinds"] == [ngit.KIND_COMMENT]:
+        if kwargs["kinds"] == [ngit_fold.KIND_COMMENT]:
             return []
         return relay_answer([
             relay_label("wss://a.example", value="approved", event_id="a" * 64,
@@ -4848,7 +4859,7 @@ def test_an_issue_waits_until_a_trusted_ready_label_is_added(harness):
 
     assert harness.tasks() == []
     assert first.issues["waiting"] == 1 and first.issues["created"] == 0
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_ISSUE, issue.hex)["state"] == "waiting"
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_ISSUE, issue.hex)["state"] == "waiting"
     assert len(harness.messages) == 1
     assert "ready" in harness.messages[0][1] and issue.id in harness.messages[0][1]
 
@@ -4983,7 +4994,7 @@ def test_the_npub_in_the_words_counts_when_the_tag_is_missing(harness):
 
 def test_a_mention_on_a_pull_request_uses_the_pr_command(harness):
     pr = make_pr("e1", subject="Add a widget")
-    harness.prs_data = ngit.PrFeed(prs=(pr,), merges=(), revisions=(), closed=())
+    harness.prs_data = ngit_fold.PrFeed(prs=(pr,), merges=(), revisions=(), closed=())
     harness.comments_by_root[pr.id] = [mention_event(
         "e2", root=pr.id, content="why this approach?",
         tags=[["E", pr.id], ["K", "1618"], ["p", SELF_HEX]])]
@@ -5009,10 +5020,10 @@ def finish_card(harness, task_id: str, at: int) -> None:
 
 def move_tip(harness, pr_id: str, tip: str, at: int) -> None:
     """Record a branch moving, the way a revision pass does: the tip and when it moved."""
-    row = harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr_id)
+    row = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr_id)
     detail = json.loads(row["detail"])
     detail["tip"], detail["tip_at"] = tip, at
-    harness.store.ngit_link_save(ADDRESS, ngit.KIND_PR, pr_id, state=str(row["state"]),
+    harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, pr_id, state=str(row["state"]),
                                  task_id=str(row["task_id"] or ""), detail=detail)
 
 
@@ -5228,7 +5239,7 @@ def test_a_ready_label_for_another_repository_still_does_not_queue(home, store):
 
 def verdict_detail(harness, pr_id: str) -> dict:
     """What the link row remembers about the verdict it published."""
-    link = harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr_id) or {}
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr_id) or {}
     return json.loads(link.get("detail") or "{}").get("verdict_published") or {}
 
 
@@ -5352,7 +5363,7 @@ def test_a_merged_pr_is_not_given_a_verdict_after_the_fact(harness):
     """The verdict is what the merge was decided on; publishing it afterwards is noise."""
     pr, task_id = pr_with_review_task(harness)
     review_task_comment(harness, task_id, "Verdict: approved")
-    merge = ngit.Merge(pr_id=pr.id, commit="b" * 40, created_at=1100)
+    merge = ngit_fold.Merge(pr_id=pr.id, commit="b" * 40, created_at=1100)
     harness.prs_data = ([], [merge])
 
     harness.sync()
@@ -5372,7 +5383,7 @@ def test_the_channel_gets_one_review_line_naming_the_card(harness):
 
     # The notice is a receipt in the outbox, not a link state: the PR's lifecycle did not
     # move because a message about it went out.
-    link = harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)
     assert link["state"] == "signalled"
 
     harness.prs_data = ([], [])
@@ -5419,7 +5430,7 @@ def repush_events() -> list[dict]:
     return list(json.loads(REPUSH_FIXTURE.read_text())["events"])
 
 
-def repush_feed(events) -> ngit.PrFeed:
+def repush_feed(events) -> ngit_fold.PrFeed:
     """What the pass reads for these events: the repository's own 1618s, parsed as usual."""
     return ngit.RelayPrs(["wss://relay.example"], ADDRESS,
                          fetcher=lambda **kwargs: list(events)).events(0)
@@ -5592,10 +5603,10 @@ def test_a_decorated_branch_from_another_author_is_a_new_pr(harness):
 RESOLVE_COMMIT = "b" * 40
 
 
-def resolution(issue: ngit.Issue, *, author: str = TRUSTED_HEX,
-               commit: str = RESOLVE_COMMIT, event_id: str = "7" * 64) -> ngit.Merge:
+def resolution(issue: ngit_fold.Issue, *, author: str = TRUSTED_HEX,
+               commit: str = RESOLVE_COMMIT, event_id: str = "7" * 64) -> ngit_fold.Merge:
     """The status `hng ngit resolved` publishes: a kind-1631 naming the issue root."""
-    return ngit.Merge(pr_id=issue.hex, commit=commit, created_at=1500,
+    return ngit_fold.Merge(pr_id=issue.hex, commit=commit, created_at=1500,
                       event_id=event_id, author=author)
 
 
@@ -5613,12 +5624,12 @@ def test_a_maintainer_resolution_finishes_the_issue_card_and_tells_the_channel_o
 
     def statuses(ids):
         asked.append(list(ids))
-        return ngit.PrFeed(merges=[resolution(issue)])
+        return ngit_fold.PrFeed(merges=[resolution(issue)])
 
     harness.statuses = statuses
     report = harness.sync()
 
-    link = harness.store.ngit_link(harness.target.key, ngit.KIND_ISSUE, issue.hex)
+    link = harness.store.ngit_link(harness.target.key, ngit_fold.KIND_ISSUE, issue.hex)
     # The status read covers the linked issue root, not only PR roots.
     assert issue.hex in asked[0]
     assert link["state"] == "resolved"
@@ -5645,10 +5656,10 @@ def test_a_strangers_resolution_is_ignored(harness):
     harness.sync()
     task_id = harness.tasks()[0]["id"]
 
-    harness.statuses = lambda ids: ngit.PrFeed(merges=[resolution(issue, author=STRANGER_HEX)])
+    harness.statuses = lambda ids: ngit_fold.PrFeed(merges=[resolution(issue, author=STRANGER_HEX)])
     report = harness.sync()
 
-    link = harness.store.ngit_link(harness.target.key, ngit.KIND_ISSUE, issue.hex)
+    link = harness.store.ngit_link(harness.target.key, ngit_fold.KIND_ISSUE, issue.hex)
     assert link["state"] == "ready"
     assert harness.task(task_id)["status"] == "ready"
     assert report.issues["resolved"] == 0
@@ -5664,7 +5675,7 @@ def test_a_resolution_for_a_root_the_board_does_not_link_is_ignored(harness):
     task_id = harness.tasks()[0]["id"]
     other = make_issue("e4")          # never filed, never linked
 
-    harness.statuses = lambda ids: ngit.PrFeed(merges=[resolution(other)])
+    harness.statuses = lambda ids: ngit_fold.PrFeed(merges=[resolution(other)])
     report = harness.sync()
 
     assert report.issues["resolved"] == 0
@@ -5687,13 +5698,13 @@ class FakeResolver:
         self.error = error
 
     def __call__(self, issue_id: str, *, commit: str, pr_id: str = "",
-                 authors=()) -> ngit.Resolution:
+                 authors=()) -> ngit_fold.Resolution:
         self.calls.append((issue_id, commit, pr_id, tuple(authors)))
         if self.error:
-            return ngit.Resolution(error=self.error)
+            return ngit_fold.Resolution(error=self.error)
         if self.existing:
-            return ngit.Resolution(ok=True, event_id=self.existing, existing=True)
-        return ngit.Resolution(ok=True, event_id=f"r{len(self.calls):03d}".ljust(64, "0"),
+            return ngit_fold.Resolution(ok=True, event_id=self.existing, existing=True)
+        return ngit_fold.Resolution(ok=True, event_id=f"r{len(self.calls):03d}".ljust(64, "0"),
                                relays=2)
 
 
@@ -5734,7 +5745,7 @@ def off_box_replay(harness, *cards: str) -> tuple[str, list[str]]:
     return made[-1], made
 
 
-def issue_and_pr(harness) -> tuple[ngit.Issue, str, ngit.PullRequest]:
+def issue_and_pr(harness) -> tuple[ngit_fold.Issue, str, ngit_fold.PullRequest]:
     """An issue whose card the work was done under, and the PR that went with it."""
     issue = make_issue("f1", subject="Fix the parser", body="The parser drops lines.")
     harness.issues = [issue]
@@ -5747,10 +5758,10 @@ def issue_and_pr(harness) -> tuple[ngit.Issue, str, ngit.PullRequest]:
     return issue, card, pr
 
 
-def remote_status(pr: ngit.PullRequest, commit: str, *, author: str = TRUSTED_HEX,
-                  commits: tuple[str, ...] = (), event: str = "9") -> ngit.Merge:
+def remote_status(pr: ngit_fold.PullRequest, commit: str, *, author: str = TRUSTED_HEX,
+                  commits: tuple[str, ...] = (), event: str = "9") -> ngit_fold.Merge:
     """A maintainer's applied status, as relay.ngit.dev would carry it."""
-    return ngit.Merge(pr_id=pr.id, commit=commit, created_at=2500, event_id=event * 64,
+    return ngit_fold.Merge(pr_id=pr.id, commit=commit, created_at=2500, event_id=event * 64,
                       author=author, commits=commits)
 
 
@@ -5760,7 +5771,7 @@ def test_a_merge_made_off_box_resolves_the_issue_its_card_answered(harness):
     merge = off_box_merge(harness, card)
     resolver = FakeResolver()
     harness.resolver = resolver
-    harness.statuses = lambda ids: ngit.PrFeed(merges=[remote_status(pr, merge)])
+    harness.statuses = lambda ids: ngit_fold.PrFeed(merges=[remote_status(pr, merge)])
 
     report = harness.sync()
 
@@ -5768,7 +5779,7 @@ def test_a_merge_made_off_box_resolves_the_issue_its_card_answered(harness):
     assert TRUSTED_HEX in resolver.calls[0][3]
     assert report.issues["published"] == 1
     assert report.issues["resolved"] == 1
-    link = harness.store.ngit_link(harness.target.key, ngit.KIND_ISSUE, issue.hex)
+    link = harness.store.ngit_link(harness.target.key, ngit_fold.KIND_ISSUE, issue.hex)
     assert link["state"] == "resolved"
     detail = json.loads(link["detail"])
     assert detail["resolved"] == merge
@@ -5787,7 +5798,7 @@ def test_a_second_pass_publishes_nothing(harness):
     merge = off_box_merge(harness, card)
     resolver = FakeResolver()
     harness.resolver = resolver
-    harness.statuses = lambda ids: ngit.PrFeed(merges=[remote_status(pr, merge)])
+    harness.statuses = lambda ids: ngit_fold.PrFeed(merges=[remote_status(pr, merge)])
     harness.sync()
 
     report = harness.sync()
@@ -5802,14 +5813,14 @@ def test_a_strangers_applied_status_is_ignored(harness):
     merge = off_box_merge(harness, card)
     resolver = FakeResolver()
     harness.resolver = resolver
-    harness.statuses = lambda ids: ngit.PrFeed(
+    harness.statuses = lambda ids: ngit_fold.PrFeed(
         merges=[remote_status(pr, merge, author=STRANGER_HEX)])
 
     report = harness.sync()
 
     assert resolver.calls == []
     assert report.issues["published"] == 0 and report.issues["resolved"] == 0
-    link = harness.store.ngit_link(harness.target.key, ngit.KIND_ISSUE, issue.hex)
+    link = harness.store.ngit_link(harness.target.key, ngit_fold.KIND_ISSUE, issue.hex)
     assert link["state"] != "resolved"
     assert any("ignored a merge status" in note for note in report.notes)
 
@@ -5819,7 +5830,7 @@ def test_a_merge_commit_the_checkout_lacks_degrades_with_an_error_line(harness):
     issue, _card, pr = issue_and_pr(harness)
     resolver = FakeResolver()
     harness.resolver = resolver
-    harness.statuses = lambda ids: ngit.PrFeed(
+    harness.statuses = lambda ids: ngit_fold.PrFeed(
         merges=[remote_status(pr, "f" * 40)])
 
     report = harness.sync()
@@ -5827,7 +5838,7 @@ def test_a_merge_commit_the_checkout_lacks_degrades_with_an_error_line(harness):
     assert resolver.calls == []
     assert report.issues["published"] == 0
     assert any("is not in the checkout" in error for error in report.errors)
-    link = harness.store.ngit_link(harness.target.key, ngit.KIND_ISSUE, issue.hex)
+    link = harness.store.ngit_link(harness.target.key, ngit_fold.KIND_ISSUE, issue.hex)
     assert link["state"] != "resolved"
 
 
@@ -5837,7 +5848,7 @@ def test_a_replayed_merge_is_read_through_the_commits_the_status_names(harness):
     tip, commits = off_box_replay(harness, card)
     resolver = FakeResolver()
     harness.resolver = resolver
-    harness.statuses = lambda ids: ngit.PrFeed(
+    harness.statuses = lambda ids: ngit_fold.PrFeed(
         merges=[remote_status(pr, tip, commits=tuple(commits))])
 
     report = harness.sync()
@@ -5852,7 +5863,7 @@ def test_a_trailer_naming_a_card_with_no_issue_link_is_a_no_op(harness):
     merge = off_box_merge(harness, "t_99999999")
     resolver = FakeResolver()
     harness.resolver = resolver
-    harness.statuses = lambda ids: ngit.PrFeed(merges=[remote_status(pr, merge)])
+    harness.statuses = lambda ids: ngit_fold.PrFeed(merges=[remote_status(pr, merge)])
 
     report = harness.sync()
 
@@ -5866,7 +5877,7 @@ def test_a_merge_the_merge_script_already_recorded_publishes_nothing(harness):
     merge = off_box_merge(harness, card)
     resolver = FakeResolver()
     harness.resolver = resolver
-    harness.statuses = lambda ids: ngit.PrFeed(merges=[
+    harness.statuses = lambda ids: ngit_fold.PrFeed(merges=[
         remote_status(pr, merge), resolution(issue)])
 
     report = harness.sync()
@@ -5874,7 +5885,7 @@ def test_a_merge_the_merge_script_already_recorded_publishes_nothing(harness):
     assert resolver.calls == []
     assert report.issues["published"] == 0 and report.issues["resolved"] == 1
     detail = json.loads(harness.store.ngit_link(
-        harness.target.key, ngit.KIND_ISSUE, issue.hex)["detail"])
+        harness.target.key, ngit_fold.KIND_ISSUE, issue.hex)["detail"])
     assert detail["resolved_event"] == "7" * 64      # the merge route's event, not a new one
 
 
@@ -5885,14 +5896,14 @@ def test_a_record_already_on_the_issue_is_adopted_instead_of_published_again(har
     existing = "8" * 64
     resolver = FakeResolver(existing=existing)
     harness.resolver = resolver
-    harness.statuses = lambda ids: ngit.PrFeed(merges=[remote_status(pr, merge)])
+    harness.statuses = lambda ids: ngit_fold.PrFeed(merges=[remote_status(pr, merge)])
 
     report = harness.sync()
 
     assert len(resolver.calls) == 1
     assert report.issues["published"] == 0 and report.issues["resolved"] == 1
     detail = json.loads(harness.store.ngit_link(
-        harness.target.key, ngit.KIND_ISSUE, issue.hex)["detail"])
+        harness.target.key, ngit_fold.KIND_ISSUE, issue.hex)["detail"])
     assert detail["resolved_event"] == existing
 
 
@@ -5902,13 +5913,13 @@ def test_a_dry_run_decides_the_record_and_writes_nothing(harness):
     merge = off_box_merge(harness, card)
     resolver = FakeResolver()
     harness.resolver = resolver
-    harness.statuses = lambda ids: ngit.PrFeed(merges=[remote_status(pr, merge)])
+    harness.statuses = lambda ids: ngit_fold.PrFeed(merges=[remote_status(pr, merge)])
 
     report = harness.sync(dry_run=True)
 
     assert resolver.calls == []
     assert report.issues["would_publish"] == 1 and report.issues["would_resolve"] == 1
-    link = harness.store.ngit_link(harness.target.key, ngit.KIND_ISSUE, issue.hex)
+    link = harness.store.ngit_link(harness.target.key, ngit_fold.KIND_ISSUE, issue.hex)
     assert link["state"] != "resolved"
     assert harness.task(card)["status"] != "done"
 
@@ -5917,7 +5928,7 @@ def test_a_pass_with_no_maintainer_key_says_what_to_run(harness):
     """No key, no record: silence would read as "nothing to do", so the pass names the fix."""
     _issue, card, pr = issue_and_pr(harness)
     merge = off_box_merge(harness, card)
-    harness.statuses = lambda ids: ngit.PrFeed(merges=[remote_status(pr, merge)])
+    harness.statuses = lambda ids: ngit_fold.PrFeed(merges=[remote_status(pr, merge)])
 
     report = harness.sync()
 

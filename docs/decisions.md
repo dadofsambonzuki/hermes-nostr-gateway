@@ -1776,3 +1776,39 @@ merge conflicts where both sides append); `git am -3` with `merge=union` landed 
 every section present. The pair is what removes the class, and
 `test_a_batch_of_five_appends_lands_with_no_person_needed` is the measurement — five proposals,
 zero needing a person, run through the real script against a sandbox origin.
+
+## ngit.py is four surfaces, and cli.py stays one dispatch chain
+
+The other half of the same measurement: the conflicts were concentrated in three files rather
+than spread, and the biggest was `ngit.py` because the whole bridge was in it.
+
+**`ngit.py` is no longer the module.** It was 5431 lines because the whole bridge was in it, so
+every card edited the file every other card edited: a conflict route no tooling fixes. The pieces
+are now one file per reason to change, which is what `ngit_guard`, `ngit_verdict`, `ngit_labels`,
+`ngit_merge`, `ngit_close` and `ngit_watch` already were — this finishes the split rather than
+inventing a second scheme:
+
+| module | why it changes |
+|---|---|
+| `ngit_fold` | the shape of a read: the NIP-34 records, the `ngit --json` documents, and the fold that turns several reads into one `PrFeed` (`merge_feeds`, `with_statuses`, `fold_repeats`, `_fold_root`) |
+| `ngit_pass` | the state machine: one transition — a card, a link, a notice, a guard, a label, a verdict |
+| `ngit_report` | the words: the operator's counts and the texts a channel, a card and a PR reader act on |
+| `ngit_config` | the `ngit:` block, and one channel resolved to its checkout and board |
+| `ngit` | the read surface that remains: the binary preflight, `Ngit`, `RelayPrs`, `RelayLabels`, target resolution, `answer` |
+
+**The move is a move.** Every top-level definition in the new modules has the same AST as it had in
+`ngit.py` (checked with `ast.dump`: the only differences are `Sync`, which lost `_fold_repeats` to
+`ngit_fold.fold_repeats`, and its one call site). The full suite passes with only the imports
+changed. `fold_repeats` now takes the link rows rather than reaching into the pass's store, which is
+why it can be read as a fold: many reads, one record.
+
+**`cli.py` stays one dispatch chain.** It is the third hot file, but its conflicts are the cheap
+kind — two cards adding two different verbs at the end of the same table — and the chain is the one
+thing a reader needs in one place. Splitting it would move the conflict rather than remove it, and
+cost every future verb two files. Recorded here so the next batch report does not re-open it: if
+`cli.py` becomes the top conflict site, the fix is a dispatch registry, not five modules.
+
+**A PR that touches all three surfaces says why.** The three are a symptom the review can read: a
+change that edits the fold, the pass, the report *and* the log is usually several changes wearing
+one branch, and the ones that genuinely need it should name the surface they cross in their
+description. Most do not need to.
