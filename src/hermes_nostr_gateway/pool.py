@@ -56,6 +56,16 @@ RESUBSCRIBE_DELAY = 5.0
 #: the normal cycle, not a refusal of this key.
 AUTH_REFUSAL_WINDOW_S = 30.0
 
+#: An auth-required CLOSED that keeps coming back is a relay refusing this subscription,
+#: however many times we ask. One close per connection is the normal NIP-42 cycle (a relay
+#: expires the authorisation); a close every few seconds for hours is a decision, and
+#: re-REQing it is the churn that gets answered with 429. Count them in a window and stop
+#: asking: `relay.day.ag/chat` closed the kind-1111 subscription every ~17 s for three days
+#: — 5,005 connections and 5,476 rate-limit answers — and every cycle looked like a fresh
+#: streak because the subscribe in between had succeeded.
+AUTH_CLOSE_WINDOW_S = 600.0
+AUTH_CLOSE_LIMIT = 3
+
 #: How long one REQ may take before the worker treats it as failed and retries. Without
 #: this a wedged subscribe leaves the relay reporting "authenticating" forever.
 REQUEST_TIMEOUT_S = 20.0
@@ -184,6 +194,13 @@ class PoolWorker:
         #: When the REQ was last accepted. A close long after it is the relay expiring
         #: the authorisation, not refusing the filter it just accepted.
         self.subscribed_at: float | None = None
+
+        #: Timestamps of auth-required closes inside `AUTH_CLOSE_WINDOW_S`, cleared by a
+        #: delivered event. This is what distinguishes "the challenge completed" from "the
+        #: relay will not serve this subscription": the refusal counter resets on every
+        #: successful subscribe, so a close after a held subscription reads as refusal #1
+        #: for ever without it.
+        self.auth_closes: list[float] = []
         self.last_event_at: float | None = None
         self.last_stderr: str | None = None
         self.rate_limited_at: float | None = None
@@ -286,6 +303,25 @@ class PoolWorker:
         # Delivery is the refutation: whatever refused us is not refusing now.
         self.auth_refusals = 0
         self.auth_refused_at = None
+        self.auth_closes.clear()
+
+    def note_auth_close(self, text: str | None = None) -> bool:
+        """Record an auth-required CLOSED; True when this subscription should be left alone.
+
+        A close inside the window is the same decision arriving again, whatever the refusal
+        counter says — the counter resets on every successful subscribe, and a subscription
+        the relay accepts and then closes is exactly the case that looped for three days.
+        """
+        now = time.time()
+        self.auth_closes.append(now)
+        self.auth_closes[:] = [stamp for stamp in self.auth_closes
+                               if now - stamp <= AUTH_CLOSE_WINDOW_S]
+        if len(self.auth_closes) < AUTH_CLOSE_LIMIT:
+            return False
+        self.last_error = (
+            f"auth-required loop: {len(self.auth_closes)} closes in "
+            f"{int(AUTH_CLOSE_WINDOW_S // 60)}m, not re-asking ({(text or '')[:120]})")[:300]
+        return True
 
     def live_state(self) -> dict[str, Any]:
         return {
@@ -578,6 +614,11 @@ class RelayPool:
             if _auth_required(text):
                 # Ask for auth, refuse anyway: a decision about this key, not a retry.
                 worker.note_auth_refusal(text)
+                if worker.note_auth_close(text):
+                    log.warning(
+                        "pool: %s keeps closing %s with auth-required; leaving it refused "
+                        "instead of re-asking (%s)", relay, worker.purpose, text[:120])
+                    return
                 if not worker.kinds:
                     return
                 self._schedule_resubscribe(worker, text)
