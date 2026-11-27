@@ -1064,7 +1064,7 @@ class Store:
         fallbacks = [_relay_key(relay) for relay in fallback_relays if str(relay).strip()]
         rows = self.db.execute(
             "SELECT w.id, w.relay, w.status, w.attempts, w.created_at, w.recipient,"
-            "       w.last_error, COALESCE(r.plane, '') AS plane"
+            "       w.last_error, w.last_attempt, COALESCE(r.plane, '') AS plane"
             " FROM outbound_wraps w LEFT JOIN rumors r ON r.id = w.rumor_id"
             " WHERE w.status <> 'sent' ORDER BY w.created_at"
         ).fetchall()
@@ -1103,9 +1103,8 @@ class Store:
                 entry = failures.setdefault(key, {
                     "plane": leg["plane"], "recipient": leg["recipient"],
                     "relay": leg["relay"], "legs": 0, "messages": 0, "lost": 0,
-                    "expired": 0, "exhausted": 0,
-                    "oldest_at": leg["created_at"], "last_error": leg["last_error"],
-                    "_ids": set(),
+                    "expired": 0, "exhausted": 0, "oldest_at": leg["created_at"],
+                    "last_error": None, "_last_attempt": 0, "_ids": set(),
                 })
                 entry["legs"] += 1
                 entry["_ids"].add(wrap_id)
@@ -1115,11 +1114,16 @@ class Store:
                     and int(leg["created_at"] or 0) >= cutoff)
                 entry["oldest_at"] = min(int(entry["oldest_at"] or leg["created_at"]),
                                          int(leg["created_at"]))
-                if leg["last_error"]:
+                # The *latest* error, not whichever leg came last: this line is what an
+                # operator reads to decide whether the relay is refusing or unreachable.
+                attempt_at = int(leg["last_attempt"] or 0)
+                if leg["last_error"] and attempt_at >= entry["_last_attempt"]:
                     entry["last_error"] = leg["last_error"]
+                    entry["_last_attempt"] = attempt_at
         out: list[dict[str, Any]] = []
         for entry in sorted(failures.values(), key=lambda item: item["oldest_at"] or 0):
             ids = entry.pop("_ids")
+            entry.pop("_last_attempt")
             entry["messages"] = len(ids)
             entry["lost"] = len(ids & lost_ids)
             out.append(entry)
