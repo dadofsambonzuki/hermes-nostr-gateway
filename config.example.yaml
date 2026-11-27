@@ -177,9 +177,12 @@ replay:
 
 # Outbound retry. A wrap that failed at one relay is republished from storage as the
 # same signed event (never re-wrapped) in small batches. Age, not attempts, bounds the
-# backlog: a row still failing after `ttl_hours` is marked `expired` and never tried
-# again, so one dead relay cannot keep the queue churning for days. Expired rows stay
-# in the table, and `hng status` reports wrap counts by status.
+# backlog, so one dead relay cannot keep the queue churning for days: a leg still
+# failing after `ttl_hours` is marked `expired` and never tried again. Before that, a
+# message no relay has taken is offered to another relay from `relays.publish` that it
+# has not been offered to yet -- a relay that never connects must not swallow a message.
+# Expired legs stay in the table, and `hng status` / `hng health` report the queue in
+# messages (`lost`, never `expired` legs) and in one line per (peer, relay) that gave up.
 retry:
   ttl_hours: 24
 

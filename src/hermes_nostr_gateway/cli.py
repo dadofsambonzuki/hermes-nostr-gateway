@@ -25,6 +25,7 @@ from .health import (
     default_planes,
     health_report,
     human_age,
+    outbox_lines,
     relay_counts,
     relay_verdicts,
     render,
@@ -49,7 +50,7 @@ from .projects import Project, ProjectMap, checks_for, load_registry, project_fo
 from .publisher import publish
 from .roles import roles_from_config
 from .routing import Route, Router, RoutingConfigError
-from .store import Store, drops_ttl_seconds
+from .store import Store, drops_ttl_seconds, wrap_ttl_seconds
 
 DEFAULT_CONFIG = Path("config.yaml")
 
@@ -517,6 +518,10 @@ def cmd_status(args) -> int:
     # the read set, never given a worker and never allowed to colour a verdict.
     kept = kept_relays(cfg)
     publish = [str(relay) for relay in (cfg.get("relays") or {}).get("publish") or []]
+    # The outbound queue, in the same shape `hng health` reports: two commands that
+    # disagree about whether a queue is draining is how a dead relay stays invisible.
+    outbox = store.outbox_report(wrap_ttl_seconds(cfg.get("retry")),
+                                 fallback_relays=publish)
     socket_path = Path(os.path.expanduser(
         os.path.expanduser(str(args.socket or cfg.get("socket") or default_socket_path()))))
 
@@ -570,6 +575,7 @@ def cmd_status(args) -> int:
             "invites_held": stats["invites_held"],
             "media": stats.get("media") or {},
             "wraps": store.wrap_counts(),
+            "outbox": outbox,
             "menu": menu,
             "relays": [verdict.as_dict() for verdict in verdicts],
             "relays_counts": counts,
@@ -595,9 +601,8 @@ def cmd_status(args) -> int:
     media = stats.get("media") or {}
     print(f"media:    {media.get('attachments', 0)} attachment(s), "
           f"{media.get('cached', 0)} cached")
-    wraps = store.wrap_counts()
-    print(f"retry:    {wraps.get('pending', 0) + wraps.get('failed', 0)} wrap(s) retryable, "
-          f"{wraps.get('expired', 0)} expired, {wraps.get('sent', 0)} sent")
+    for line in outbox_lines(outbox, now=now, indent=""):
+        print(line)
     if menu:
         for line in _menu_lines(menu, now):
             print(line)
@@ -701,6 +706,9 @@ def cmd_health(args) -> int:
             verdicts=relay_verdicts(None, relays=relays, now=now,
                                     quiet_minutes=args.quiet_minutes),
             wraps=store.wrap_report_by_plane(),
+            outbox=store.outbox_report(
+                wrap_ttl_seconds(cfg.get("retry")),
+                fallback_relays=(cfg.get("relays") or {}).get("publish") or ()),
             daemon=False,
             daemon_error=problem,
             identity=plane.me,

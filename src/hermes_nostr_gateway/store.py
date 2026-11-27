@@ -400,12 +400,41 @@ _INVITE_COLUMNS = {
 #: spam wave look like a live problem.
 DEFAULT_DROPS_TTL_HOURS = 168
 
+#: How many attempts one `(wrap, relay)` leg gets before the durable retry loop stops
+#: offering it. The TTL, not this cap, is what bounds the backlog; the cap only stops a
+#: single dead relay from being hammered for the whole window. A leg at the cap is still
+#: `failed` until it expires, so it must not be reported as "retryable" -- it will not be
+#: retried.
+DEFAULT_WRAP_ATTEMPTS = 6
+
+#: How long a wrap leg keeps being retried before the TTL gives up on it. Age, not the
+#: attempt count, bounds the backlog; a leg that failed here is either moved to a
+#: configured fallback (`retarget_wraps`) or expires and is reported.
+DEFAULT_WRAP_TTL_HOURS = 24
+
+
+def _relay_key(relay: Any) -> str:
+    """Compare relay URLs the way the publisher does: no trailing slash, lowercase."""
+    return str(relay).strip().rstrip("/").lower()
+
 
 def drops_ttl_seconds(cfg: dict[str, Any] | None = None) -> int:
     """`drops.ttl_hours` as seconds — one parser for the daemon and the CLI."""
     hours = float((cfg or {}).get("ttl_hours", DEFAULT_DROPS_TTL_HOURS))
     if hours <= 0:
         raise ValueError("drops.ttl_hours must be positive")
+    return int(hours * 3600)
+
+
+def wrap_ttl_seconds(cfg: dict[str, Any] | None = None) -> int:
+    """`retry.ttl_hours` as seconds — one parser for the daemon and the CLI.
+
+    Both commands report the same queue (`outbox_report`), so both must age its legs
+    against the same window or "retryable" would mean two different things.
+    """
+    hours = float((cfg or {}).get("ttl_hours", DEFAULT_WRAP_TTL_HOURS))
+    if hours <= 0:
+        raise ValueError("retry.ttl_hours must be positive")
     return int(hours * 3600)
 
 
@@ -979,19 +1008,193 @@ class Store:
         return cur.rowcount
 
     def wrap_counts(self) -> dict[str, int]:
-        """Outbound-wrap rows per status, so `status` can show what was given up on."""
+        """Outbound-wrap rows per status, so `status` can show what was given up on.
+
+        These are *legs*, not messages: a wrap is stored once per relay, so one message
+        that timed out at `wss://nos.lol` and was taken by two other relays is three
+        rows. `outbox_report()` is the shape a person should read.
+        """
         rows = self.db.execute(
             "SELECT status, COUNT(*) AS n FROM outbound_wraps GROUP BY status"
         ).fetchall()
         return {str(row["status"]): int(row["n"]) for row in rows}
 
-    def pending_wraps(self, max_attempts: int = 6) -> list[dict[str, Any]]:
+    def pending_wraps(self, max_attempts: int = DEFAULT_WRAP_ATTEMPTS
+                      ) -> list[dict[str, Any]]:
         rows = self.db.execute(
             "SELECT * FROM outbound_wraps WHERE status IN ('pending', 'failed')"
             " AND attempts < ? ORDER BY attempts, last_attempt IS NULL DESC",
             (max_attempts,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def outbox_report(self, ttl_seconds: int, *,
+                      max_attempts: int = DEFAULT_WRAP_ATTEMPTS,
+                      fallback_relays: Iterable[str] = (),
+                      now: int | None = None) -> dict[str, Any]:
+        """The outbound queue as a person reads it: what is still being tried, what has
+        been given up on, and which of those were messages nobody received.
+
+        Two numbers that look alike are kept apart on purpose, because reading one as the
+        other is what hid a dead relay for three weeks:
+
+        * a **leg** is one `(wrap, relay)` row. `expired_legs`/`exhausted` count legs, and
+          a leg that died while another relay took the message is a dead *leg*, not a lost
+          message;
+        * **`lost`** counts *messages* — a wrap id with no `sent` leg anywhere and nothing
+          left that will be tried for it — and is the only number that means "someone
+          believed this was delivered and it was not".
+
+        A leg is **terminal** when it is `expired` or when its TTL has run out and the
+        sweep has simply not renamed it yet; it is **live** when the next pass would
+        actually offer it (`pending_wraps()`'s own filter). That keeps the report honest
+        in the five minutes between a TTL passing and the pass that expires it, and with
+        no daemon running at all — two commands must not both shrug at a dead queue.
+
+        `fallback_relays` is the configured write set, because a message whose only leg
+        died is not lost while a relay it has never been offered to is still configured:
+        the retry pass moves it there (`retarget_wraps`). Without it, "lost" would be an
+        alarm raised on a message the next pass is about to save.
+
+        `failures` is one row per `(plane, peer, relay)` — the fact someone can act on,
+        rather than one line per message.
+        """
+        stamp = int(time.time()) if now is None else int(now)
+        cutoff = stamp - int(ttl_seconds)
+        fallbacks = [_relay_key(relay) for relay in fallback_relays if str(relay).strip()]
+        rows = self.db.execute(
+            "SELECT w.id, w.relay, w.status, w.attempts, w.created_at, w.recipient,"
+            "       w.last_error, COALESCE(r.plane, '') AS plane"
+            " FROM outbound_wraps w LEFT JOIN rumors r ON r.id = w.rumor_id"
+            " WHERE w.status <> 'sent' ORDER BY w.created_at"
+        ).fetchall()
+        sent_ids = {str(row["id"]) for row in self.db.execute(
+            "SELECT DISTINCT id FROM outbound_wraps WHERE status = 'sent'").fetchall()}
+
+        def live(row: Any) -> bool:
+            return (row["status"] in ("pending", "failed")
+                    and int(row["attempts"] or 0) < max_attempts
+                    and int(row["created_at"] or 0) >= cutoff)
+
+        def terminal(row: Any) -> bool:
+            return row["status"] == "expired" or int(row["created_at"] or 0) < cutoff
+
+        by_id: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_id.setdefault(str(row["id"]), []).append(dict(row))
+
+        lost_ids: set[str] = set()
+        for wrap_id, legs in by_id.items():
+            if wrap_id in sent_ids or any(live(leg) for leg in legs):
+                continue
+            if not any(terminal(leg) for leg in legs):
+                continue
+            tried = {_relay_key(leg["relay"]) for leg in legs}
+            if any(relay not in tried for relay in fallbacks):
+                continue  # a pass will move it to a relay it has not been offered to
+            lost_ids.add(wrap_id)
+
+        failures: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for wrap_id, legs in by_id.items():
+            for leg in legs:
+                if leg["status"] not in ("expired", "failed"):
+                    continue
+                key = (leg["plane"], leg["recipient"], leg["relay"])
+                entry = failures.setdefault(key, {
+                    "plane": leg["plane"], "recipient": leg["recipient"],
+                    "relay": leg["relay"], "legs": 0, "messages": 0, "lost": 0,
+                    "expired": 0, "exhausted": 0,
+                    "oldest_at": leg["created_at"], "last_error": leg["last_error"],
+                    "_ids": set(),
+                })
+                entry["legs"] += 1
+                entry["_ids"].add(wrap_id)
+                entry["expired"] += int(terminal(leg))
+                entry["exhausted"] += int(
+                    leg["status"] == "failed" and int(leg["attempts"] or 0) >= max_attempts
+                    and int(leg["created_at"] or 0) >= cutoff)
+                entry["oldest_at"] = min(int(entry["oldest_at"] or leg["created_at"]),
+                                         int(leg["created_at"]))
+                if leg["last_error"]:
+                    entry["last_error"] = leg["last_error"]
+        out: list[dict[str, Any]] = []
+        for entry in sorted(failures.values(), key=lambda item: item["oldest_at"] or 0):
+            ids = entry.pop("_ids")
+            entry["messages"] = len(ids)
+            entry["lost"] = len(ids & lost_ids)
+            out.append(entry)
+
+        lost_ages = [min(int(leg["created_at"] or 0) for leg in by_id[wrap_id])
+                     for wrap_id in lost_ids]
+        retrying = self.db.execute(
+            "SELECT COUNT(*) AS n FROM outbound_wraps"
+            " WHERE status IN ('pending', 'failed') AND attempts < ? AND created_at >= ?",
+            (max_attempts, cutoff),
+        ).fetchone()
+        stuck = self.db.execute(
+            "SELECT COUNT(*) AS n FROM outbound_wraps"
+            " WHERE status IN ('pending', 'failed') AND attempts >= ? AND created_at >= ?",
+            (max_attempts, cutoff),
+        ).fetchone()
+        return {
+            "counts": self.wrap_counts(),
+            "retryable": int(retrying["n"] or 0),
+            "exhausted": int(stuck["n"] or 0),
+            "expired_legs": sum(1 for row in rows if terminal(row)),
+            "lost": len(lost_ids),
+            "oldest_lost_at": min(lost_ages) if lost_ages else None,
+            "failures": out,
+        }
+
+    def retarget_wraps(self, fallback_relays: Iterable[str], *, ttl_seconds: int,
+                       max_attempts: int = DEFAULT_WRAP_ATTEMPTS,
+                       now: int | None = None) -> dict[str, int]:
+        """Before a leg is given up on, offer the same message to a relay still in the
+        write set; then let the TTL expire the legs that are left.
+
+        A relay that never connects must not swallow a message. A wrap is stored once per
+        relay, so a message whose only leg was a dead relay used to expire in place: the
+        sender believed it was delivered and nothing said otherwise. Here the *same
+        signed event* (never a re-wrap, spec §7) gets one new leg per pass on a configured
+        relay it has not been offered to yet, and only when no relay has taken the message
+        at all. The new leg is dated now, because the TTL bounds how long we keep trying —
+        a message whose whole life was spent on a relay that never answered has not had
+        its turn on the others.
+
+        Bounded by the fallback list: each message can gain at most one leg per relay, so
+        a permanently dead peer finishes walking the set and then expires.
+
+        Returns `{"moved": n, "expired": n}`.
+        """
+        stamp = int(time.time()) if now is None else int(now)
+        fallbacks = [str(relay).strip() for relay in fallback_relays if str(relay).strip()]
+        moved = 0
+        if fallbacks:
+            stranded = self.db.execute(
+                "SELECT id, rumor_id, recipient, event FROM outbound_wraps w"
+                " WHERE w.status IN ('failed', 'expired') AND w.attempts > 0"
+                " AND NOT EXISTS (SELECT 1 FROM outbound_wraps s"
+                "                 WHERE s.id = w.id AND s.status IN ('sent', 'pending'))"
+                " GROUP BY w.id ORDER BY MIN(w.created_at)"
+            ).fetchall()
+            for row in stranded:
+                tried = {_relay_key(entry["relay"]) for entry in self.db.execute(
+                    "SELECT relay FROM outbound_wraps WHERE id = ?", (row["id"],)).fetchall()}
+                relay = next((url for url in fallbacks if _relay_key(url) not in tried), None)
+                if relay is None:
+                    continue
+                self.db.execute(
+                    "INSERT INTO outbound_wraps"
+                    " (id, relay, event, rumor_id, recipient, created_at)"
+                    " VALUES (?,?,?,?,?,?) ON CONFLICT(id, relay) DO NOTHING",
+                    (row["id"], relay, row["event"], row["rumor_id"], row["recipient"],
+                     stamp),
+                )
+                moved += 1
+        # A leg past the TTL is finished either way; after the promotion above, a stale
+        # leg no longer means a stale message. `last_error` is kept as the record of why.
+        expired = self.expire_wraps(ttl_seconds, now=stamp)
+        return {"moved": moved, "expired": max(0, expired)}
 
     # -- rumors (application level) -------------------------------------
     def duplicate_of(self, msg: Inbound) -> bool:

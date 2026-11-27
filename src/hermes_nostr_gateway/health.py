@@ -38,6 +38,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from .crypto import npub_encode
+
 #: nak prints `authenticating to <relay> as …` before the relay's AUTH completes and
 #: never prints a matching success line, so the notice must expire instead of pinning
 #: a healthy relay at "authenticating" forever.
@@ -443,14 +445,16 @@ def plane_health(rows: Iterable[dict[str, Any]], *, planes: Iterable[str] | None
     * **stuck backlog** — the oldest undelivered message is older than
       `pending_stale_minutes`. The adapter is not consuming; the messages are not lost
       but nobody is being told about them.
-    * **expired wraps** — we accepted a message and the retry TTL ran out before any
-      relay took it. That is a message the sender believes was delivered. `failed`
-      wraps are not counted: they are still being retried.
     * **no transport** — `transport` is set by the caller when no read relay is
       delivering, which leaves every plane silent for a reason that is not the plane's.
     * **`blocked` never degrades.** A blocked row is the policy working — a stranger,
       or a bot over its cap. It is reported because a sudden rise is worth seeing, but
       a gateway that never blocked anything would be misconfigured, not healthy.
+
+    Deliberately *not* here: expired outbound wraps. The wrap table is keyed
+    `(id, relay)`, so a per-plane tally of it counts legs — and a message nobody took has
+    no rumor row to name a plane by. The queue is `store.outbox_report()`'s, reported
+    once, in messages, per `(peer, relay)`, by `outbox_lines()` and `outbox_reasons()`.
     """
     now = time.time() if now is None else float(now)
     by_plane: dict[str, dict[str, Any]] = {}
@@ -470,9 +474,6 @@ def plane_health(rows: Iterable[dict[str, Any]], *, planes: Iterable[str] | None
         if (pending and oldest_s is not None and pending_stale_minutes
                 and oldest_s >= pending_stale_minutes * 60):
             reasons.append(f"{pending} message(s) pending for {human_age(oldest_s)}")
-        expired = int(plane_wraps.get("expired") or 0)
-        if expired:
-            reasons.append(f"{expired} outbound wrap(s) expired un-sent")
         if transport:
             reasons.append(transport)
         last_event_at = _stamp(_float(row.get("last_event_at")))
@@ -493,6 +494,7 @@ def plane_health(rows: Iterable[dict[str, Any]], *, planes: Iterable[str] | None
 
 def health_report(*, planes: Iterable[str], plane_rows: Iterable[dict[str, Any]] = (),
                   verdicts: Iterable[Verdict] = (), wraps: dict[str, dict[str, int]] | None = None,
+                  outbox: dict[str, Any] | None = None,
                   daemon: bool = True, daemon_error: str | None = None,
                   identity: str = "", socket_path: str = "",
                   uptime_s: float | None = None, now: float | None = None,
@@ -503,6 +505,11 @@ def health_report(*, planes: Iterable[str], plane_rows: Iterable[dict[str, Any]]
     `daemon` is whether the socket answered. It is not a detail: with no daemon the
     planes are read from the store, which is history, so the verdict is `down` and the
     per-plane ages are the last the store saw rather than the last the gateway saw.
+
+    `outbox` is `store.outbox_report()` — the outbound queue split into what will still
+    be tried and what has been given up on, counted in messages rather than legs. It is
+    the same dict `hng status` prints, so the two commands cannot disagree about whether
+    the queue is draining.
     """
     now = time.time() if now is None else float(now)
     verdicts = list(verdicts)
@@ -527,6 +534,9 @@ def health_report(*, planes: Iterable[str], plane_rows: Iterable[dict[str, Any]]
     reasons += [f"{verdict.relay}: {verdict.label}" for verdict in bad]
     reasons += [f"{health.plane}: {reason}" for health in planes_report
                 for reason in health.reasons]
+    # A message that expired with no relay left is one reason per (peer, relay): eighteen
+    # identical lines is noise, and none at all is a delivery hole that reads as health.
+    reasons += outbox_reasons(outbox, now=now)
 
     verdict = "down" if not daemon else ("degraded" if reasons else "ok")
     pending_total = sum(health.pending for health in planes_report)
@@ -544,7 +554,8 @@ def health_report(*, planes: Iterable[str], plane_rows: Iterable[dict[str, Any]]
         "degraded": bool(reasons),
         "reasons": reasons,
         "summary": _summary(verdict, planes_report, counts, ok_relays,
-                            pending_total, blocked_total, uptime_s),
+                            pending_total, blocked_total, uptime_s,
+                            lost=int((outbox or {}).get("lost") or 0)),
         "identity": identity,
         "socket": socket_path,
         "daemon": daemon,
@@ -554,6 +565,7 @@ def health_report(*, planes: Iterable[str], plane_rows: Iterable[dict[str, Any]]
         "counts": {"events": events_total, "pending": pending_total,
                    "blocked": blocked_total, "sent": sent_total,
                    "wraps": wrap_totals},
+        "outbox": dict(outbox or {}),
         "relays": {
             "total": len(verdicts),
             "ok": len(ok_relays),
@@ -574,7 +586,7 @@ def health_report(*, planes: Iterable[str], plane_rows: Iterable[dict[str, Any]]
 
 def _summary(verdict: str, planes_report: list[PlaneHealth], counts: dict[str, Any],
              ok_relays: list[Verdict], pending: int, blocked: int,
-             uptime_s: float | None) -> str:
+             uptime_s: float | None, lost: int = 0) -> str:
     """One sentence, built from the same numbers — never a second reading of them."""
     live = [health for health in planes_report if health.last_event_at]
     bits = [f"gateway {verdict}"]
@@ -588,11 +600,89 @@ def _summary(verdict: str, planes_report: list[PlaneHealth], counts: dict[str, A
         bits.append("no events in the store")
     bits.append(f"{pending} pending")
     bits.append(f"{blocked} blocked")
+    if lost:
+        bits.append(f"{lost} message(s) LOST")
     if counts.get("total"):
         bits.append(f"{len(ok_relays)}/{counts['total']} relay(s) ok")
         if counts.get("refused"):
             bits.append(f"{counts['refused']} refused")
     return ", ".join(bits)
+
+
+def _peer_label(recipient: Any) -> str:
+    """`npub…` when the value is a key — `groups:` is keyed by npub, not hex."""
+    text = str(recipient or "").strip()
+    if not text:
+        return "unknown peer"
+    try:
+        return npub_encode(text)
+    except Exception:  # noqa: BLE001 - a label is not worth raising over
+        return text
+
+
+def outbox_reasons(outbox: dict[str, Any] | None, *, now: float | None = None) -> list[str]:
+    """One reason per `(plane, peer, relay)` that lost a message — never one per message.
+
+    A reason is what makes the verdict `degraded` and what an overnight narrative quotes,
+    so it carries the three facts that make it actionable: how many messages, to whom,
+    and through which relay. A pair whose legs died while another relay took the message
+    is not here: it is a dead leg, not a lost message, and `outbox_lines()` says so once.
+    """
+    now = time.time() if now is None else float(now)
+    reasons: list[str] = []
+    for row in (outbox or {}).get("failures") or []:
+        lost = int(row.get("lost") or 0)
+        if not lost:
+            continue
+        plane = str(row.get("plane") or "")
+        peer = _peer_label(row.get("recipient"))
+        relay = str(row.get("relay") or "unknown relay")
+        oldest = row.get("oldest_at")
+        age = f", oldest {human_age(now - int(oldest))} ago" if oldest else ""
+        reasons.append(f"{plane + ': ' if plane else ''}{lost} message(s) to {peer} "
+                       f"never reached {relay}{age}")
+    return reasons
+
+
+def outbox_lines(outbox: dict[str, Any] | None, *, now: float | None = None,
+                 indent: str = "  ") -> list[str]:
+    """The outbound queue as lines a person reads, one per `(peer, relay)`.
+
+    Shared by `hng health` and `hng status` on purpose: the two commands disagreeing
+    about whether a queue is draining is how a dead relay stayed invisible. Everything
+    here is counted in *messages* except the leg tallies, which say why a message is
+    where it is. A pair still being retried is not printed: retry traffic is normal.
+    """
+    data = outbox or {}
+    if not data.get("counts"):
+        return []
+    now = time.time() if now is None else float(now)
+    counts = data["counts"]
+    expired = int(data.get("expired_legs") or 0)
+    exhausted = int(data.get("exhausted") or 0)
+    retryable = int(data.get("retryable") or 0)
+    lost = int(data.get("lost") or 0)
+    line = (f"{indent}outbox: {counts.get('sent', 0)} sent, {retryable} retryable, "
+            f"{exhausted} at the attempt cap, {expired} expired leg(s)")
+    if lost:
+        line += f", {lost} message(s) lost"
+    lines = [line]
+    for row in data.get("failures") or []:
+        if not (row.get("expired") or row.get("exhausted")):
+            continue
+        peer = _peer_label(row.get("recipient"))
+        relay = str(row.get("relay") or "unknown relay")
+        legs = int(row.get("legs") or 0)
+        oldest = row.get("oldest_at")
+        age = f" (oldest {human_age(now - int(oldest))} ago)" if oldest else ""
+        if row.get("lost"):
+            detail = f"; last error: {row['last_error']}" if row.get("last_error") else ""
+            lines.append(f"{indent}! {row['lost']} message(s) to {peer} never reached a "
+                         f"relay: {legs} leg(s) to {relay} gave up{age}{detail}")
+        else:
+            lines.append(f"{indent}! {legs} leg(s) to {relay} for {peer} gave up{age}; "
+                         f"every message was sent on another relay")
+    return lines
 
 
 def render_health(report: dict[str, Any], *, indent: str = "  ") -> list[str]:
@@ -615,6 +705,7 @@ def render_health(report: dict[str, Any], *, indent: str = "  ") -> list[str]:
             lines.append(f"{indent}{name:<{width}}  {state:<8}  {last:<22}"
                          f"  pending={plane.get('pending', 0)}"
                          f"  blocked={plane.get('blocked', 0)}")
+    lines += outbox_lines(report.get("outbox"), indent=indent)
     relays = report.get("relays") or {}
     if relays.get("total"):
         line = (f"{indent}relays: {relays.get('ok', 0)}/{relays['total']} ok")

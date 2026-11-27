@@ -21,6 +21,7 @@ import pytest_asyncio
 import yaml
 
 from hermes_nostr_gateway import cli
+from hermes_nostr_gateway.crypto import npub_encode
 from hermes_nostr_gateway.health import (
     BAD,
     OK,
@@ -98,16 +99,39 @@ def test_a_stuck_backlog_degrades_the_plane_and_a_fresh_one_does_not():
     assert stuck.oldest_pending_s == 3 * 3600
 
 
-def test_expired_wraps_degrade_but_wraps_still_being_retried_do_not():
+def test_a_dead_relay_leg_is_not_a_lost_message_and_lost_ones_have_their_own_word():
     retrying = plane_health([row("nip17")], planes=["nip17"], now=NOW,
                             wraps={"nip17": {"sent": 4, "failed": 2}})[0]
-    assert retrying.degraded is False, "a failed wrap is retried, not lost"
+    assert retrying.degraded is False, "a failed leg is retried, not lost"
 
-    expired = plane_health([row("nip17")], planes=["nip17"], now=NOW,
-                           wraps={"nip17": {"sent": 4, "expired": 2}})[0]
-    assert expired.degraded is True
-    assert "2 outbound wrap(s) expired un-sent" == expired.reasons[0]
-    assert expired.wraps["expired"] == 2
+    # Expired legs alone do not degrade a plane: the wrap table is keyed (id, relay), so
+    # six expired legs at `nos.lol` for messages two other relays took are six dead legs,
+    # not six lost DMs. The outbox says so once, in messages (see `outbox_reasons`).
+    siblings = plane_health([row("nip17")], planes=["nip17"], now=NOW,
+                            wraps={"nip17": {"sent": 4, "expired": 6}})[0]
+    assert siblings.degraded is False
+    assert siblings.wraps == {"sent": 4, "expired": 6}
+
+
+def test_the_outbox_reports_expired_messages_in_their_own_words_with_their_age():
+    outbox = {
+        "counts": {"sent": 4, "expired": 1},
+        "retryable": 0, "exhausted": 0, "expired_legs": 1,
+        "lost": 1, "oldest_lost_at": NOW - 19 * 86400,
+        "failures": [{"plane": "nip17", "recipient": SENDER, "relay": OTHER,
+                      "legs": 1, "messages": 1, "lost": 1, "expired": 1,
+                      "exhausted": 0, "oldest_at": NOW - 19 * 86400,
+                      "last_error": "relay not connected"}],
+    }
+    report = health_report(planes=["nip17"], plane_rows=[row("nip17")],
+                           outbox=outbox, now=NOW)
+    assert report["verdict"] == "degraded"
+    assert report["outbox"]["lost"] == 1
+    assert report["reasons"] == [
+        f"nip17: 1 message(s) to {npub_encode(SENDER)} never reached {OTHER}, "
+        f"oldest 19d ago"]
+    assert "expired un-sent" not in " ".join(report["reasons"]), \
+        "an expired message must not be reported as still pending or queued"
 
 
 def test_no_delivering_relay_is_one_reason_on_every_plane():
@@ -233,7 +257,18 @@ def test_render_health_shows_each_plane_and_the_reasons():
         planes=["nip17", "nip01"],
         plane_rows=[row("nip17", events=2, pending=4, oldest_pending_at=NOW - 7200,
                         last_event_at=NOW - 120)],
-        wraps={"nip17": {"expired": 1}},
+        outbox={
+            "counts": {"sent": 10, "expired": 1},
+            "retryable": 0,
+            "exhausted": 0,
+            "expired_legs": 1,
+            "lost": 1,
+            "oldest_lost_at": NOW - 19 * 86400,
+            "failures": [{"plane": "nip17", "recipient": SENDER, "relay": OTHER,
+                          "legs": 1, "messages": 1, "lost": 1, "expired": 1,
+                          "exhausted": 0, "oldest_at": NOW - 19 * 86400,
+                          "last_error": "relay not connected"}],
+        },
         now=NOW,
     )
     lines = render_health(report)
@@ -241,8 +276,13 @@ def test_render_health_shows_each_plane_and_the_reasons():
     assert "nip17: 4 message(s) pending for 2h (+1 more)" in lines[1]
     assert "nip17" in lines[2] and "degraded" in lines[2]
     assert "nip01" in lines[3] and "no events" in lines[3]
-    assert any(line.strip().startswith("! nip17: 1 outbound wrap") for line in lines)
+    # The queue gets its own line, and one line per (peer, relay) — not one per wrap.
+    assert any("outbox: 10 sent, 0 retryable, 0 at the attempt cap, 1 expired leg(s), "
+               "1 message(s) lost" in line for line in lines)
+    assert sum("never reached a relay" in line for line in lines) == 1
+    assert any(OTHER in line and npub_encode(SENDER) in line for line in lines)
     assert report["verdict"] == "degraded"
+
 
 
 # -- the store behind it -----------------------------------------------------
@@ -291,6 +331,111 @@ def test_wraps_are_counted_by_plane_through_their_rumor(tmp_path):
     assert report["nip17"] == {"expired": 1, "pending": 1}, \
         "an expired wrap is no longer a failed one: the TTL overrides the last status"
     assert report["marmot"] == {"sent": 1}
+
+
+def test_the_outbox_counts_lost_messages_not_dead_relay_legs(tmp_path):
+    """Eighteen dead legs at nos.lol for messages other relays took is not 18 lost DMs."""
+    from hermes_nostr_gateway.store import Store
+
+    with Store(tmp_path / "outbox.db", identity="me") as store:
+        # One message: taken by `wss://ok`, dead at `nos.lol`.
+        add(store, "arrived", at=NOW - 100)
+        store.record_wrap({"id": "arrived"}, "arrived", SENDER, ["wss://ok", OTHER],
+                          now=NOW - 100)
+        store.mark_wrap("arrived", "wss://ok", ok=True)
+        store.mark_wrap("arrived", OTHER, ok=False, error="relay not connected")
+        # One message: nowhere but `nos.lol`, and that relay never answered.
+        add(store, "gone", at=NOW - 100)
+        store.record_wrap({"id": "gone"}, "gone", SENDER, [OTHER], now=NOW - 100)
+        for _ in range(6):
+            store.mark_wrap("gone", OTHER, ok=False, error="relay not connected")
+
+        assert store.expire_wraps(60, now=NOW) == 2, "100s old against a 60s TTL"
+        outbox = store.outbox_report(60, now=NOW)
+
+    assert outbox["counts"] == {"sent": 1, "expired": 2}
+    assert outbox["expired_legs"] == 2, "legs: one dead leg, one message with no relay"
+    assert outbox["lost"] == 1, "only the message no relay took is lost"
+    assert outbox["oldest_lost_at"] == NOW - 100
+    assert outbox["retryable"] == 0 and outbox["exhausted"] == 0, \
+        "an expired leg will not be retried and must not be reported as churn"
+    [failure] = outbox["failures"]
+    assert (failure["plane"], failure["recipient"], failure["relay"]) == (
+        "nip17", SENDER, OTHER)
+    assert (failure["legs"], failure["messages"], failure["lost"]) == (2, 2, 1)
+    assert failure["expired"] == 2
+    assert failure["last_error"] == "relay not connected"
+
+
+def test_a_message_whose_relay_never_connects_moves_to_a_configured_fallback(tmp_path):
+    """A relay that never connects must not swallow a message: it is re-offered."""
+    import json as _json
+
+    from hermes_nostr_gateway.store import Store
+
+    dead, fallback = "wss://down.example", "wss://ok.example"
+    with Store(tmp_path / "fallback.db", identity="me") as store:
+        add(store, "stranded", at=NOW - 2 * 86400)
+        store.record_wrap({"id": "w" + "a" * 63, "kind": 1059}, "stranded", SENDER,
+                          [dead], now=NOW - 2 * 86400)
+        store.mark_wrap("w" + "a" * 63, dead, ok=False, error="relay not connected")
+
+        moved = store.retarget_wraps([dead, fallback], ttl_seconds=86400, now=NOW)
+        assert moved == {"moved": 1, "expired": 1}, \
+            "the dead leg is finished; the message moved to a relay still configured"
+        rows = {(row["id"], row["relay"]): dict(row) for row in
+                store.db.execute("SELECT * FROM outbound_wraps")}
+        assert rows[("w" + "a" * 63, fallback)]["status"] == "pending"
+        assert _json.loads(rows[("w" + "a" * 63, fallback)]["event"])["kind"] == 1059, \
+            "the same signed wrap is re-offered, never re-wrapped"
+        assert rows[("w" + "a" * 63, dead)]["status"] == "expired"
+
+        # The message is not lost: a relay still has a turn at it.
+        assert store.outbox_report(86400, fallback_relays=[dead, fallback],
+                                   now=NOW)["lost"] == 0
+        # One promotion per (message, relay): a second pass adds nothing.
+        assert store.retarget_wraps([dead, fallback], ttl_seconds=86400,
+                                    now=NOW)["moved"] == 0
+
+
+def test_a_message_with_no_fallback_left_expires_and_is_reported_with_its_peer(tmp_path):
+    from hermes_nostr_gateway.store import Store
+
+    dead = "wss://down.example"
+    with Store(tmp_path / "nosave.db", identity="me") as store:
+        add(store, "gone", at=NOW - 2 * 86400)
+        store.record_wrap({"id": "w" + "b" * 63, "kind": 1059}, "gone", SENDER,
+                          [dead], now=NOW - 2 * 86400)
+        store.mark_wrap("w" + "b" * 63, dead, ok=False, error="relay not connected")
+
+        assert store.retarget_wraps([dead], ttl_seconds=86400, now=NOW) == {
+            "moved": 0, "expired": 1}, "nowhere left to go: the leg expires"
+        outbox = store.outbox_report(86400, fallback_relays=[dead], now=NOW)
+
+    assert outbox["lost"] == 1
+    assert outbox["oldest_lost_at"] == NOW - 2 * 86400
+    [failure] = outbox["failures"]
+    assert (failure["relay"], failure["recipient"]) == (dead, SENDER)
+    assert failure["lost"] == 1
+    assert failure["last_error"] == "relay not connected"
+
+
+def test_a_wrap_past_its_ttl_is_lost_before_a_sweep_has_renamed_it(tmp_path):
+    """With no daemon nothing sweeps: the report must not shrug at a dead queue."""
+    from hermes_nostr_gateway.store import Store
+
+    with Store(tmp_path / "stale.db", identity="me") as store:
+        add(store, "gone", at=NOW - 2 * 86400)
+        store.record_wrap({"id": "w" + "c" * 63, "kind": 1059}, "gone", SENDER,
+                          [OTHER], now=NOW - 2 * 86400)
+        store.mark_wrap("w" + "c" * 63, OTHER, ok=False, error="timeout")
+        outbox = store.outbox_report(86400, now=NOW)
+        assert {row["id"]: row["status"] for row in
+                store.db.execute("SELECT id, status FROM outbound_wraps")}
+    assert outbox["lost"] == 1, "the TTL has passed; the sweep has not run yet"
+    assert outbox["oldest_lost_at"] == NOW - 2 * 86400
+    assert outbox["expired_legs"] == 1
+
 
 
 # -- the socket op -----------------------------------------------------------

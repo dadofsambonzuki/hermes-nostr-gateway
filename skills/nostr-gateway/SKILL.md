@@ -48,6 +48,18 @@ The daemon's watcher only wakes a pass early; it never decides anything.
 | Does the live Nostr plugin match this checkout's adapter? | `hng adapter status --json`; `hng adapter install` writes it | `repo`/`live` (both paths), `repo_hash`/`live_hash`, both mtimes, `equal`, `unit`, `unit_started`, `stale_import`, `problems`, `detail`; exit 1 when the copies differ or one cannot be read. |
 | One preflight of all of the above | `hng doctor --json` | `ok` and `checks[]` of `{name, ok, detail, fix, advisory}`; an `advisory: true` entry (an unread config key) renders as `note` and never decides the exit code; exit 1 when any check fails. |
 
+**`hng health`'s and `hng status`'s `outbox` block counts legs and messages, and the two
+units are not the same.** `outbound_wraps` is keyed `(id, relay)`: one signed gift wrap, one
+row per relay. `expired_legs` and `exhausted` are legs — a message two relays took and one
+refused contributes one dead leg and no loss — while `lost` is messages: a wrap id with no
+`sent` leg anywhere and nothing left that will be tried. A lost message is one line per
+`(peer, relay)`, with the age of the oldest, never one per wrap; a dead leg whose message
+arrived elsewhere is one line at info. Read `lost` before reporting a lost DM, and read
+`retryable` (not the raw `failed` count) before saying the queue is draining: a leg at the
+attempt cap is waiting out the TTL, not being retried. A relay that never connects does not
+swallow a message — the retry pass re-offers the same signed wrap to a relay from
+`relays.publish` it has not been offered to yet, and only expires it when none is left.
+
 Read-only questions are safe to run at any time: `status`, `health`, `drops`, `recent`,
 `projects`, `concord channels`, `route`, `profile`, `doctor`, `adapter status`,
 `ngit sync --dry-run`, `ngit reconcile --dry-run` and `ngit audit` write nothing. `hng profile publish` publishes the advertisement,

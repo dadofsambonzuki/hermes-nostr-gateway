@@ -234,3 +234,54 @@ def test_a_retry_ttl_must_be_positive(tmp_path, monkeypatch):
         assert "retry.ttl_hours" in str(exc)
     else:
         raise AssertionError("a zero retry TTL would expire every wrap at birth")
+
+
+async def test_the_retry_pass_names_a_dead_relay_once_per_peer_not_once_per_wrap(
+        tmp_path, monkeypatch, caplog):
+    """One line per (peer, relay), and it says whether the message actually arrived.
+
+    Eighteen identical `relay not connected` lines are noise; one line naming the relay
+    and the peer is a fact someone can act on. `publish: []` in this config, so there is
+    no fallback to move the wraps to: the legs expire and must be reported, once.
+    """
+    import logging
+
+    from hermes_nostr_gateway.planes.concord.plane import npub_of
+
+    monkeypatch.setattr(Gateway, "_load_follows", lambda self: ())
+    cfg = config_for(tmp_path, sdk.Keys.generate().public_key().to_hex())
+    cfg["retry"] = {"ttl_hours": 24}
+    gw = Gateway(cfg, socket_path=tmp_path / "gateway.sock")
+    dead = "wss://nos.lol"
+    lost_peer, arrived_peer = "aa" * 32, "bb" * 32
+    now = int(time.time())
+    try:
+        # Three messages for one peer, none of which any relay took.
+        for n in range(3):
+            wrap_id = f"{n:064x}"
+            gw.store.record_wrap({"id": wrap_id, "kind": 1059}, f"rumor-{n}", lost_peer,
+                                 [dead], now=now - 25 * 3600)
+            for _ in range(6):
+                gw.store.mark_wrap(wrap_id, dead, ok=False, error="relay not connected")
+        # One message for another peer that another relay took: a dead leg, not a loss.
+        arrived = "f" * 64
+        gw.store.record_wrap({"id": arrived, "kind": 1059}, "rumor-ok", arrived_peer,
+                             [dead, "wss://relay.example"], now=now - 25 * 3600)
+        gw.store.mark_wrap(arrived, "wss://relay.example", ok=True)
+        for _ in range(6):
+            gw.store.mark_wrap(arrived, dead, ok=False, error="relay not connected")
+
+        caplog.set_level(logging.INFO, logger="hng.gateway")
+        assert await gw.retry_failed() == 0, "nothing retryable, and no fallback to move to"
+
+        lines = [record.getMessage() for record in caplog.records
+                 if "gave up" in record.getMessage()]
+        assert len(lines) == 2, f"one line per peer, not one per wrap: {lines}"
+        lost_lines = [line for line in lines if "never reached a relay" in line]
+        arrived_lines = [line for line in lines if "sent on another relay" in line]
+        assert len(lost_lines) == 1 and len(arrived_lines) == 1, lines
+        assert dead in lost_lines[0] and npub_of(lost_peer) in lost_lines[0]
+        assert "3 message(s)" in lost_lines[0], "the count is messages, not legs"
+        assert dead in arrived_lines[0] and npub_of(arrived_peer) in arrived_lines[0]
+    finally:
+        gw.store.close()

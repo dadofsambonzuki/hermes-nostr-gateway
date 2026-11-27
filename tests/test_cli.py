@@ -208,3 +208,41 @@ def test_ngit_reconcile_parses_and_refuses_an_unmapped_channel(tmp_path, capsys)
     assert cli.main(["--config", path, "ngit", "reconcile",
                      "--channel", f"concord:{'0' * 64}:{'1' * 64}", "--dry-run"]) == 2
     assert "no concord.projects entry maps" in capsys.readouterr().err
+
+
+def test_status_and_health_report_the_same_outbox_split(tmp_path, capsys):
+    """The two commands must never disagree about whether a queue is draining.
+
+    `health` and `status` both read `store.outbox_report()`, so this pins the wiring: an
+    expired message is reported as expired (with its age), not as pending, in both — and
+    in the same words, because the lines come from one renderer.
+    """
+    path, _ = make_config(tmp_path)
+    cfg = yaml.safe_load(open(path))
+    cfg["retry"] = {"ttl_hours": 24}
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(cfg))
+    peer, dead = "ab" * 32, "wss://relay.example"
+    store = Store(tmp_path / "cli.db")
+    now = int(time.time())
+    store.record_wrap({"id": "e" * 64, "kind": 1059}, "rumor-1", peer, [dead],
+                      now=now - 30 * 3600)
+    for _ in range(6):
+        store.mark_wrap("e" * 64, dead, ok=False, error="relay not connected")
+    store.close()
+
+    assert cli.main(["--config", path, "status", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert cli.main(["--config", path, "health", "--json"]) == 0
+    health = json.loads(capsys.readouterr().out)
+
+    assert status["outbox"] == health["outbox"]
+    assert health["outbox"]["lost"] == 1, "the only configured relay never answered"
+    assert health["outbox"]["retryable"] == 0, "six attempts spent: not retryable churn"
+    assert health["outbox"]["oldest_lost_at"] == now - 30 * 3600
+
+    line = ("outbox: 0 sent, 0 retryable, 0 at the attempt cap, 1 expired leg(s), "
+            "1 message(s) lost")
+    assert cli.main(["--config", path, "status"]) == 0
+    assert line in capsys.readouterr().out
+    assert cli.main(["--config", path, "health"]) == 0
+    assert line in capsys.readouterr().out

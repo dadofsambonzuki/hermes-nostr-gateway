@@ -32,6 +32,7 @@ from .health import (
     DEFAULT_PENDING_STALE_MINUTES,
     default_planes,
     health_report,
+    human_age,
     relay_verdicts,
 )
 from .media import MediaConfig, MediaError, media_config, resolve_attachment
@@ -87,6 +88,7 @@ from .store import (
     MAX_MESSAGE_AGE_S,
     Store,
     drops_ttl_seconds,
+    wrap_ttl_seconds,
 )
 from .writer import StoreWriter
 
@@ -610,11 +612,7 @@ class Gateway:
         # Retry TTL: age bounds a dead relay's backlog, not the per-row attempt cap —
         # that only helps rows that get a turn. Expired rows are kept (not deleted) so
         # an operator can still see what was given up on.
-        retry = cfg.get("retry") or {}
-        ttl_hours = float(retry.get("ttl_hours", 24))
-        if ttl_hours <= 0:
-            raise ValueError("retry.ttl_hours must be positive")
-        self.retry_ttl_seconds = int(ttl_hours * 3600)
+        self.retry_ttl_seconds = wrap_ttl_seconds(cfg.get("retry"))
         # Drops TTL: how long a refusal stays "live" in `drops`/`status`. Expired rows are
         # listed and counted, never deleted — the same rule as an expired wrap.
         self.drops_ttl_seconds = drops_ttl_seconds(cfg.get("drops"))
@@ -2062,17 +2060,19 @@ class Gateway:
 
     async def retry_failed(self) -> int:
         import json as _json
-        # Expire first: a row past the TTL must not spend a publish attempt, and a
-        # backlog of them must not sit in `pending_wraps` for days.
-        expired = self.store.expire_wraps(self.retry_ttl_seconds)
-        if expired:
+        # A relay that never connects must not swallow a message. Before the TTL gives
+        # up on a leg, the same signed wrap is offered to a relay still in the write set
+        # (`store.retarget_wraps`), and only a message no relay has taken is moved.
+        queue = self.store.retarget_wraps(self.relays_publish,
+                                          ttl_seconds=self.retry_ttl_seconds)
+        if queue["moved"]:
+            log.info("moved %d wrap(s) to a fallback relay", queue["moved"])
+        if queue["expired"]:
             log.info("expired %d wrap(s) older than the retry TTL (%gh)",
-                     expired, self.retry_ttl_seconds / 3600)
+                     queue["expired"], self.retry_ttl_seconds / 3600)
         # Retry a few at a time: a burst of replays trips our own relay's connection
         # limiter and turns one failure into a hundred.
         pending = self.store.pending_wraps()[:5]
-        if not pending:
-            return 0
         sent = 0
         for row in pending:
             event = _json.loads(row["event"])
@@ -2086,7 +2086,45 @@ class Gateway:
             await _asyncio.sleep(1.5)  # stay under the relay's connection limiter
         if sent:
             log.info("retried %d wrap(s)", sent)
+        self.report_wrap_failures()
         return sent
+
+    def report_wrap_failures(self) -> int:
+        """One line per `(peer, relay)` per pass, not one per wrap.
+
+        Eighteen identical `relay not connected` lines is noise; one line naming the
+        relay and the peer is a fact someone can act on. A pair still being retried is
+        not reported — that is normal retry traffic — and a leg that gave up while
+        another relay took the message says so, because "sent, with a dead leg" and
+        "never arrived" are different facts and only the second one is a delivery hole.
+
+        Returns how many pairs were reported.
+        """
+        outbox = self.store.outbox_report(self.retry_ttl_seconds,
+                                          fallback_relays=self.relays_publish)
+        now = time.time()
+        reported = 0
+        for row in outbox.get("failures") or []:
+            if not (row.get("expired") or row.get("exhausted")):
+                continue
+            plane = str(row.get("plane") or "?")
+            peer = npub_of(str(row.get("recipient") or ""))
+            relay = str(row.get("relay") or "")
+            ago = human_age(now - int(row["oldest_at"])) if row.get("oldest_at") else "?"
+            legs = int(row.get("legs") or 0)
+            if row.get("lost"):
+                log.warning(
+                    "%s: %d message(s) for %s never reached a relay: %d leg(s) to %s gave "
+                    "up (oldest %s, last error: %s)",
+                    plane, int(row["lost"]), peer, legs, relay, ago,
+                    row.get("last_error") or "none recorded")
+            else:
+                log.info(
+                    "%s: %d leg(s) to %s for %s gave up (oldest %s, %s); every message was "
+                    "sent on another relay",
+                    plane, legs, relay, peer, ago, row.get("last_error") or "no error")
+            reported += 1
+        return reported
 
     # -- digest batching -------------------------------------------------
     async def _digest_loop(self, every: int = 30) -> None:
@@ -2177,7 +2215,11 @@ class Gateway:
             # bridge that is only on cron says so instead of looking broken.
             "ngit_watch": self._ngit_watch_status(),
             "retry": {"ttl_hours": self.retry_ttl_seconds / 3600,
-                      "wraps": self.store.wrap_counts()},
+                      "wraps": self.store.wrap_counts(),
+                      # The queue as `hng status` and `hng health` both read it: legs
+                      # still being tried, legs given up on, and messages nobody took.
+                      "outbox": self.store.outbox_report(
+                          self.retry_ttl_seconds, fallback_relays=self.relays_publish)},
             "bots": {**self.policy.bot_status(), **self.bots.status()},
             "relay_stats": stats["relays"],
             # Instrument the plane rather than inferring it from `ps`: a worker that
@@ -2252,6 +2294,8 @@ class Gateway:
             plane_rows=self.store.plane_report(),
             verdicts=verdicts,
             wraps=self.store.wrap_report_by_plane(),
+            outbox=self.store.outbox_report(self.retry_ttl_seconds,
+                                            fallback_relays=self.relays_publish),
             daemon=True,
             identity=self.me,
             socket_path=str(self.socket_path),

@@ -1664,3 +1664,29 @@ Nothing else shells out to `nak`. Reads and publishes are the pool and the publi
 contact-list discovery is a client read, and what is left of `nak` in `docs/` is the transport
 that was deleted (`transport-pool.md`, `publish.md`) or a manual diagnostic a reader can run
 (`ngit-bridge.md`), never a dependency of this code.
+## An expired wrap is a leg, and a message is lost only when no relay has it
+
+`outbound_wraps` is keyed `(id, relay)`: one signed gift wrap, one row per relay it was offered
+to. `hng health` counted those rows as messages, so eighteen dead legs at `wss://nos.lol` — every
+one of them a message two other relays had already accepted — read as "6 outbound wraps expired
+un-sent", and `hng status` added twelve more as "retryable" when they were at the attempt cap and
+would never be retried. Both numbers were true of the table and false of the queue, and the false
+one is what let a permanently dead relay sit in the write set for three weeks.
+
+So the queue is described once, by `store.outbox_report()`, in two units with the difference
+named: **legs** for what has been given up on (`expired_legs`, `exhausted`), and **messages** for
+what nobody received (`lost` — a wrap id with no `sent` leg anywhere and nothing left that will be
+tried). A leg is terminal when it is `expired` or when its TTL has passed and the sweep has not
+renamed it yet, so `hng status` without a daemon still reports a dead queue instead of shrugging
+until something writes. `hng health` and `hng status` render the same dict through
+`health.outbox_lines()`, so the two cannot disagree about whether the queue is draining, and a
+lost message is one line per `(peer, relay)` with the age of the oldest — not one per wrap.
+
+A relay that never connects must not swallow a message, so the retry pass moves it instead of
+expiring it in place: `store.retarget_wraps()` offers the same signed event (never a re-wrap, spec
+§7) to a relay in `relays.publish` the message has not been offered to yet, one new leg per pass,
+and only while no relay has taken it. The new leg is dated now, because a message whose whole life
+was spent on a relay that never answered has not had its turn on the others; the walk is bounded
+by the size of the write set. A dead leg whose message was accepted elsewhere is still reported
+once, at info, naming relay and peer: a write set with a permanently dead member is worth seeing
+even when nothing was lost.
