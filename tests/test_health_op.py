@@ -130,8 +130,9 @@ def test_the_outbox_reports_expired_messages_in_their_own_words_with_their_age()
     assert report["reasons"] == [
         f"nip17: 1 message(s) to {npub_encode(SENDER)} never reached {OTHER}, "
         f"oldest 19d ago"]
-    assert "expired un-sent" not in " ".join(report["reasons"]), \
-        "an expired message must not be reported as still pending or queued"
+    # The complaint this fixes: the queue said "pending" about something that was gone.
+    assert "0 pending, 0 blocked, 1 message(s) LOST" in report["summary"]
+    assert "pending" not in report["reasons"][0]
 
 
 def test_no_delivering_relay_is_one_reason_on_every_plane():
