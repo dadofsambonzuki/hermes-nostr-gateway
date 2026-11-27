@@ -1406,6 +1406,8 @@ def cmd_ngit(args) -> int:
         return cmd_ngit_merge(cfg, args)
     if args.ngit_cmd == "reconcile":
         return cmd_ngit_reconcile(cfg, args)
+    if args.ngit_cmd == "audit":
+        return cmd_ngit_audit(cfg, args)
     if args.ngit_cmd == "applied":
         return cmd_ngit_applied(cfg, args)
     if args.ngit_cmd == "closed":
@@ -1652,6 +1654,64 @@ def cmd_ngit_reconcile(cfg: dict[str, Any], args) -> int:
     if args.dry_run:
         return _ngit_command(cfg, args, lambda sync: sync.reconcile(dry_run=True))
     return _ngit_command(cfg, args, lambda sync: sync.reconcile())
+
+
+def cmd_ngit_audit(cfg: dict[str, Any], args) -> int:
+    """Every open PR root on a channel's relays, marked linked, folded, skipped or unlinked.
+
+    The check the pass cannot make about itself: a pass only reads what arrived after its
+    cursor, so a root it passed over left no evidence anywhere. Read-only, and an audit with
+    an unlinked root exits 1 -- a PR a client shows open and the bridge cannot account for is
+    the bug this command exists to find.
+
+    `--all` audits every channel `concord.projects` maps, one report per channel.
+    """
+    from . import ngit as bridge
+    from .projects import ProjectMap
+
+    if args.all:
+        channels = [project.channel
+                    for project in ProjectMap.from_config(cfg.get("concord")).all()
+                    if project.ok and project.board]
+        if not channels:
+            print("ngit: no concord.projects entry maps a channel to a checkout",
+                  file=sys.stderr)
+            return 2
+    elif args.channel:
+        channels = [args.channel]
+    else:
+        print("ngit: --channel is required (or --all)", file=sys.stderr)
+        return 2
+    code = 0
+    reports: list[bridge.AuditReport] = []
+    for channel in channels:
+        run_args = argparse.Namespace(**{**vars(args), "channel": channel})
+        try:
+            board, sync, note = _ngit_pass(cfg, run_args)
+        except _PassRefused as exc:
+            print(f"ngit: {exc}", file=sys.stderr)
+            code = max(code, exc.code)
+            continue
+        try:
+            report = sync.audit(since=args.since)
+        finally:
+            board.close()
+        if note:
+            report.notes.append(note)
+        reports.append(report)
+        if report.unlinked or report.errors:
+            code = 1
+    if args.json:
+        payload = (reports[0].as_dict() if len(reports) == 1
+                   else [report.as_dict() for report in reports])
+        print(json.dumps(payload, indent=2))
+    else:
+        for number, report in enumerate(reports):
+            if number:
+                print()
+            for line in report.lines():
+                print(line)
+    return code
 
 
 def cmd_ngit_answer(cfg: dict[str, Any], args) -> int:
@@ -2619,6 +2679,24 @@ def main(argv: list[str] | None = None) -> int:
                                   help="name every card that would move, and why; write nothing")
     p_ngit_reconcile.add_argument("--json", action="store_true")
     p_ngit_reconcile.set_defaults(func=cmd_ngit)
+
+    p_ngit_audit = ngit_sub.add_parser(
+        "audit", help="every open PR root on a channel's relays, linked or unlinked")
+    p_ngit_audit.add_argument("--channel", default=None,
+                              help="the channel's conversation, concord:<community>:<channel>")
+    p_ngit_audit.add_argument("--all", action="store_true",
+                              help="audit every channel `concord.projects` maps")
+    p_ngit_audit.add_argument("--repo", default=None,
+                              help="checkout override (default: the mapping's path)")
+    p_ngit_audit.add_argument("--board", default=None,
+                              help="board slug override (default: the mapping's board)")
+    p_ngit_audit.add_argument("--assignee", default=None,
+                              help="profile a ready task is dispatched to (default:"
+                                   " ngit.assignee)")
+    p_ngit_audit.add_argument("--since", type=int, default=0,
+                              help="epoch floor for the relay read (default 0: every root)")
+    p_ngit_audit.add_argument("--json", action="store_true")
+    p_ngit_audit.set_defaults(func=cmd_ngit)
 
     p_ngit_answer = ngit_sub.add_parser(
         "answer", help="yes or no for an issue or PR held for a human")

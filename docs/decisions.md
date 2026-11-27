@@ -1622,3 +1622,23 @@ pruned on load to 30 days and the newest 500 entries, written atomically at mode
 when a *new* destination appears. A corrupt or unreadable file starts empty and logs one
 warning: a bad state file must never be read as permission. Naming the room as home covers one
 destination; this covers every other room the bot talks in.
+
+## A skipped PR leaves a row: silence is the bug
+
+A re-push that a client published as a second kind-1618 is the same work as the root it repeats,
+so the pass folds it onto that root and reads it as a revision. The fold was right; the record
+was not. The folded root never got a row in `ngit_links`, so a proposal `ngit pr list` showed as
+open had no card, no verdict and no trace — and the merge route, finding nothing, treated it as
+operator work. A proposal the pass reads and makes no card of now writes
+`state = skipped: <reason>`: `skipped: folded onto <root>` for a fold, with `folded_into` in the
+detail and the root's card id, so the row answers for the work wherever it is read. Every walk
+that owns a *root's* card skips these rows; the merge route follows `folded_into` to the root's
+row, because the card the work sits on is the one a merge must satisfy.
+
+**And the pass can now be asked the question it cannot ask itself.** A pass only reads what
+arrived after its cursor, which is exactly how a hole can sit in it for days. `hng ngit audit
+--channel <conversation>` reads every open PR root the relays serve and marks each `linked`,
+`folded`, `skipped` or `UNLINKED`, exiting 1 on the last. `pending` also got an age: a link that
+was pending when a pass began and still is when it ends is counted once in the pass output
+(`stale:`), with the oldest age and how many have no queued notice — the difference between a
+queue that is waiting and one nothing will ever advance.

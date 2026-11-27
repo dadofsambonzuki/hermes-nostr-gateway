@@ -146,10 +146,30 @@ def open_store(path: Path) -> Optional[sqlite3.Connection]:
 
 
 def find_link(conn: Optional[sqlite3.Connection], pr: str) -> Optional[dict[str, Any]]:
-    """The bridge's row for this PR root: exact for a full id, a prefix for a short one."""
+    """The bridge's row for this PR root: exact for a full id, a prefix for a short one.
+
+    A row that says the root was folded onto another (`skipped: folded onto <root>`) has no
+    card of its own: the card belongs to the root it repeats. The root's row is what the
+    merge route reads, so `ngit merge <the short-lived id>` checks the card the work is
+    actually sitting on instead of passing as operator work with no card at all.
+    """
     if conn is None:
         return None
     full, short_id = hex_of(pr), prefix_of(pr)
+    row = _find_row(conn, full, short_id)
+    if row is None:
+        return None
+    if _is_folded(row):
+        root = _find_row(conn, str(_detail(row).get("folded_into") or ""), "")
+        if root is not None:
+            root = dict(root)
+            root["folded_from"] = str(row.get("source_id") or "")
+            return root
+    return row
+
+
+def _find_row(conn: sqlite3.Connection, full: str, short_id: str
+              ) -> Optional[dict[str, Any]]:
     try:
         if full:
             row = conn.execute(
@@ -168,6 +188,19 @@ def find_link(conn: Optional[sqlite3.Connection], pr: str) -> Optional[dict[str,
     except sqlite3.Error:
         return None
     return None
+
+
+def _detail(row: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        data = json.loads(str(row.get("detail") or "{}"))
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _is_folded(row: Mapping[str, Any]) -> bool:
+    return (str(row.get("state") or "").startswith("skipped: ")
+            and bool(_detail(row).get("folded_into")))
 
 
 def mapped_board(config: Mapping[str, Any], repo: str) -> str:

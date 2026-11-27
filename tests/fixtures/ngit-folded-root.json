@@ -1,0 +1,51 @@
+{
+  "note": "The two kind-1618 roots of one branch, as relay.day.ag/chat served them on 2026-11-27. cb9e6d85 opened the PR at 20:27Z; a second push published 121badc1 at 20:31Z as a second proposal, with the same 60-character branch-name (the client's cut) and a newer tip. The second root had no ngit_links row, so the bridge could not account for it: t_b9179313. `created_at` and `sig` are the events' own; the tags are unmodified.",
+  "events": [
+    {
+      "id": "cb9e6d85205f7f53dc769012720f17f2b23a27d50329736069587b0b6b13cb47",
+      "pubkey": "740fcd907b10beedb9530aecf8cde87b274edd4706eafce108aa4fbb45cd2e29",
+      "created_at": 1795811237,
+      "kind": 1618,
+      "tags": [
+        ["a", "30617:c4f5e7a75a8ce3683d529cff06368439c529e5243c6b125ba68789198856cac7:hermes-nostr-gateway", "wss://relay.ngit.dev"],
+        ["a", "30617:740fcd907b10beedb9530aecf8cde87b274edd4706eafce108aa4fbb45cd2e29:hermes-nostr-gateway", "wss://relay.ngit.dev"],
+        ["a", "30617:2e5709c613e41fb4061e95dda6cdf84d3d7e9b2dcf000b6a7a6f32ee09527abe:hermes-nostr-gateway", "wss://relay.ngit.dev"],
+        ["subject", "pool: stop re-asking a relay that keeps closing an auth-required subscription"],
+        ["alt", "git Pull Request: pool: stop re-asking a relay that keeps closing an auth-required subscription"],
+        ["branch-name", "hermes-nostr-gateway/t_ffb19d6e-pool-stop-re-asking-a-relay-"],
+        ["r", "fbac49a3902253c8997463f92b71d1bed76243ce"],
+        ["c", "944af13f9d4a90e9ae3ff80c6ca6a58332af2ad1"],
+        ["clone", "https://relay.ngit.dev/npub1cn670f663n3ks02jnnlsvd5y88zjnefy8343ykaxs7y3nzzketrsrjwt8a/hermes-nostr-gateway.git"],
+        ["merge-base", "f183781e1f67fdd966a667d408e02b8dabe26080"],
+        ["p", "c4f5e7a75a8ce3683d529cff06368439c529e5243c6b125ba68789198856cac7"],
+        ["p", "740fcd907b10beedb9530aecf8cde87b274edd4706eafce108aa4fbb45cd2e29"],
+        ["p", "2e5709c613e41fb4061e95dda6cdf84d3d7e9b2dcf000b6a7a6f32ee09527abe"]
+      ],
+      "content": "The refusal counter resets on every successful subscribe, and a close that arrives after\na subscription held starts a new streak — so a relay that accepts the REQ and then closes\nit with `auth-required` looked like a fresh handshake every time. relay.day.ag did that to\nthe kind-1111 subscription every ~17 seconds for three days: 5,005 WebSocket connections\nand 5,476 rate-limit answers from the relay's own connection limiter, none of them a\ndelivery. The public probe traffic on that relay was an order of magnitude smaller; the\nnoise in the logs was us.\n\nCount the closes in a window instead of judging the streak: three auth-required closes\ninside ten minutes, with nothing delivered in between, and the worker stops asking and\nreports the loop. A delivered event clears the window (a working subscription is not\nloopy), a reconnect starts a fresh worker, and below the limit the existing behaviour is\nuntouched — one close per connection is still the normal NIP-42 cycle.\n\nTests cover the window, a delivered event resetting it, a close outside it, a fresh\nworker, and the pool not scheduling a resubscribe once the window is full.\n\nCard: t_ffb19d6e",
+      "sig": "b3e8d6354e296e3c9490561a4a19a1d7d5b3d39f9fb2ea06ad0246d16d70b60249c5509caa4a3f1bc0fa644897785af05c4b0d38e5200cca3add896afcd5a7ad"
+    },
+    {
+      "id": "121badc1b4d8cf53c2614e97c223b1f0bae11f92cd3fe644ded7cebc7d7839d2",
+      "pubkey": "740fcd907b10beedb9530aecf8cde87b274edd4706eafce108aa4fbb45cd2e29",
+      "created_at": 1795811462,
+      "kind": 1618,
+      "tags": [
+        ["a", "30617:c4f5e7a75a8ce3683d529cff06368439c529e5243c6b125ba68789198856cac7:hermes-nostr-gateway", "wss://relay.ngit.dev"],
+        ["a", "30617:740fcd907b10beedb9530aecf8cde87b274edd4706eafce108aa4fbb45cd2e29:hermes-nostr-gateway", "wss://relay.ngit.dev"],
+        ["a", "30617:2e5709c613e41fb4061e95dda6cdf84d3d7e9b2dcf000b6a7a6f32ee09527abe:hermes-nostr-gateway", "wss://relay.ngit.dev"],
+        ["subject", "pool: drop unused imports in the auth-close test"],
+        ["alt", "git Pull Request: pool: drop unused imports in the auth-close test"],
+        ["branch-name", "hermes-nostr-gateway/t_ffb19d6e-pool-stop-re-asking-a-relay-"],
+        ["r", "fbac49a3902253c8997463f92b71d1bed76243ce"],
+        ["c", "a9be6a51191472b0ef50a61acfc019a2b9d692b6"],
+        ["clone", "https://relay.ngit.dev/npub1cn670f663n3ks02jnnlsvd5y88zjnefy8343ykaxs7y3nzzketrsrjwt8a/hermes-nostr-gateway.git"],
+        ["merge-base", "944af13f9d4a90e9ae3ff80c6ca6a58332af2ad1"],
+        ["p", "c4f5e7a75a8ce3683d529cff06368439c529e5243c6b125ba68789198856cac7"],
+        ["p", "740fcd907b10beedb9530aecf8cde87b274edd4706eafce108aa4fbb45cd2e29"],
+        ["p", "2e5709c613e41fb4061e95dda6cdf84d3d7e9b2dcf000b6a7a6f32ee09527abe"]
+      ],
+      "content": "Card: t_ffb19d6e",
+      "sig": "4fa1e57975d3c2bde73c6140b19111bdbba09b7b4fab0cf9f3f2ec367c6b9422ac32a9f413bef71212af245d685e23f9dad29322fcf8d150a021ed958f93aa4f"
+    }
+  ]
+}

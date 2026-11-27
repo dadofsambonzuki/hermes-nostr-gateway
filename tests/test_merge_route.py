@@ -675,3 +675,26 @@ def test_operator_never_releases_a_linked_card(tmp_path: Path) -> None:
     assert not verdict.ok
     assert [card.source for card in verdict.cards] == ["link"]
     assert "t_a1b2c3d4" in verdict.why
+
+
+def test_a_folded_id_reads_the_root_its_row_names(tmp_path: Path) -> None:
+    """`ngit merge <folded id>` checks the card the work sits on, not operator work."""
+    from hermes_nostr_gateway import ngit_merge
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE ngit_links (repo TEXT, kind INTEGER, source_id TEXT,"
+                 " task_id TEXT, board TEXT, state TEXT, detail TEXT, created_at INTEGER,"
+                 " updated_at INTEGER, PRIMARY KEY (repo, kind, source_id))")
+    conn.execute("INSERT INTO ngit_links VALUES (?,?,?,?,?,?,?,?,?)",
+                 ("30617:aa:repo", 1618, PR, "t_rootcard", "gateway", "signalled", None, 1, 1))
+    conn.execute("INSERT INTO ngit_links VALUES (?,?,?,?,?,?,?,?,?)",
+                 ("30617:aa:repo", 1618, OTHER_PR, None, "gateway",
+                  f"skipped: folded onto {PR[:8]}", json.dumps({"folded_into": PR}), 2, 2))
+
+    link = ngit_merge.find_link(conn, OTHER_PR)
+
+    assert link is not None
+    assert link["source_id"] == PR
+    assert link["task_id"] == "t_rootcard"
+    assert link["folded_from"] == OTHER_PR

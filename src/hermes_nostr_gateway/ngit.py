@@ -179,6 +179,14 @@ ISSUE_STATES = frozenset({"ready", "held", "asked", "authorised", "declined", "d
 PR_STATES = frozenset({"pending", "signalled", "held", "asked", "declined",
                        "merged", "closed"})
 
+#: The prefix a link row carries when the pass read a PR root and deliberately made no card
+#: of its own. What follows is the reason, in words a person reads (`skipped: folded onto
+#: cb9e6d85`); `detail.folded_into` carries the root in full for code. A skipped row is a
+#: record, not a lifecycle: it never advances, and every walk that owns a *root's* card
+#: skips it. Silence was the bug: a PR the bridge passed over left no row at all, so
+#: nothing -- not the board, not the store, not the operator -- could say it had been seen.
+SKIPPED_PREFIX = "skipped: "
+
 #: Guard states the pass must never walk back. A PR does not un-merge, a closed proposal does
 #: not reopen (a re-push is a second root, not a revival), and an approving verdict stays an
 #: approval -- so `applied`, `closed` and `approved` are final on the board. This matters
@@ -855,6 +863,13 @@ class Report:
         #: Cards re-queued because the branch moved after the card was finished, under a
         #: version that recorded the tip without re-queuing it: the heal for that state.
         "healed": 0, "would_heal": 0,
+        #: Proposals read and folded onto an earlier root -- a re-push published as a second
+        #: 1618. Each one leaves a `skipped: folded onto <root>` row and no card of its own.
+        "folded": 0,
+        #: Links that were already `pending` when the pass began and still are at its end.
+        #: `stale_orphaned` of them have no notice queued at all; `stale_oldest_s` is the age
+        #: of the oldest. Counting only what this tick queued is what hid a stuck queue.
+        "stale_pending": 0, "stale_orphaned": 0, "stale_oldest_s": 0,
         #: Status events the trailing sweep re-read: applied/closed only, never a proposal.
         "swept": 0})
     posted: int = 0
@@ -920,6 +935,7 @@ class Report:
                    + (f", {p['pending']} pending (queued for the next pass)"
                       if p["pending"] else "")
                    + (f", {p['tasks']} review task(s)" if p["tasks"] else "")
+                   + (f", {p['folded']} folded onto an earlier root" if p["folded"] else "")
                    + (f", {p['revisions']} revision(s)" if p["revisions"] else "")
                    + (f", {p['reopened']} card(s) reopened" if p["reopened"] else "")
                    + (f", {p['healed']} card(s) re-queued for a newer tip"
@@ -948,6 +964,13 @@ class Report:
         if self.sweep_hours:
             out.append(f"sweep:   {p['swept']} applied/closed event(s) re-read over"
                        f" {self.sweep_hours}h (status kinds only)")
+        if p.get("stale_pending"):
+            out.append(
+                f"stale:   {p['stale_pending']} link row(s) were already pending when this"
+                f" pass began and still are (oldest {_age(int(p.get('stale_oldest_s') or 0))}"
+                + (f", {p['stale_orphaned']} with no notice queued"
+                   if p.get("stale_orphaned") else "")
+                + ")")
         out.append(f"posted:  {self.posted} channel message(s)"
                    + (f", {self.failed} not delivered" if self.failed else "")
                    + (" (dry run: nothing written)" if self.dry_run else ""))
@@ -956,6 +979,185 @@ class Report:
         for note in self.notes:
             out.append(f"note:    {note}")
         return out
+
+
+#: What `audit` says about one open PR root. `linked` is a row the pass owns; `folded` is a
+#: row that names the root its short-lived duplicate folded onto; `skipped` is any other row
+#: that records a deliberate non-action; `unlinked` is the bug -- no row at all.
+AUDIT_LINKED = "linked"
+AUDIT_FOLDED = "folded"
+AUDIT_SKIPPED = "skipped"
+AUDIT_UNLINKED = "unlinked"
+
+
+@dataclass
+class AuditEntry:
+    """One open PR root the relay carries, and what the link table says about it."""
+
+    pr_id: str
+    subject: str = ""
+    author: str = ""
+    branch: str = ""
+    created_at: int = 0
+    verdict: str = AUDIT_UNLINKED
+    state: str = ""
+    task_id: str = ""
+    why: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"pr": self.pr_id, "subject": self.subject, "author": self.author,
+                "branch": self.branch, "created_at": self.created_at,
+                "verdict": self.verdict, "state": self.state, "task": self.task_id,
+                "why": self.why}
+
+    def line(self) -> str:
+        mark = {AUDIT_LINKED: "linked  ", AUDIT_FOLDED: "folded  ",
+                AUDIT_SKIPPED: "skipped ", AUDIT_UNLINKED: "UNLINKED"}[self.verdict]
+        detail = self.why or self.state
+        card = f"  {self.task_id}" if self.task_id else ""
+        return (f"  {mark} {self.pr_id[:8]}{card}  {detail}"
+                f" -- {self.subject or '(no subject)'}")[:200]
+
+
+@dataclass
+class AuditReport:
+    """Every open PR root a repository's relays carry, and what the bridge did with it.
+
+    The check the bridge did not have: a pass only looks at what the relay carried from its
+    cursor, and a root it passed over used to leave nothing at all. This asks the relays for
+    the repository's open roots and asks the store about each one, so a proposal the bridge
+    cannot account for is a command's answer rather than an operator's hunch.
+    """
+
+    channel: str = ""
+    repo: str = ""
+    address: str = ""
+    entries: list[AuditEntry] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def count(self, verdict: str) -> int:
+        return sum(1 for entry in self.entries if entry.verdict == verdict)
+
+    @property
+    def linked(self) -> int:
+        return self.count(AUDIT_LINKED)
+
+    @property
+    def folded(self) -> int:
+        return self.count(AUDIT_FOLDED)
+
+    @property
+    def skipped(self) -> int:
+        return self.count(AUDIT_SKIPPED)
+
+    @property
+    def unlinked(self) -> int:
+        return self.count(AUDIT_UNLINKED)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"channel": self.channel, "repo": self.repo, "repo_address": self.address,
+                "open": len(self.entries), "linked": self.linked, "folded": self.folded,
+                "skipped": self.skipped, "unlinked": self.unlinked,
+                "prs": [entry.as_dict() for entry in self.entries],
+                "errors": list(self.errors), "notes": list(self.notes)}
+
+    def lines(self) -> list[str]:
+        out = [f"channel: {self.channel}",
+               f"repo:    {self.repo}" + (f" ({self.address})" if self.address else ""),
+               f"open:    {len(self.entries)} PR root(s) on the relay:"
+               f" {self.linked} linked, {self.folded} folded, {self.skipped} skipped,"
+               f" {self.unlinked} unlinked"]
+        out.extend(entry.line() for entry in self.entries)
+        for error in self.errors:
+            out.append(f"error:   {error}")
+        for note in self.notes:
+            out.append(f"note:    {note}")
+        return out
+
+
+def audit(store: Store, reader: PrSource, repo_key: str, *, since: int = 0,
+          channel: str = "", repo: str = "", address: str = "") -> AuditReport:
+    """List every open PR root the relays carry and say whether this bridge accounts for it.
+
+    `reader` is the pass's own PR source (`RelayPrs.events`): the same `#a` read and the same
+    maintainer allowlist for statuses, so the audit cannot disagree with a pass about which
+    roots are open. `since` defaults to 0 -- the audit asks the relays for the repository,
+    not for what arrived after a cursor the audit did not reach. A proposal with no `a` tag
+    cannot be attributed to a repository by any reader, so neither the pass nor this audit
+    can see it: that is a client bug, not a skip this bridge can record.
+
+    A root is *open* when no applied (1631) or closed (1632) status names it and the
+    bridge's own row does not record it as landed: a relay that has aged the status out must
+    not make a finished PR look open again. What the link table says decides the mark:
+
+    * `linked` -- a row the pass owns (pending, signalled, held, ...);
+    * `folded` -- a `skipped: folded onto <root>` row: the same work as that root;
+    * `skipped` -- any other `skipped:` row, with its own words as the reason;
+    * `unlinked` -- no row at all, which is the state this command exists to make visible.
+
+    Read-only: no card, notice, cursor or link row is written.
+    """
+    report = AuditReport(channel=channel, repo=repo or str(repo_key), address=address)
+    feed = reader(since)
+    applied = {merge.pr_id for merge in feed.merges}
+    closed = {stopped.pr_id for stopped in feed.closed}
+    links = {str(row.get("source_id") or ""): row
+             for row in store.ngit_links(repo_key, KIND_PR)}
+    # The roots a fold would answer to: the live link rows, then the poll's own proposals
+    # oldest first, so an unlinked root can be explained by the root it repeats.
+    known: dict[tuple[str, str], str] = {}
+    for link in store.ngit_links(repo_key, KIND_PR):
+        note = _detail(link)
+        author, branch = str(note.get("author") or ""), str(note.get("branch") or "")
+        if (author and branch and not is_skipped(link)
+                and str(link.get("state") or "") not in ("merged", "closed")
+                and not note.get("merge")):
+            known.setdefault((author, branch), str(link.get("source_id") or ""))
+    for pr in sorted(feed.prs, key=lambda p: (p.created_at, p.id)):
+        if pr.branch and pr.commit:
+            known.setdefault((pr.author, pr.branch), pr.id)
+    for pr in sorted(feed.prs, key=lambda p: (p.created_at, p.id)):
+        if pr.id in applied or pr.id in closed:
+            continue
+        entry = AuditEntry(pr_id=pr.id, subject=pr.subject, author=pr.author,
+                           branch=pr.branch, created_at=pr.created_at)
+        link = links.get(pr.id)
+        if (link is not None and not is_skipped(link)
+                and (str(link.get("state") or "") in ("merged", "closed")
+                     or _detail(link).get("merge"))):
+            # The bridge's own record says it landed, even where the relay no longer serves
+            # the status that said so: not open, so not this audit's question.
+            continue
+        root = (_fold_root(known, pr.author, pr.branch, pr_id=pr.id)
+                if pr.branch and pr.commit else None)
+        if link is None:
+            entry.verdict = AUDIT_UNLINKED
+            entry.why = (f"no link row; folds onto {root[:8]}" if root
+                         else "no link row")
+        elif is_skipped(link):
+            entry.state = str(link.get("state") or "")
+            entry.task_id = str(link.get("task_id") or "")
+            into = folded_into(link)
+            if into:
+                entry.verdict = AUDIT_FOLDED
+                entry.why = f"folded onto {into[:8]}"
+            else:
+                entry.verdict = AUDIT_SKIPPED
+                entry.why = entry.state
+        else:
+            entry.verdict = AUDIT_LINKED
+            entry.state = str(link.get("state") or "")
+            entry.task_id = str(link.get("task_id") or "")
+            entry.why = entry.state
+        report.entries.append(entry)
+    if report.unlinked:
+        report.notes.append(
+            f"{report.unlinked} open PR root(s) have no row in ngit_links: the pass has not"
+            " seen them, or it passed them over without recording why")
+    if not report.entries:
+        report.notes.append("no open PR root the relays answered")
+    return report
 
 
 @dataclass
@@ -1998,6 +2200,21 @@ def _when(at: int) -> str:
     return dt.datetime.fromtimestamp(int(at), dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def _age(seconds: int) -> str:
+    """A duration as an operator reads it: `14m`, `2h 03m`, `3d 04h`."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes}m"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h {minutes:02d}m"
+    days, hours = divmod(hours, 24)
+    return f"{days}d {hours:02d}h"
+
+
 def _plural(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
 
@@ -2653,6 +2870,12 @@ class Sync:
         report = Report(channel=self.target.conversation, repo=str(self.target.repo),
                         board=self.target.board, assignee=self.config.assignee,
                         address=self.target.address, dry_run=dry_run)
+        #: The PR roots whose notice was already waiting when this pass began. A row in
+        #: this set that is still `pending` at the end has survived a whole pass: either
+        #: the card it promised was never made or its notice can never be delivered. The
+        #: pass is the only place that can see it; a quiet report otherwise reads as a
+        #: quiet repository.
+        already_pending = self._pending_roots()
         if self.config.issues:
             try:
                 self._issues(report, recreate=recreate, dry_run=dry_run)
@@ -2683,7 +2906,53 @@ class Sync:
         # in the queue is what gets sent, whether it was decided this pass or three passes
         # ago, and the relay being down cannot hold a queued notice back.
         self._deliver(report, dry_run=dry_run)
+        if not dry_run:
+            self._note_stale_pending(report, before=already_pending)
         return report
+
+    def _pending_roots(self) -> set[str]:
+        """The PR roots whose link says `pending`: a notice is queued and not yet confirmed."""
+        return {str(row.get("source_id") or "")
+                for row in self.store.ngit_links(self.target.key, KIND_PR)
+                if str(row.get("state") or "") == "pending"}
+
+    def _note_stale_pending(self, report: Report, *, before: set[str]) -> None:
+        """Say, once and with a count, how many links were already waiting and still are.
+
+        `pending` means a notice is queued for a root. A row that was pending when this pass
+        began and is pending when it ends was not delivered by this pass either: either the
+        card it promised was never made, or the notice can never be delivered. Both are a
+        link nothing advances, and counting only what this tick queued hides them -- which
+        is how twenty rows from a backfill looked like a healthy pass.
+        """
+        if not before:
+            return
+        rows = [row for row in self.store.ngit_links(self.target.key, KIND_PR)
+                if str(row.get("state") or "") == "pending"
+                and str(row.get("source_id") or "") in before]
+        if not rows:
+            return
+        report.prs["stale_pending"] = len(rows)
+        report.prs["stale_orphaned"] = sum(
+            1 for row in rows
+            if not self.store.ngit_notice_queued(self.target.key, str(row.get("source_id") or "")))
+        oldest = min(int(row.get("updated_at") or 0) for row in rows)
+        report.prs["stale_oldest_s"] = max(0, int(self._now()) - oldest)
+        log.warning("ngit: %d link(s) still pending after a pass (oldest %ss)",
+                    len(rows), report.prs["stale_oldest_s"])
+
+    def audit(self, *, since: int = 0) -> AuditReport:
+        """Ask the relays for every open PR root and check each against the link table.
+
+        Read-only: no card, notice, cursor or row is written. The pass's own PR source is
+        used, so the audit sees what a pass sees -- a second reader could disagree about
+        which statuses count and make the audit an opinion rather than a check.
+        """
+        if self.prs is None:
+            raise NgitError("no PR source configured: this deployment announces no PRs")
+        return audit(self.store, self.prs, self.target.key, since=since,
+                     channel=self.target.conversation, repo=str(self.target.repo),
+                     address=self.target.address)
 
     def reconcile(self, *, dry_run: bool = False) -> ReconcileReport:
         """Apply the verdicts a pass can no longer see, to the cards that are parked on them.
@@ -2726,6 +2995,8 @@ class Sync:
             pr_id = str(link.get("source_id") or "")
             if str(link.get("state") or "") in ("merged", "closed") or _detail(link).get("merge"):
                 continue  # applied or closed is final: nothing to reconcile
+            if is_skipped(link):
+                continue  # an alias: its card is the root's, and this walk owns roots
             task_id = self._review_anchor(link)
             card = self.board.task(task_id) if task_id else None
             if card is None or str(card.get("status") or "") != BLOCKED:
@@ -3416,8 +3687,11 @@ class Sync:
         # A re-push that a client published as a second proposal is the same work, not a
         # second PR: fold it onto the root the bridge already has, as a revision. The feed
         # the rest of the pass sees then has one entry per PR root, which is what makes
-        # "one card per PR" enforceable at all.
-        prs, repeats = self._fold_repeats(feed.prs, applied,
+        # "one card per PR" enforceable at all. `carried` is what the poll itself read: the
+        # fold needs the folded proposals' own subject and branch when it records why they
+        # have no card.
+        carried = feed.prs
+        prs, repeats = self._fold_repeats(carried, applied,
                                           {stopped.pr_id for stopped in feed.closed})
         feed = PrFeed(prs=prs, merges=merges,
                       revisions=newest_revisions([*feed.revisions, *repeats]),
@@ -3486,6 +3760,12 @@ class Sync:
                       "closed" if stopped is not None else
                       "ready" if trusted else "question")
             self._enqueue(KIND_PR, pr.id, notice, text)
+
+        # Every root the fold turned into a revision is still a proposal on the relay, and
+        # `ngit merge <its id>` is a legal merge, so it gets a row saying what it is. The
+        # row is written after the roots' own rows so it can carry the root's card. Without
+        # one the PR is visible in every client and invisible here (t_b9179313).
+        self._note_folds(repeats, carried, report, dry_run=dry_run)
 
         for merge in sorted(merges, key=lambda m: (m.created_at, m.pr_id)):
             link = self.store.ngit_link(self.target.key, KIND_PR, merge.pr_id)
@@ -3638,6 +3918,11 @@ class Sync:
             if str(link.get("state") or "") in ("merged", "closed"):
                 continue
             if _detail(link).get("merge"):
+                continue
+            if is_skipped(link) and not folded_into(link):
+                # A root the pass deliberately never announced has no card and no status
+                # this bridge acts on. A fold is different: the alias is the same work as
+                # its root, and a status naming the alias is how that work lands.
                 continue
             source = str(link.get("source_id") or "")
             if event_hex(source):
@@ -3838,9 +4123,13 @@ class Sync:
         for link in self.store.ngit_links(self.target.key, KIND_PR):
             source = str(link.get("source_id") or "")
             if (not source or source in applied or source in closed
-                    or str(link.get("state") or "") in ("merged", "closed")):
+                    or str(link.get("state") or "") in ("merged", "closed")
+                    or is_skipped(link)):
                 # Applied and closed are final: the same author pushing the same branch
-                # again afterwards is a new proposal, not a revision of a finished one.
+                # again afterwards is a new proposal, not a revision of a finished one. A
+                # `skipped: folded onto <root>` row is the *alias*, not a root: seeding it
+                # would let a later re-push fold onto the alias and name a card that never
+                # existed for it.
                 continue
             note = _detail(link)
             author, branch = str(note.get("author") or ""), str(note.get("branch") or "")
@@ -3864,6 +4153,42 @@ class Sync:
                 continue
             fresh.append(pr)
         return fresh, repeats
+
+    def _note_folds(self, repeats: Sequence[Revision], carried: Sequence[PullRequest],
+                    report: Report, *, dry_run: bool = False) -> None:
+        """Record every proposal folded onto an earlier root, with the reason it has no card.
+
+        A re-push that a client published as a second kind-1618 is the same work as the root
+        it repeats, so it must not get a second card -- but it is still a proposal on the
+        relay. `ngit pr list` shows it open, `ngit merge <its id>` is a legal merge, and a
+        reader who only looks at the board's cards cannot tell it was ever seen. The row is
+        that answer: the state says `skipped: folded onto <root>`, the detail names the root
+        in full, and the task id is the root's card so the merge and close routes answer for
+        it. Idempotent: a later pass over the same fold updates the row it already wrote.
+        """
+        by_id = {pr.id: pr for pr in carried}
+        for revision in repeats:
+            report.prs["folded"] += 1
+            if dry_run:
+                continue
+            root = self.store.ngit_link(self.target.key, KIND_PR, revision.pr_id)
+            pr = by_id.get(revision.event_id)
+            detail = {
+                "folded_into": revision.pr_id,
+                "folded_at": int(revision.created_at),
+                "commit": revision.commit,
+                "author": npub_of(revision.author) if revision.author else "",
+                "branch": pr.branch if pr is not None else "",
+                "subject": pr.subject if pr is not None else "",
+                "nevent": pr.nevent if pr is not None else "",
+            }
+            self.store.ngit_link_save(
+                self.target.key, KIND_PR, revision.event_id,
+                state=f"{SKIPPED_PREFIX}folded onto {revision.pr_id[:8]}",
+                task_id=str((root or {}).get("task_id") or "") or None,
+                board=self.target.board, detail=detail)
+            log.info("ngit: PR %s folds onto %s; recorded with no card of its own",
+                     revision.event_id[:8], revision.pr_id[:8])
 
     def _revisions(self, feed: PrFeed, report: Report, *, dry_run: bool) -> None:
         """Reopen the PR's card for a new tip; a revision never creates a card.
@@ -3973,6 +4298,8 @@ class Sync:
         for link in self.store.ngit_links(self.target.key, KIND_PR):
             if str(link.get("state") or "") in ("merged", "closed"):
                 continue
+            if is_skipped(link):
+                continue  # an alias: the root's row carries the tip this walks
             note = _detail(link)
             if note.get("merge"):
                 continue                       # applied is final
@@ -4027,6 +4354,8 @@ class Sync:
         for link in self.store.ngit_links(self.target.key, KIND_PR):
             if str(link.get("state") or "") in ("merged", "closed"):
                 continue
+            if is_skipped(link):
+                continue  # an alias: a fix is parked against the root's card
             pr_id = str(link.get("source_id") or "")
             note = _detail(link)
             if note.get("merge"):
@@ -4490,6 +4819,8 @@ class Sync:
         closed = {stopped.pr_id: stopped for stopped in feed.closed}
         for link in self.store.ngit_links(self.target.key, KIND_PR):
             pr_id = str(link.get("source_id") or "")
+            if is_skipped(link):
+                continue  # an alias: the root's row installs the card's one guard
             note = _detail(link)
             nevent = str(note.get("nevent") or "")
             state = str(link.get("state") or "")
@@ -4583,6 +4914,11 @@ class Sync:
         for link in self.store.ngit_links(self.target.key, KIND_PR):
             pr_id = str(link.get("source_id") or "")
             detail = _detail(link)
+            if is_skipped(link):
+                # An alias has no review of its own: the verdict belongs to the root's
+                # card, and publishing it again here would put the same words on a second
+                # root every pass.
+                continue
             if (not pr_id or str(link.get("state") or "") in ("merged", "closed")
                     or detail.get("merge")):
                 # Applied is final: a verdict after the merge is somebody else's business,
@@ -4675,6 +5011,10 @@ class Sync:
         for link in self.store.ngit_links(self.target.key, KIND_PR):
             pr_id = str(link.get("source_id") or "")
             detail = _detail(link)
+            if is_skipped(link):
+                # A label is the root's review state; an alias has none of its own and the
+                # root's label is already published where a client reads it.
+                continue
             if str(link.get("state") or "") in ("merged", "closed", "held", "asked",
                                                 "declined"):
                 # A merge or a close leaves the label it was decided on; a PR held for an
@@ -5257,6 +5597,16 @@ def _detail(link: dict[str, Any]) -> dict[str, Any]:
     except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def is_skipped(link: Mapping[str, Any] | None) -> bool:
+    """Whether this row says the pass read the root and deliberately made no card of its own."""
+    return str((link or {}).get("state") or "").startswith(SKIPPED_PREFIX)
+
+
+def folded_into(link: Mapping[str, Any] | None) -> str:
+    """The root a short-lived proposal was folded onto, in full; "" when it is not a fold."""
+    return str(_detail(dict(link or {})).get("folded_into") or "")
 
 
 # `ngit pr checkout <root>` checks out `pr/<branch>-(<root event id, first 8 hex>)`; a push

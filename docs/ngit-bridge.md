@@ -339,7 +339,10 @@ same branch and a revision all land on that one card; none of them makes a secon
   announced twice, and the idempotency key means a re-poll cannot make a second task either.
   A re-push that a client published as a *second* 1618 is folded back onto the root (same
   author, same source branch) and read as a revision: the oldest proposal is the root, because
-  that is the event the PR opened with. **A PR's author is gated exactly as an issue's**: a
+  that is the event the PR opened with. The folded proposal still gets a **row of its own** —
+  `state = skipped: folded onto <root>`, `detail.folded_into` naming the root and the task id
+  the root's card — because it is still a proposal on the relay: `ngit pr list` shows it open
+  and `ngit merge` accepts it. **A PR's author is gated exactly as an issue's**: a
   trusted npub's PR -- or a repository maintainer's -- gets the `ready` review task; anyone
   else's is created `blocked` and the channel gets one question naming the PR and the command
   that answers it. A review task
@@ -530,6 +533,40 @@ same branch and a revision all land on that one card; none of them makes a secon
   own cursor (`ngit_cursors`, stream `prs_reconcile`) so a gap longer than the window is still
   covered, and it never moves `prs`. A relay that is slow or refuses the read costs the pass a
   report line (`sweep: …`), not its news.
+
+### Auditing: every open root has a row
+
+A pass only reads what arrived after its cursor, so a PR it passed over used to leave no
+evidence anywhere: a client showed it open, the board had no card, and the only signal was
+somebody noticing it by eye. `hng ngit audit` is that check as a command:
+
+```sh
+hng ngit audit --channel concord:<community-id>:<channel-id>   # one mapping
+hng ngit audit --all                                           # every mapped channel
+hng ngit audit --channel ... --json                            # one object, or a list for --all
+```
+
+It reads every proposal the relays will serve (`--since 0` by default) and the applied/closed
+statuses that make one not open, then asks `ngit_links` about each open root. Each root is
+printed with one of four marks:
+
+| mark | meaning |
+|---|---|
+| `linked` | a row the pass owns: a card, a queued notice, a held question |
+| `folded` | a `skipped: folded onto <root>` row: the same work as that root |
+| `skipped` | any other `skipped:` row, with its own reason |
+| `UNLINKED` | no row at all — the bug this exists to find |
+
+It is read-only and exits 1 when anything is `UNLINKED` (or a relay read failed), so it fits a
+cron line or a release check. A root whose row already says `merged`/`closed` is not open and is
+not listed, even where a relay has aged the status event out of its history.
+
+A skip is a record, not a lifecycle: `skipped: <reason>` in `ngit_links.state` says the pass
+read the proposal and deliberately made no card of its own, and `detail` carries the
+machine-readable form. Every walk that owns a *root's* card ignores these rows — guards,
+labels, verdicts, fixes, stale reviews — because the alias has no card, label or review of its
+own. The merge route is the exception: `ngit merge-check <folded id>` follows `folded_into` to
+the root's row, so merging the alias checks the card the work is actually sitting on.
 
 ## The verdict on the PR
 
@@ -819,10 +856,15 @@ In the gateway store (`store.py`):
 
 - `ngit_links` — `(repo, kind, source event id) -> task id, board, state, note`. States:
   `ready`, `held`, `asked`, `authorised`, `declined`, `deleted` for issues; `pending`,
-  `signalled`, `merged` for PRs. `pending` means the notice is not confirmed; `asked` is written
-  only once the question reached the channel.
-  A PR has **one row per root event id**, and its task id stays with that root for the life
-  of the PR — a revision updates the row rather than adding one. The `note` keeps the PR's
+  `signalled`, `merged`, `closed` for PRs. `pending` means the notice is not confirmed; `asked`
+  is written only once the question reached the channel. One prefix is a record rather than a
+  lifecycle: `skipped: <reason>` says the pass read this proposal and deliberately made no card
+  of its own — today `skipped: folded onto <root>` for a re-push published as a second 1618,
+  with `detail.folded_into` naming the root in full. A skipped row never advances, and every
+  walk that owns a root's card ignores it; `hng ngit audit` lists it as `folded` (or
+  `skipped`), never as `linked`.
+  A PR has **one row per proposal**: the root carries the card, and a folded re-push gets its
+  own row saying which root it repeats. The `note` keeps the PR's
   nevent, subject, author, branches, the tip an event last named (`tip`, `tip_at`) and the
   merge commit once a status event names one, so a later poll can act on news whose event it
   no longer carries.
@@ -852,6 +894,12 @@ Recovery:
   queueing the notice — is noticed on the next pass: the notice is made again from the link's own
   note (subject, author, branch, nevent) and the report says so. Without that, the cursor having
   moved past the PR would leave it stuck.
+- **A row still `pending` after a whole pass** is counted, once, in the pass output:
+  `stale: N link row(s) were already pending when this pass began and still are (oldest …)`.
+  Those rows were waiting when the pass started and are still waiting when it ends, so either
+  the card they promised was never made or their notice cannot be delivered; the same line
+  names how many have no queued notice at all. A pass that only counts what this tick queued
+  reports a stuck queue as a quiet one.
 - **A relay read fails**: PRs are reported as an error and issues still import; the queue is
   still drained, so a notice already decided on is not held back by the relay.
 - **A verdict is behind the cursor** — it arrived during downtime, or before the bridge applied

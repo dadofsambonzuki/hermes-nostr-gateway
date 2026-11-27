@@ -3009,6 +3009,12 @@ def pr_links(harness) -> list[dict]:
     return harness.store.ngit_links(ADDRESS, ngit.KIND_PR)
 
 
+def root_links(harness) -> list[dict]:
+    """The PR roots the bridge owns a card for; a fold's alias row is not one."""
+    return [row for row in pr_links(harness)
+            if not str(row["state"]).startswith(ngit.SKIPPED_PREFIX)]
+
+
 def revision_of(pr, tip: str, *, created_at: int = 2000, event: str = "1") -> ngit.Revision:
     return ngit.Revision(pr_id=pr.id, commit=tip, created_at=created_at,
                          event_id=event * 64)
@@ -3088,8 +3094,17 @@ def test_one_poll_carrying_a_proposal_and_its_republish_makes_one_card(harness):
 
     report = harness.sync()
 
-    assert len(harness.tasks()) == 1 and len(pr_links(harness)) == 1
+    assert len(harness.tasks()) == 1
+    links = {row["source_id"]: row for row in pr_links(harness)}
+    assert set(links) == {root.id, repeat.id}
+    assert links[root.id]["state"] == "signalled"
+    # The re-publish is a row, not silence: it says which root it is the same work as, and
+    # it carries that root's card.
+    assert links[repeat.id]["state"].startswith(ngit.SKIPPED_PREFIX)
+    assert json.loads(links[repeat.id]["detail"])["folded_into"] == root.id
+    assert links[repeat.id]["task_id"] == review_tasks(harness)[0]["id"]
     assert report.prs["tasks"] == 1 and report.prs["revisions"] == 1
+    assert report.prs["folded"] == 1
     task = review_tasks(harness)[0]
     assert task["idempotency_key"] == f"ngit:pr:{root.id}"
     assert "b" * 40 in harness.comments(task["id"])[-1]["body"]
@@ -3164,7 +3179,7 @@ def test_one_poll_carrying_both_roots_of_a_repush_makes_one_card(home, store):
     report = harness.sync()
 
     tasks = review_tasks(harness)
-    assert len(tasks) == 1 and len(pr_links(harness)) == 1
+    assert len(tasks) == 1 and len(root_links(harness)) == 1
     assert tasks[0]["idempotency_key"] == f"ngit:pr:{_NGIT_REPUSH[0]['id']}"
     assert report.prs["tasks"] == 1 and report.prs["revisions"] == 1
     # The second root is folded as a revision: its tip is on the one card, and the channel
@@ -3187,7 +3202,7 @@ def test_a_repush_published_as_a_second_root_reopens_the_one_card(harness):
         fetcher=lambda **kwargs: [_NGIT_REPUSH[1]]).events(0)
     report = harness.sync()
 
-    assert len(harness.tasks()) == 1 and len(pr_links(harness)) == 1
+    assert len(harness.tasks()) == 1 and len(root_links(harness)) == 1
     assert harness.task(task_id)["status"] == "ready"
     assert report.prs["reopened"] == 1 and report.prs["tasks"] == 0
     assert _NGIT_REPUSH_TIPS[1] in harness.comments(task_id)[-1]["body"]
@@ -3206,7 +3221,7 @@ def test_a_republished_proposal_reopens_the_one_card(harness):
     harness.prs_data = ([repeat], [])
     report = harness.sync()
 
-    assert len(harness.tasks()) == 1 and len(pr_links(harness)) == 1
+    assert len(harness.tasks()) == 1 and len(root_links(harness)) == 1
     assert harness.task(task_id)["status"] == "ready"
     assert report.prs["reopened"] == 1 and report.prs["tasks"] == 0
     assert "b" * 40 in harness.comments(task_id)[-1]["body"]
@@ -3246,6 +3261,88 @@ def test_a_republished_proposal_of_a_merged_pr_is_a_new_pr(harness):
 
     assert len(harness.tasks()) == 2 and len(pr_links(harness)) == 2
     assert report.prs["tasks"] == 1 and report.prs["revisions"] == 0
+
+
+#: The incident's two roots, as relay.day.ag/chat served them: one branch, two proposals,
+#: the second published four minutes after the first (t_b9179313). The shapes the card asked
+#: to rule out are all here -- three `a` tags (one per maintainer coordinate), three `p`
+#: tags, the client's 60-character `branch-name` cut, `merge-base` naming the first tip.
+FOLDED_ROOT_FIXTURE = Path(__file__).parent / "fixtures" / "ngit-folded-root.json"
+
+
+def folded_root_events() -> list[dict]:
+    return list(json.loads(FOLDED_ROOT_FIXTURE.read_text())["events"])
+
+
+def test_the_incident_root_is_an_ordinary_proposal():
+    """The event shape is not the reason it was skipped: it parses like any other root."""
+    events = folded_root_events()
+    feed = repush_feed(events[1:])
+
+    assert [pr.id for pr in feed.prs] == [events[1]["id"]]
+    pr = feed.prs[0]
+    assert pr.branch == "hermes-nostr-gateway/t_ffb19d6e-pool-stop-re-asking-a-relay-"
+    assert pr.commit == "a9be6a51191472b0ef50a61acfc019a2b9d692b6"
+    assert pr.subject == "pool: drop unused imports in the auth-close test"
+
+
+def test_the_incident_root_reaches_a_card_when_it_is_the_only_proposal(home, store):
+    """The old event shape makes a card: no `a`/`p` tag, branch or cut skips it."""
+    events = folded_root_events()
+    harness = Harness(home, store, trusted=(TRUSTED_HEX, events[1]["pubkey"]))
+    harness.prs_data = repush_feed(events[1:])
+
+    report = harness.sync()
+
+    task = review_tasks(harness)[0]
+    assert task["idempotency_key"] == f"ngit:pr:{events[1]['id']}"
+    assert task["status"] == "ready"
+    assert report.prs["tasks"] == 1
+    link = harness.store.ngit_link(ADDRESS, ngit.KIND_PR, events[1]["id"])
+    assert link["state"] == "signalled" and link["task_id"] == task["id"]
+
+
+def test_the_incident_repush_leaves_a_row_saying_which_root_it_repeats(home, store):
+    """121badc1 is the reproducer: a second proposal on one branch, now recorded as a fold."""
+    events = folded_root_events()
+    harness = Harness(home, store, trusted=(TRUSTED_HEX, events[0]["pubkey"]))
+    harness.prs_data = repush_feed(events[:1])
+    harness.sync()
+    task_id = review_tasks(harness)[0]["id"]
+    set_review_status(harness, task_id, "review")
+
+    harness.prs_data = repush_feed(events[1:])
+    report = harness.sync()
+
+    assert len(harness.tasks()) == 1 and len(root_links(harness)) == 1
+    links = {row["source_id"]: row for row in pr_links(harness)}
+    alias = links[events[1]["id"]]
+    assert alias["state"] == f"{ngit.SKIPPED_PREFIX}folded onto {events[0]['id'][:8]}"
+    assert json.loads(alias["detail"])["folded_into"] == events[0]["id"]
+    assert alias["task_id"] == task_id
+    assert report.prs["folded"] == 1
+    # The same work, at the newer tip: the one card is reopened for it, one message stands.
+    assert report.prs["reopened"] == 1 and report.prs["tasks"] == 0
+    assert harness.task(task_id)["status"] == "ready"
+    assert "a9be6a51191472b0ef50a61acfc019a2b9d692b6" in \
+        harness.comments(task_id)[-1]["body"]
+    assert len(harness.messages) == 1
+
+
+def test_a_fold_row_never_becomes_the_root_a_later_repush_folds_onto(harness):
+    """The alias is a record, not a root: a third proposal still folds onto the original."""
+    root = make_pr("aa", commit="a" * 40, branch="pr/widget", created_at=1000)
+    repeat = make_pr("ab", commit="b" * 40, branch="pr/widget", created_at=2000)
+    harness.prs_data = ([root, repeat], [])
+    harness.sync()
+
+    third = make_pr("ac", commit="c" * 40, branch="pr/widget", created_at=3000)
+    harness.prs_data = ([third], [])
+    harness.sync()
+
+    links = {row["source_id"]: row for row in pr_links(harness)}
+    assert json.loads(links[third.id]["detail"])["folded_into"] == root.id
+    assert len(review_tasks(harness)) == 1
 
 
 def test_a_revision_does_not_edit_a_card_that_is_still_running(harness):
@@ -5352,7 +5449,7 @@ def test_the_repush_fixture_carries_two_roots_of_one_published_branch():
 
 
 def test_the_two_roots_of_one_repush_make_one_card(harness):
-    """The incident's shape, folded: one root, one card, one link, one announcement."""
+    """The incident's shape, folded: one root link, one card, one announcement."""
     events = repush_events()
     harness.prs_data = repush_feed(events[:1])
     harness.sync()
@@ -5364,7 +5461,7 @@ def test_the_two_roots_of_one_repush_make_one_card(harness):
 
     tasks = review_tasks(harness)
     assert len(tasks) == 1 and tasks[0]["id"] == task_id
-    assert len(pr_links(harness)) == 1
+    assert len(root_links(harness)) == 1
     # The oldest proposal is the root: the card keeps the id it was made with.
     assert tasks[0]["idempotency_key"] == f"ngit:pr:{events[0]['id']}"
     # The second root is the same work: the card reopens with its tip, and no second card,
@@ -5418,7 +5515,7 @@ def test_a_repush_from_the_checked_out_branch_makes_one_card(harness):
 
     tasks = review_tasks(harness)
     assert len(tasks) == 1 and tasks[0]["id"] == task_id
-    assert len(pr_links(harness)) == 1
+    assert len(root_links(harness)) == 1
     assert report.prs["reopened"] == 1 and report.prs["tasks"] == 0
     assert harness.task(task_id)["status"] == "ready"
 
@@ -5430,7 +5527,7 @@ def test_one_poll_carrying_both_checked_out_names_still_makes_one_card(harness):
     report = harness.sync()
 
     tasks = review_tasks(harness)
-    assert len(tasks) == 1 and len(pr_links(harness)) == 1
+    assert len(tasks) == 1 and len(root_links(harness)) == 1
     assert tasks[0]["idempotency_key"] == f"ngit:pr:{events[0]['id']}"
     assert report.prs["tasks"] == 1 and report.prs["revisions"] == 1
     assert len(harness.messages) == 1
@@ -5826,3 +5923,151 @@ def test_a_pass_with_no_maintainer_key_says_what_to_run(harness):
 
     assert report.issues["published"] == 0
     assert any("hng ngit resolved" in note for note in report.notes)
+
+
+# -- a row for every proposal, and a count for a link nothing advances -------------
+
+
+class _Busy:
+    """A notifier that cannot reach the daemon: the notice stays queued, as it would."""
+
+    def __call__(self, who, text, key=""):
+        raise ngit.NotifyBusy("daemon busy")
+
+
+def test_a_notice_this_pass_queued_is_not_stale(home, store):
+    """`pending` is normal within the pass that queued it; only surviving a pass is news."""
+    harness = Harness(home, store, notifier=_Busy())
+    pr = make_pr("aa", commit="a" * 40)
+    harness.prs_data = ([pr], [])
+
+    report = harness.sync()
+
+    assert report.prs["pending"] == 1
+    assert report.prs["stale_pending"] == 0
+    assert not any(line.startswith("stale:") for line in report.lines())
+
+
+def test_a_row_pending_across_a_pass_is_counted_once(home, store):
+    """The backfill's leftovers: seen, queued, and still waiting a pass later."""
+    harness = Harness(home, store, notifier=_Busy())
+    pr = make_pr("aa", commit="a" * 40)
+    harness.store.ngit_link_save(ADDRESS, ngit.KIND_PR, pr.id, state="pending",
+                                 task_id="t_example",
+                                 detail={"author": pr.author, "branch": pr.branch,
+                                         "subject": pr.subject, "commit": pr.commit,
+                                         "nevent": pr.nevent})
+    harness.store.ngit_notice_put(ADDRESS, ngit.KIND_PR, pr.id, "ready",
+                                  conversation=harness.target.conversation, text="a PR")
+
+    report = harness.sync()
+
+    assert report.prs["stale_pending"] == 1
+    assert report.prs["stale_orphaned"] == 0
+    stale = [line for line in report.lines() if line.startswith("stale:")]
+    assert len(stale) == 1 and "1 link row(s)" in stale[0]
+
+
+def test_a_pending_row_with_no_notice_is_named_in_the_count(home, store):
+    """`pending` with nothing in the queue is the row nothing will ever advance."""
+    harness = Harness(home, store, notifier=_Busy())
+    pr = make_pr("aa", commit="a" * 40)
+    harness.store.ngit_link_save(ADDRESS, ngit.KIND_PR, pr.id, state="pending")
+
+    report = harness.sync()
+
+    assert report.prs["stale_pending"] == 1
+    assert report.prs["stale_orphaned"] == 1
+
+
+def test_audit_marks_every_open_root_linked_or_unlinked(harness):
+    """The command that would have caught the incident in seconds."""
+    linked = make_pr("aa", commit="a" * 40, branch="pr/one", created_at=1000)
+    missing = make_pr("ab", commit="b" * 40, branch="pr/two", created_at=2000)
+    harness.store.ngit_link_save(ADDRESS, ngit.KIND_PR, linked.id, state="signalled",
+                                 task_id="t_card",
+                                 detail={"author": linked.author, "branch": linked.branch})
+
+    report = ngit.audit(harness.store, lambda since: ngit.PrFeed(prs=[linked, missing]),
+                        ADDRESS, channel=harness.target.conversation, address=ADDRESS)
+
+    marks = {entry.pr_id: entry.verdict for entry in report.entries}
+    assert marks == {linked.id: ngit.AUDIT_LINKED, missing.id: ngit.AUDIT_UNLINKED}
+    assert report.linked == 1 and report.unlinked == 1
+    assert "no link row" in next(
+        entry.why for entry in report.entries if entry.pr_id == missing.id)
+    assert any(line.startswith("  UNLINKED") for line in report.lines())
+
+
+def test_audit_explains_an_unlinked_root_that_folds_onto_a_linked_one(harness):
+    """An unlinked re-push is still the bug, and the audit names the root it repeats."""
+    root = make_pr("aa", commit="a" * 40, branch="pr/widget", created_at=1000)
+    repeat = make_pr("ab", commit="b" * 40, branch="pr/widget", created_at=2000)
+    harness.store.ngit_link_save(ADDRESS, ngit.KIND_PR, root.id, state="signalled",
+                                 detail={"author": root.author, "branch": root.branch})
+
+    report = ngit.audit(harness.store, lambda since: ngit.PrFeed(prs=[root, repeat]),
+                        ADDRESS)
+
+    mark = next(entry for entry in report.entries if entry.pr_id == repeat.id)
+    assert mark.verdict == ngit.AUDIT_UNLINKED
+    assert f"folds onto {root.id[:8]}" in mark.why
+
+
+def test_audit_marks_a_folded_root_and_names_its_root(home, store):
+    """After the pass, the same root is accounted for: a row saying which root it repeats."""
+    root = make_pr("aa", commit="a" * 40, branch="pr/widget", created_at=1000)
+    repeat = make_pr("ab", commit="b" * 40, branch="pr/widget", created_at=2000)
+    harness = Harness(home, store)
+    harness.prs_data = ([root, repeat], [])
+    harness.sync()
+
+    report = ngit.audit(harness.store, lambda since: ngit.PrFeed(prs=[root, repeat]),
+                        ADDRESS, channel=harness.target.conversation, address=ADDRESS)
+
+    marks = {entry.pr_id: entry for entry in report.entries}
+    assert marks[root.id].verdict == ngit.AUDIT_LINKED
+    assert marks[repeat.id].verdict == ngit.AUDIT_FOLDED
+    assert root.id[:8] in marks[repeat.id].why
+    assert report.unlinked == 0
+
+
+def test_audit_of_the_incident_feed_accounts_for_the_second_root(home, store):
+    """The reproducer, end to end: the second root is a fold, not a hole."""
+    events = folded_root_events()
+    harness = Harness(home, store, trusted=(TRUSTED_HEX, events[0]["pubkey"]))
+    harness.prs_data = repush_feed(events[:1])
+    harness.sync()
+    harness.prs_data = repush_feed(events[1:])
+    harness.sync()
+
+    feed = ngit.PrFeed(prs=[ngit.pull_request_from_event(event) for event in events])
+    report = ngit.audit(harness.store, lambda since: feed, ADDRESS,
+                        channel=harness.target.conversation, address=ADDRESS)
+
+    marks = {entry.pr_id: entry for entry in report.entries}
+    assert marks[events[1]["id"]].verdict == ngit.AUDIT_FOLDED
+    assert events[0]["id"][:8] in marks[events[1]["id"]].why
+    assert report.unlinked == 0
+
+
+def test_audit_leaves_a_merged_root_out_of_the_open_set(harness):
+    """A root a maintainer's applied status names is not open, so it is not audited."""
+    pr = make_pr("aa", commit="a" * 40)
+    merge = ngit.Merge(pr_id=pr.id, commit="b" * 40, created_at=1500)
+
+    report = ngit.audit(harness.store,
+                        lambda since: ngit.PrFeed(prs=[pr], merges=[merge]), ADDRESS)
+
+    assert report.entries == []
+
+
+def test_audit_trusts_a_merged_row_when_the_relay_has_aged_the_status_out(harness):
+    """A finished PR must not read as open again because a relay dropped the status event."""
+    pr = make_pr("aa", commit="a" * 40)
+    harness.store.ngit_link_save(ADDRESS, ngit.KIND_PR, pr.id, state="merged",
+                                 task_id="t_card")
+
+    report = ngit.audit(harness.store, lambda since: ngit.PrFeed(prs=[pr]), ADDRESS)
+
+    assert report.entries == []

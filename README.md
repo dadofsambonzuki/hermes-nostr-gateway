@@ -186,6 +186,12 @@ the bridge applied verdicts to cards — is read again by `hng ngit reconcile --
 `changes-requested` queues the fix card its verdict asks for. `--dry-run` names every card and the
 transition first, and a second run moves nothing.
 
+A re-push published as a second proposal is folded onto the PR's one root and read as a
+revision, and it leaves a row saying so (`skipped: folded onto <root>`); `hng ngit audit
+--channel <conversation>` lists every open PR root on the relays as `linked`, `folded`,
+`skipped` or `UNLINKED`, and exits 1 on the last — the check that turned "wrong by eye" into a
+command.
+
 A changes-requested verdict opens a **fix card** for the implementer — the reviewer's findings
 verbatim, the PR, the tip the verdict covered and the push recipe — keyed on the verdict event, so
 a second round of findings is a second card and a re-read of one verdict opens none. The PR's
