@@ -7,6 +7,28 @@ scope, gates and PR. A decision earned by a blocked card lands here once it is m
 Each entry says what was decided and *why*, because the reason is the part that stops the same
 argument coming back.
 
+## A message nothing will deliver is settled, not queued
+
+Two rows can sit undelivered with no path to them. A message that arrived while no adapter was
+taking messages ages out of the replay window (`replay.max_age_minutes`, or the store's replay
+floor) and is never offered again; and a policy refusal written as `reach: drop` is never offered
+at all, because a refusal is not a delivery. Both used to stay `pending` for ever: `hng status`
+read one way and said 0, `hng health` read the other and reported `3 message(s) pending for 10d`
+about rows no code path could drain.
+
+The daemon's five-minute housekeeping pass now settles the first kind with `settled_reason:
+stale`: `delivered_at` is stamped, the text stays in `history`, and it is not a `drop` because
+policy accepted the message. `health` reports the count separately — `N message(s) abandoned
+undelivered: past the replay window` — because moving a lost message out of `pending` must not
+make the loss invisible. The second kind is a refusal and counts as `blocked`, using the same
+predicate `drops` and `stats` already used. A row is settled exactly once: the update only touches
+undelivered rows, so a second pass cannot move the timestamp.
+
+Why: the pending count is a promise that something is queued. A row outside the window is not
+queued — nothing will offer it, on this subscribe or any later one — and a refusal was never
+queued at all. The outbound queue made the same call for expired wraps: say what happened to the
+message, and if no message went anywhere, say that.
+
 ## White Noise relays are Marmot-only
 
 `relay.eu.whitenoise.chat` and `relay.us.whitenoise.chat` carry the White Noise plane through

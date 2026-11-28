@@ -159,7 +159,10 @@ feeds:
 # Replay on subscribe is for "crashed mid-delivery", not history: a reconnect or an
 # adapter restart. The window is minutes and nothing older than the store's replay
 # floor is offered (stamped when the store is created, or by `hng replay-skip` when an
-# adapter handover means the backlog was already answered).
+# adapter handover means the backlog was already answered). A row that misses that window
+# is settled `stale` by the daemon's retry pass: it stops counting as pending, keeps its
+# text in `history`, is never offered by a later `subscribe`, and is reported by
+# `hng health` as an abandoned message rather than a queue that cannot drain.
 #
 # A reconnect also *shapes* its batch, so six messages sent into a dead stream cost one
 # agent turn rather than six: only the newest deliverable message per conversation is a

@@ -264,6 +264,69 @@ def test_replay_window_is_minutes_not_days(tmp_path):
             "hours", "recent"]
 
 
+def test_a_row_past_the_replay_window_is_settled_stale_exactly_once(tmp_path):
+    """The queue must not count, for ever, a row nothing will ever offer again."""
+    import time
+
+    from hermes_nostr_gateway.store import Store
+
+    with Store(tmp_path / "stale.db") as s:
+        s.set_replay_floor(0)  # no handover to honour: these rows are ours
+        now = int(time.time())
+        _immediate(s, "aged", content="nobody took this", received_at=now - 3 * 3600)
+        _immediate(s, "fresh", received_at=now - 60)
+
+        # The replay already says no; the pending count is what lies.
+        assert [r["id"] for r in s.pending_immediate()] == ["fresh"]
+        assert [r["id"] for r in s.replay_batch(now=now)] == ["fresh"]
+        assert s.plane_report()[0]["pending"] == 2
+
+        assert s.settle_stale_pending(120, now=now) == 1
+
+        aged = s.rumor("aged")
+        assert aged is not None
+        assert aged["delivered_at"] == now
+        assert aged["settled_reason"] == "stale", (
+            "settled without a turn, not refused: the row was accepted, then lost"
+        )
+        assert aged["content"] == "nobody took this", "history keeps the text"
+        assert s.rumor("fresh")["delivered_at"] is None, "a row inside the window is untouched"
+        report = s.plane_report()[0]
+        assert report["pending"] == 1 and report["stale"] == 1
+        assert report["oldest_pending_at"] is not None, "the fresh row is still the backlog"
+
+        # Settled exactly once: a second pass changes nothing, the timestamp included.
+        assert s.settle_stale_pending(120, now=now + 60) == 0
+        assert s.rumor("aged")["delivered_at"] == now
+        assert s.rumor("aged")["settled_reason"] == "stale"
+
+        # Never a turn on a later subscribe, even with a window wide enough to cover it,
+        # and never a refusal: `drops` lists policy decisions, not a lost delivery.
+        assert [r["id"] for r in s.replay_batch(now=now)] == ["fresh"]
+        assert [r["id"] for r in s.replay_batch(max_age_minutes=10_000, now=now)] == ["fresh"]
+        assert s.drops(now=now)["total"] == 0
+
+
+def test_a_row_below_the_replay_floor_is_settled_stale_not_left_pending(tmp_path):
+    """An imported row the replay will never offer is abandoned, not queued."""
+    import time
+
+    from hermes_nostr_gateway.store import Store
+
+    with Store(tmp_path / "floor-stale.db") as s:
+        now = int(time.time())
+        _immediate(s, "inherited", received_at=now - 3600)
+        assert s.replay_floor() > now - 3600
+        # A window wide enough to cover it still does not: the floor is the other bound.
+        assert [r["id"] for r in s.pending_immediate(max_age_minutes=10_000)] == []
+        assert s.plane_report()[0]["pending"] == 1
+
+        assert s.settle_stale_pending(10_000) == 1
+        inherited = s.rumor("inherited")
+        assert inherited is not None and inherited["settled_reason"] == "stale"
+        assert s.plane_report()[0]["pending"] == 0
+
+
 def test_new_store_floor_stops_inherited_rows_being_replayed(tmp_path):
     """An import or handover must not re-offer messages the previous adapter answered."""
     import time

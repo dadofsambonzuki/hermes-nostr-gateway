@@ -366,5 +366,34 @@ def test_replay_config_is_read_at_construction(tmp_path, monkeypatch):
         gateway.store.close()
 
 
+async def test_the_retry_pass_settles_a_row_past_the_replay_window_once(tmp_path, monkeypatch):
+    """The five-minute housekeeping pass settles it; `subscribe` only ever omits it."""
+    monkeypatch.setattr(Gateway, "_load_follows", lambda self: ())
+    gateway = _gateway(tmp_path)
+    try:
+        now = int(time.time())
+        _add(gateway.store, "aged", received_at=now - 3 * 3600)
+        _add(gateway.store, "fresh", received_at=now - 60)
+
+        # Before the pass: the replay already refuses to offer it, and `health` would
+        # still count it as queued.
+        assert [frame["id"] for frame in gateway.replay_pending()] == ["fresh"]
+        assert gateway.store.plane_report()[0]["pending"] == 2
+
+        await gateway.retry_failed()
+        aged = gateway.store.rumor("aged")
+        assert aged is not None and aged["settled_reason"] == "stale"
+        settled_at = aged["delivered_at"]
+        assert gateway.store.plane_report()[0]["pending"] == 1
+
+        # Exactly once: a second pass leaves the first settlement's stamp alone.
+        await gateway.retry_failed()
+        again = gateway.store.rumor("aged")
+        assert again is not None and again["delivered_at"] == settled_at
+        assert [frame["id"] for frame in gateway.replay_pending()] == ["fresh"]
+    finally:
+        gateway.store.close()
+
+
 def test_shaping_an_empty_batch_is_a_no_op():
     assert shape_replay([]) == []

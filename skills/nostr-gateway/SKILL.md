@@ -87,14 +87,17 @@ Every refusal is a word, and the word decides what to do.
   `final`: the row stays pending and the frame is re-offered, so fix the `routing`/`profiles`
   config and the stored message is delivered without anyone re-sending it.
 - **refused vs dropped**: a *refused* message is `reach: drop` or carries a
-  `blocked_reason`; it is what `hng drops` lists. *Dropped* with `digest_quota` means the
-  digest quota cut it, not a rule. Both are final; a message never becomes deliverable by
-  waiting.
-- **pending vs delivered**: `pending` is a stored inbound row no adapter has taken yet
+  `blocked_reason`; it is what `hng drops` lists and what `health` counts as `blocked`, never
+  as pending. *Dropped* with `digest_quota` means the digest quota cut it, not a rule. Both
+  are final; a message never becomes deliverable by waiting.
+- **pending vs delivered**: `pending` is a stored inbound row a delivery path may still take
   (replay will deliver it) and, in the bridge, a PR notice that is queued but not yet
   confirmed. `sent`/`signalled` mean the daemon took it. A reconnect replay is shaped: only
   the newest message per plane and conversation is a turn, and older ones are acked as
   context (`settled_reason: superseded`) — they stay in `history` and are *not* `drops`. A
+  row that ages out of the replay window before any adapter takes it is settled
+  `settled_reason: stale` by the daemon's retry pass: it stops being pending, stays in
+  `history`, and `health` reports it as `N message(s) abandoned undelivered`. A
   pass exits 0 when every notice is delivered *or queued*; only `failed` and `errors` are
   delivery failures.
 - **waiting vs ready**: an issue becomes a card only when a trusted npub
