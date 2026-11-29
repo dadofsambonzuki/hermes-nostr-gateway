@@ -404,10 +404,12 @@ defaults:
 #                                # mode 0600, never in this file
 #   verdicts: true               # read a verdict and finish a card by one, and publish the
 #                                # review card's verdict on the PR as a kind-1111 comment
-#                                # signed by the review role; false turns both off
-#   labels: true                 # publish each PR's review state (review-required,
-#                                # changes-requested, approved) as one NIP-34 label on the
-#                                # PR; false publishes no extra events
+#                                # and a kind-1985 label, both signed by the review role;
+#                                # false turns both off
+#   labels: true                 # publish the queue's words (review-required, stale) as one
+#                                # NIP-34 label on the PR; the verdict words (changes-requested,
+#                                # approved) are published by the review role with the verdict.
+#                                # false publishes no label events at all
 #   ready_label: ready           # an issue is queued only when a trusted npub labels it "ready"
 #   mentions: true               # an @mention in an issue/PR comment becomes a reply task
 #   mention_assignee: default    # profile a mention reply task is dispatched to

@@ -20,11 +20,12 @@ OTHER = "wss://other.example"
 
 # -- the vocabulary ------------------------------------------------------------
 
-def test_the_vocabulary_is_three_words_in_one_namespace():
-    assert labels.LABELS == ("review-required", "changes-requested", "approved")
+def test_the_vocabulary_is_four_words_in_one_namespace():
+    assert labels.LABELS == ("review-required", "stale", "changes-requested", "approved")
+    assert labels.QUEUE_LABELS == ("review-required", "stale")
+    assert labels.VERDICT_LABELS == ("approved", "changes-requested")
     assert labels.NAMESPACE == "#t"
     assert not hasattr(labels, "IN_REVIEW")
-    assert not hasattr(labels, "STALE")
 
 
 def test_a_label_event_names_the_pr_and_its_repository():
@@ -85,8 +86,10 @@ def test_a_verdict_replaces_the_previous_one_never_adds_to_it():
 
 
 def test_a_revision_after_a_verdict_needs_review_again():
+    # An approval that no longer covers the head is `stale`; a changes request that a new
+    # revision answers is simply back in the queue.
     assert labels.review_labels(verdict=verdict(labels.APPROVED, tip="old"),
-                                tip="new") == (labels.REVIEW_REQUIRED,)
+                                tip="new") == (labels.STALE,)
     assert labels.review_labels(verdict=verdict(labels.CHANGES_REQUESTED, tip="old"),
                                 tip="new") == (labels.REVIEW_REQUIRED,)
 
@@ -99,6 +102,8 @@ def test_a_verdict_with_no_known_tip_is_not_made_stale_by_one():
 def test_a_verdict_older_than_the_tip_event_does_not_cover_it():
     """First sight of both, and the tip event is newer: the reviewer read the earlier one."""
     assert labels.review_labels(verdict=verdict(labels.APPROVED, created_at=1000),
+                                tip="new", tip_at=2000) == (labels.STALE,)
+    assert labels.review_labels(verdict=verdict(labels.CHANGES_REQUESTED, created_at=1000),
                                 tip="new", tip_at=2000) == (labels.REVIEW_REQUIRED,)
 
 

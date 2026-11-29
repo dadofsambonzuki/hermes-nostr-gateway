@@ -1546,7 +1546,8 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
                 # from: a verdict published anywhere else is not on the PR.
                 review_secret, why = review_secret_from(cfg, ngit_cfg)
                 if review_secret:
-                    verdicts = verdicts_mod.VerdictPublisher(relays, secret=review_secret)
+                    verdicts = verdicts_mod.VerdictPublisher(
+                        relays, secret=review_secret, publish_labels=ngit_cfg.labels)
                 elif why:
                     note = "; ".join(filter(None, [note, f"verdicts: {why}"]))
     # One reader serves four jobs -- PR labels, a reconcile's verdict, issue labels and
@@ -1558,9 +1559,10 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
         state = bridge.RelayLabels(relays, target.address, secret=secret_from(cfg),
                                    reviewers=reviewers)
         if ngit_cfg.labels:
-            # One reader, one writer, the same relay set: the pass reads the verdict
-            # and the live labels from where it publishes them, so a retraction and
-            # the state it corrects cannot come from different views of the repo.
+            # One reader, one publisher for the *queue* words, the same relay set: the pass
+            # reads the verdict and the live labels from where it publishes them, so a
+            # retraction and the state it corrects cannot come from different views. The
+            # verdict words are signed by the review publisher above, with the review key.
             labeler = labels.LabelPublisher(relays, secret=secret_from(cfg))
     if ngit_cfg.ready_label and state is None:
         note = "; ".join(filter(None, [note,

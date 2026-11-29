@@ -1,16 +1,24 @@
 """A pull request's review state, published as a NIP-34 label on the PR itself.
 
-Three words, one namespace, one writer:
+Four words, one namespace, two writers:
 
-    review-required    no verdict yet, or a tip newer than the last verdict
-    changes-requested  the newest verdict asks for changes
-    approved           the newest verdict approves it
+    review-required    no verdict yet; the queue is waiting for a review
+    stale              a verdict exists, but it does not cover the tip the PR carries
+    changes-requested  the newest verdict asks for changes          (the reviewer's word)
+    approved           the newest verdict approves the tip           (the reviewer's word)
 
-`#in-review` is gone on purpose. An open PR with a review card already *is* in review, and
-a second word for "a reviewer is looking at it" says nothing a reader cannot see on the
-board. `#stale` is gone with it: a tip newer than the last verdict means `review-required`,
-which is the same fact in the one word a reader has to look at -- and two labels for one
-PR is how the column accumulated a history nobody could read.
+The split is by *who is speaking*. `approved` and `changes-requested` are statements about
+the code, and the reviewer signs them -- the same key that signs the verdict comment, in
+the same act, so a reader of `ngit pr list` knows who approved. `review-required` and
+`stale` are statements about the queue, and the bridge signs them with the gateway's own
+key. Neither writer signs the other's words: the bridge may read a verdict label, report
+that it disagrees with the newest verdict, and retract only labels its own key published.
+
+`stale` is not `review-required`: the first says an approval was given and no longer covers
+the head, the second says nobody has approved anything yet. They used to be one word; the
+split arrived with the second writer, because the reviewer's old `approved` label cannot be
+retracted by a different key, and `approved` beside `stale` is a legible history while
+`approved` beside `review-required` is an argument.
 
 The verdict is read from the **PR root**, not from the board. A reviewer publishes its
 verdict as a NIP-22 kind-1111 comment on the PR (root `E` = the PR id), and the newest one
@@ -36,16 +44,16 @@ each one decides how the bridge must publish:
   re-read a retracted label until that cache is refreshed, so an operator who has been
   running `ngit pr list` all along may see the previous label until it is. That is the
   reader's cache, not a second source of truth here: the label events on the relays are the
-  state, and this module publishes exactly one live label per PR.
+  state, and each writer publishes exactly one live label per PR.
 
-A label this bridge did not write is corrected the same way it writes its own: the pass
-reads the live label events off the relays, publishes the one that belongs there and
-retracts every other one -- including `in-review` and `stale` left by an earlier writer,
-and including a second event carrying the *same* value. A duplicate publish (two passes
-racing, or a pass that did not read the first event) leaves a pair that says one thing
-twice; selecting the leftovers by value alone cannot see it. So the survivor is chosen
-first, and everything else live is retracted. That is what makes the pass the only writer:
-no cleanup follows it by hand.
+A label is retracted only by the key that published it: NIP-09 deletion is effective for its
+own events, and a reader that honoured a deletion by another key could erase a signature it
+never had. So each writer reconciles its own live events and leaves the other's alone. A
+duplicate publish (two passes racing, or a pass that did not read the first event) leaves a
+pair that says one thing twice; selecting the leftovers by value alone cannot see it. So the
+survivor is chosen first, and everything else the same key published is retracted. A label
+another key published is neither the survivor nor a leftover -- it is a second signature, and
+it stays.
 """
 
 from __future__ import annotations
@@ -72,19 +80,33 @@ KIND_COMMENT = 1111
 NAMESPACE = "#t"
 
 REVIEW_REQUIRED = "review-required"
+STALE = "stale"
 APPROVED = "approved"
 CHANGES_REQUESTED = "changes-requested"
 
-#: The vocabulary, and the whole of it. One label per PR, never two.
-LABELS = (REVIEW_REQUIRED, CHANGES_REQUESTED, APPROVED)
+#: The vocabulary, and the whole of it. One label per writer per PR, never two.
+LABELS = (REVIEW_REQUIRED, STALE, CHANGES_REQUESTED, APPROVED)
+
+#: The labels a reviewer owns: a verdict, signed by the same key as the verdict comment.
+VERDICT_LABELS = (APPROVED, CHANGES_REQUESTED)
+
+#: The labels the bridge owns: the queue's state, signed by the gateway's key.
+QUEUE_LABELS = (REVIEW_REQUIRED, STALE)
 
 #: One line of content per label: NIP-32 allows the label event to say why, and a reader who
 #: sees the event without the CLI (a relay dump, another client) should not have to guess.
 CONTENT = {
     REVIEW_REQUIRED: "This pull request needs a review of its current tip before it can be merged.",
+    STALE: ("An approval was given for an earlier revision. The tip has moved since, so the "
+            "approval no longer covers what is on the branch; it needs a review again."),
     CHANGES_REQUESTED: "A review asked for changes; see the review comments on this proposal.",
     APPROVED: "A review approved this revision; merging is the maintainer's decision.",
 }
+
+#: The line a reviewer's label uses to name the revision it covers, written into the label's
+#: content. A label is attached to the PR as it stands, but an approval is a statement about
+#: a commit: recording it on the label makes the public artefact checkable on its own.
+TIP_LINE = "Tip:"
 
 #: A verdict line: `Verdict: approved`, `## Verdict: changes needed`, `**VERDICT:** ...`.
 _VERDICT_LINE = re.compile(
@@ -130,8 +152,13 @@ class Label:
     created_at: int = 0
     relay: str = ""
     #: Who published it. The bridge's issue gate needs this: a label is only an authorisation
-    #: when a trusted npub wrote it, and the value alone cannot say that.
+    #: when a trusted npub wrote it, and the value alone cannot say that. The label pass and
+    #: the merge guard need it for the same reason: a verdict is its signer's, and a writer
+    #: may only retract its own events.
     author: str = ""
+    #: The event's own words. A reviewer's label names the tip it covers here, so the public
+    #: artefact is checkable without the comment that accompanied it.
+    content: str = ""
 
 
 @dataclass(frozen=True)
@@ -175,16 +202,24 @@ Labeler = Callable[[str, str, Sequence[str], Sequence[str]], LabelResult]
 # -- the events ---------------------------------------------------------------
 
 def label_event(*, pr_id: str, address: str, label: str,
-                created_at: Optional[int] = None) -> dict[str, Any]:
+                created_at: Optional[int] = None, tip: str = "") -> dict[str, Any]:
     """One unsigned kind-1985 naming the PR and its repository.
 
     The `a` tag is what a repository reader filters on; the `e` tag is the PR itself. Both
     are written because NIP-32's target tags are optional individually and a client may
     follow either one.
+
+    `tip` is written into the content for a reviewer's verdict label: an approval is about
+    a revision, and the label is the artefact most readers see. The bridge's queue labels
+    say nothing about a commit and leave it empty.
     """
+    content = CONTENT.get(label, "")
+    tip = str(tip or "").strip().lower()
+    if tip:
+        content = f"{content}\n\n{TIP_LINE} {tip}"
     return {
         "kind": KIND_LABEL,
-        "content": CONTENT.get(label, ""),
+        "content": content,
         "created_at": int(created_at if created_at is not None else time.time()),
         "tags": [
             ["L", NAMESPACE],
@@ -231,7 +266,8 @@ def live_label(event: Mapping[str, Any]) -> Optional[Label]:
     return Label(value=value, event_id=str(event.get("id") or ""),
                  created_at=int(event.get("created_at") or 0),
                  relay=str(event.get("relay") or ""),
-                 author=str(event.get("pubkey") or ""))
+                 author=str(event.get("pubkey") or ""),
+                 content=str(event.get("content") or ""))
 
 
 # -- the state ----------------------------------------------------------------
@@ -250,6 +286,10 @@ def review_labels(*, verdict: Optional[VerdictAnchor] = None, review_card: bool 
     The tip a verdict covered is known from the anchor, and when this pass is the first to
     see an old verdict next to a newer tip event, the times say the same thing.
 
+    A superseded **approval** reads `stale`: the PR was approved, and that approval no
+    longer covers what the branch carries. A superseded changes request, or a PR nobody has
+    reviewed, reads `review-required`: there was never an approval to be stale.
+
     `()` is a *decided* state, not an absence: there is no verdict and no review card, so
     the PR carries no label at all and any label left on it is retracted.
     """
@@ -261,11 +301,11 @@ def review_labels(*, verdict: Optional[VerdictAnchor] = None, review_card: bool 
             # The tip is the one that was reviewed, whatever else has been published since.
             return (verdict.label,)
         if reviewed and tip and reviewed != tip:
-            return (REVIEW_REQUIRED,)
+            return (STALE,) if verdict.label == APPROVED else (REVIEW_REQUIRED,)
         if tip_at and verdict.created_at and verdict.created_at < tip_at:
             # This pass saw the verdict and the newer tip for the first time: the reviewer
             # read an earlier commit, so the verdict does not cover the one on the PR now.
-            return (REVIEW_REQUIRED,)
+            return (STALE,) if verdict.label == APPROVED else (REVIEW_REQUIRED,)
         return (verdict.label,)
     if review_card:
         # A first label for a card nobody has reviewed yet. Once a label is there and the
@@ -463,22 +503,63 @@ def verdict_history(events: Iterable[Mapping[str, Any]],
                         reverse=True))
 
 
+def newest_label(labels: Iterable[Label],
+                 authors: Optional[Sequence[str]] = None) -> Optional[Verdict]:
+    """The newest verdict a PR's labels state, or None when none of them is a verdict.
+
+    Only `approved` and `changes-requested` are verdicts. `review-required` and `stale` are
+    the queue's words, signed by the bridge, and a queue label is not a statement about the
+    code -- it neither approves nor refuses. It is `newest_verdict`'s counterpart, and it
+    returns the same `Verdict` shape so the merge guard can compare a label with a comment
+    without learning a second vocabulary.
+
+    `authors` is the reviewer allowlist. `None` means "this is a pure read" and filters
+    nothing; the caller checks the signer. An empty sequence means no label counts -- never
+    "anyone who labelled the PR".
+    """
+    allowed = (None if authors is None
+               else {_author_hex(value) for value in authors if str(value or "").strip()})
+    found: list[Verdict] = []
+    for label in labels or ():
+        if not isinstance(label, Label) or label.value not in VERDICT_LABELS:
+            continue
+        if not label.event_id:
+            continue
+        if allowed is not None and (not allowed or _author_hex(label.author) not in allowed):
+            continue
+        found.append(Verdict(label=label.value, event_id=label.event_id,
+                             created_at=label.created_at, relay=label.relay,
+                             body=label.content, author=_author_hex(label.author)))
+    if not found:
+        return None
+    return max(found, key=lambda verdict: (verdict.created_at, verdict.event_id))
+
+
 def reconcile_labels(labels: Iterable[Label], desired: Sequence[str],
-                     recorded: Sequence[str] = ()) -> tuple[Optional[Label], list[Label]]:
+                     recorded: Sequence[str] = (), *, author: str = ""
+                     ) -> tuple[Optional[Label], list[Label]]:
     """The live event that *is* the label, and the ones that have to go.
 
-    `desired` is the one value the PR should carry -- empty for "no label at all" -- and
-    `recorded` the event ids the link row says it published last. Selecting the leftovers
-    by value alone cannot see a second live event carrying the desired value (two passes
-    racing, or one that did not read the other's publish), so the survivor is chosen first:
-    the row's own event when the relays still serve it, otherwise the newest live event
-    carrying the desired value. Every other live event is retracted, whatever it says.
+    `desired` is the one value the writer should have on the PR -- empty for "no label at
+    all" -- and `recorded` the event ids the link row says it published last. Selecting the
+    leftovers by value alone cannot see a second live event carrying the desired value (two
+    passes racing, or one that did not read the other's publish), so the survivor is chosen
+    first: the row's own event when the relays still serve it, otherwise the newest live
+    event carrying the desired value. Every other live event **by the same key** is
+    retracted, whatever it says.
 
-    `keep` is None when no live event carries the desired value. A row that says the label
-    is there is not evidence the relays still hold it: the caller publishes one rather than
-    leaving the PR with no label at all.
+    `author` is that key. NIP-09 deletion only removes events from its own key, and a
+    maintainer's label is sticky (`t_b42dbf49`, rule 3): another writer's event is neither
+    the survivor nor a leftover, so it is never returned for retraction. Empty means "do not
+    filter", which is only for a caller that owns every event in the set.
+
+    `keep` is None when no live event by this key carries the desired value. A row that says
+    the label is there is not evidence the relays still hold it: the caller publishes one
+    rather than leaving the PR with no label at all.
     """
-    live = [label for label in labels if label.event_id]
+    mine = _author_hex(author)
+    live = [label for label in labels
+            if label.event_id and (not mine or _author_hex(label.author) == mine)]
     wanted = set(desired)
     if not wanted:
         return None, live

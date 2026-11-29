@@ -120,8 +120,10 @@ esac
 # one answer, every one of them read from the PR's own record rather than from the bridge's
 # cache: who signed it (`ngit.reviewers`, the repository's maintainers and the review role --
 # the same list the label pass resolves), what it says (an approval, not a changes request),
-# and which revision it covers (the `Tip:` line the pass publishes with the verdict,
-# compared against the PR's current head).
+# and which revision it covers. A verdict is a kind-1111 comment or a kind-1985 `approved`
+# label; the comment names its tip in a `Tip:` line, and a label carries one when the review
+# bot published it (a label a person set by hand approves the revision it is on, so it covers
+# the head when it is at least as new as the event that named that head).
 #
 # The head comes from the PR's own events, not from `git ls-remote`: this repository's
 # remote is an ngit remote and advertises no `pr/*` refs, and the commit `ngit pr apply`

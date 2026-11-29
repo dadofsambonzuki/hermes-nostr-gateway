@@ -256,50 +256,59 @@ then refuses a PR that carries none.
 shell would write; `git log --format='%(trailers:key=Card,valueonly)'` on a merged branch names
 the card.
 
-### Three labels, one writer
+### Two writers, four words
 
-A PR carries one of `review-required`, `changes-requested`, `approved`. There is no
-`in-review` — an open PR with a review card already is in review — and no `stale`: a tip newer
-than the verdict is `review-required`, which is the same fact in the one word a reader has to
-look at. The label is derived from the newest kind-1111 verdict on the PR root and the tip it
-covers; the pass publishes the one that belongs there and retracts every other live label,
-including one an earlier writer left and a second event carrying the same word (a duplicate
-publish; selecting leftovers by value alone cannot see it). That correction is what makes it
-the only writer: no cleanup follows by hand.
+A PR carries `review-required` or `stale` from the bridge, and `changes-requested` or
+`approved` from the reviewer. There is no `in-review` — an open PR with a review card already
+is in review. `stale` is not `review-required`: the first says an approval was given and no
+longer covers the head, the second says nobody has approved anything yet. The verdict labels
+are signed by the same review identity as the verdict comment, in the same act; the bridge
+signs only the queue words, with the gateway's key. Each writer reads the live labels, keeps
+its own survivor, and retracts only its own events: a maintainer's label and a reviewer's
+superseded approval are signatures the other key cannot remove. The label is derived from the
+newest kind-1111 verdict on the PR root and the tip it covers; a duplicate of the writer's own
+word is retracted by the same pass that keeps the survivor.
 
-**Enforced in** `src/hermes_nostr_gateway/ngit_labels.py`, the only module that signs a
-kind-1985 label, called from the pass in `ngit_pass.py`; on by default, and `ngit.labels: false`
-turns it off. `tests/test_ngit_labels.py` pins "a verdict replaces the previous one, never adds
-to it" and "two live events with the desired value leave one"; the pass's tests pin that the
-row names the survivor and that a row whose event is gone republishes the label.
+**Enforced in** `src/hermes_nostr_gateway/ngit_labels.py` (the vocabulary and the per-writer
+reconcile), `src/hermes_nostr_gateway/ngit_verdict.py` (the reviewer's publisher signs the
+comment and the label together), and the pass in `ngit_pass.py`; on by default, and
+`ngit.labels: false` turns it off. `tests/test_ngit_labels.py` pins "a verdict replaces the
+previous one, never adds to it" and "two live events with the desired value leave one"; the
+pass's tests pin that the bridge never signs a verdict word, that the reviewer's key does, and
+that a row whose event is gone republishes the queue label.
 
-**In this tree:** yes — the three-word vocabulary is on `master` (PR `870a47fc`).
+**In this tree:** yes — the two-writer split replaces the earlier three-word single-writer
+model; the reviewer identity must be a maintainer on the repository announcement for clients
+that enforce `ngit pr label`'s author-or-maintainer rule to accept its label.
 
 **Check:** `git grep -n '"in-review"' -- src/` finds nothing — the prose still mentions the old
-word, the code does not — and `ngit pr list` shows one label per PR once the pass has run.
+word, the code does not — and `ngit pr list` shows the queue word and the reviewer's word, each
+on the event its own key signed.
 
 ### A verdict is published, not just recorded
 
 A verdict written only into the card's comments is a review nobody outside the board can see.
 The pass publishes the newest verdict comment from the review card on the PR itself, as a
 NIP-22 kind-1111 comment signed by the review identity — the card's words exactly, not a
-summary — so `ngit pr view <pr> --comments` shows the review that decided the PR, the label
-pass derives the label from that event, and the merge guard checks the same one. Idempotent on
-the card and the comment: a quiet poll publishes nothing, and a retry signs the same event id
+summary — and, in the same act with the same key, the kind-1985 label carrying the verdict word
+and the tip. So `ngit pr view <pr> --comments` shows the review that decided the PR, the label
+column shows who approved it, and the merge guard reads both. Idempotent on the card, the
+comment and the label: a quiet poll publishes nothing, and a retry signs the same event id
 because the timestamp is the comment's own. A review already published by hand is left alone.
 The channel gets one line when it lands: `review <pr> -> approved|changes-requested (task <id>)`.
 
-**Enforced in** `src/hermes_nostr_gateway/ngit_verdict.py` (the only writer of a verdict
-comment), called from the pass in `ngit_pass.py`, with the review role's key from
+**Enforced in** `src/hermes_nostr_gateway/ngit_verdict.py` (the one publisher of a verdict
+comment and its label), called from the pass in `ngit_pass.py`, with the review role's key from
 `ngit.review_secret_file`; `ngit.verdicts: false` turns it off, and with no key configured the
-pass publishes nothing and says so. `tests/test_ngit_verdict.py` pins the event shape (root
-`E`/`K`/`P`, parent `e`/`k`/`p`, no `a`), verbatim content, one publish per card, and the
-guard's accept/refuse.
+pass publishes neither half and says so. `tests/test_ngit_verdict.py` pins the event shape (root
+`E`/`K`/`P`, parent `e`/`k`/`p`, no `a`), verbatim content, one publish per card, the label's
+signature and `Tip:`, and the guard's accept/refuse.
 
 **In this tree:** yes.
 
 **Check:** `ngit pr view <pr> --comments --json` names a kind-1111 comment by the review npub
-whose body is the card's verdict comment, and a second pass publishes nothing.
+whose body is the card's verdict comment, `ngit pr list` shows the same npub's label word, and
+a second pass publishes nothing.
 
 ### A worker cannot merge
 
