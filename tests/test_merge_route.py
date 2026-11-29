@@ -366,6 +366,19 @@ def merge(made: SimpleNamespace, *args: str, env: dict[str, str]) -> subprocess.
                           cwd=made.repo, env=env, capture_output=True, text=True, timeout=300)
 
 
+def merge_at(made: SimpleNamespace, pr_id: str, tip: str, *,
+             env: dict[str, str]) -> subprocess.CompletedProcess:
+    """Run the route for one proposal at its own head.
+
+    `merge()` names `make_repo`'s single base, which is the head of `pr/test` and of nothing
+    else. A test that cuts several proposals from one base has a different head per proposal,
+    and the verdict it publishes names that head -- so the merge has to be told the same
+    revision, or the guard refuses an approval of a revision the PR is not at.
+    """
+    return subprocess.run(["bash", str(made.scripts / "merge_pr.sh"), pr_id, "--tip", tip],
+                          cwd=made.repo, env=env, capture_output=True, text=True, timeout=300)
+
+
 def master(made: SimpleNamespace) -> str:
     return git(made.origin, "rev-parse", "master").stdout.strip()
 
@@ -764,7 +777,7 @@ def test_a_batch_of_five_appends_lands_with_no_person_needed(tmp_path: Path) -> 
     branches, verdicts = made.bindir / "branches", made.bindir / "verdicts"
     branches.mkdir()
     verdicts.mkdir()
-    proposals: list[str] = []
+    proposals: list[tuple[str, str]] = []
     for number in range(1, 6):
         branch = f"pr/batch-{number}"
         git(repo, "checkout", "-q", "-B", branch, "master")
@@ -773,9 +786,9 @@ def test_a_batch_of_five_appends_lands_with_no_person_needed(tmp_path: Path) -> 
         git(repo, "commit", "-qam", f"batch: decision {number}", "--trailer", "Card: operator")
         git(repo, "push", "-q", "origin", f"refs/heads/{branch}:refs/heads/{branch}")
         pr_id = f"{number:064x}"
-        proposals.append(pr_id)
         (branches / pr_id).write_text(branch + "\n", encoding="utf-8")
         tip = git(repo, "rev-parse", f"refs/heads/{branch}").stdout.strip()
+        proposals.append((pr_id, tip))
         (verdicts / f"{pr_id}.json").write_text(json.dumps({
             "author": "1" * 64,
             "comments": [{"id": "c" * 64, "author": "2" * 64,
@@ -791,7 +804,7 @@ def test_a_batch_of_five_appends_lands_with_no_person_needed(tmp_path: Path) -> 
 
     env = merge_env(made, bridge, FAKE_PR_JSON_DIR=str(verdicts),
                     FAKE_PR_BRANCH_DIR=str(branches))
-    results = [(pr_id, merge(made, pr_id, env=env)) for pr_id in proposals]
+    results = [(pr_id, merge_at(made, pr_id, tip, env=env)) for pr_id, tip in proposals]
 
     needed = [(pr_id, result) for pr_id, result in results if result.returncode != 0]
     assert not needed, [(pr_id, result.stdout, result.stderr) for pr_id, result in needed]

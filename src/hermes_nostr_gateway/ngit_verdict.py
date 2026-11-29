@@ -602,7 +602,13 @@ def read_tip(pr_id: str, *, relays: Sequence[str], secret: Optional[str] = None,
     """
     from .ngit import KIND_PR as ROOT_KIND  # noqa: PLC0415 - ngit imports this module; one level down
     from .ngit import KIND_PR_REVISION as MOVE_KIND
-    from .ngit import PrFeed, event_hex, looks_commit, pull_request_from_event, revision_from_event
+    from .ngit_fold import (  # noqa: PLC0415 - the fold half; one level down
+        PrFeed,
+        event_hex,
+        looks_commit,
+        pull_request_from_event,
+        revision_from_event,
+    )
 
     read, read_tagged = fetch or fetch_many_blocking, fetch_tagged or fetch_tagged_blocking
     root = event_hex(str(pr_id))
@@ -742,7 +748,7 @@ def repository_tip_source(config: Mapping[str, Any], announcement: "RepoRef",
     a tip it could not read.
     """
     from .cli import read_relays, secret_from  # noqa: PLC0415 - cli imports this module
-    from .ngit import BridgeConfig  # noqa: PLC0415 - same reason, one level down
+    from .ngit_config import BridgeConfig  # noqa: PLC0415 - same reason, one level down
 
     path = str(repo or ".")
     if not announcement.address:
