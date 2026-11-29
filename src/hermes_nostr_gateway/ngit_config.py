@@ -93,7 +93,8 @@ class BridgeConfig:
     #: Whether a verdict is read and published at all. False is the same posture as an empty
     #: reviewer list, and it keeps a deployment that wants labels only from acting on a
     #: comment; it also turns off publishing the review card's verdict on the PR as a NIP-22
-    #: kind-1111 comment (inert until `review_secret_file` names the review role's key).
+    #: kind-1111 comment and its kind-1985 label (inert until `review_secret_file` names the
+    #: review role's key).
     verdicts: bool = True
     #: How many new tasks one poll may create. A backlog (or a spam run of issues from an
     #: open relay) is spread over polls instead of filling the board and the channel in one
@@ -109,9 +110,12 @@ class BridgeConfig:
     watch: bool | None = None
     #: How long the watcher coalesces a channel's events before running its pass.
     watch_debounce_s: float = DEFAULT_WATCH_DEBOUNCE_S
-    #: Whether each PR's review state is published on the PR as a NIP-34 label. On by
+    #: Whether each PR's queue state is published on the PR as a NIP-34 label. On by
     #: default -- the LABELS column is what a reader looks at -- and off for a deployment
-    #: that does not want the extra events on its repository's relays.
+    #: that does not want the extra events on its repository's relays. The verdict words
+    #: (`changes-requested`, `approved`) travel with the verdict and are signed by the review
+    #: role; this flag controls the bridge's queue words (`review-required`, `stale`) and
+    #: whether the review publisher writes its label at all.
     labels: bool = True
     #: The label that queues an issue, published by a trusted npub. Empty turns the gate off
     #: (a trusted author's issue becomes a task on sight, the old behaviour). A label is the

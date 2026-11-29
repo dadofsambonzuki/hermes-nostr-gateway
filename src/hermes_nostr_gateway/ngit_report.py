@@ -60,7 +60,8 @@ class Report:
     prs: dict[str, int] = field(default_factory=lambda: {
         "seen": 0, "signalled": 0, "merged": 0, "existing": 0, "deferred": 0,
         "pending": 0, "would_post": 0, "tasks": 0, "review_errors": 0, "held": 0,
-        "labels": 0, "label_errors": 0, "revisions": 0, "reopened": 0, "would_reopen": 0,
+        "labels": 0, "label_errors": 0, "review_labels": 0,
+        "revisions": 0, "reopened": 0, "would_reopen": 0,
         "approved": 0, "changes": 0, "applied": 0, "ignored": 0,
         "completed": 0, "unblocked": 0, "blocked": 0, "would_close": 0, "closed": 0,
         "verdicts": 0, "verdict_errors": 0, "would_verdict": 0,
@@ -158,6 +159,8 @@ class Report:
                    + (f", {p['would_reopen']} would reopen" if self.dry_run else "")
                    + (f", {p['review_errors']} review failure(s)" if p["review_errors"] else "")
                    + (f", {p['labels']} label(s) published" if p["labels"] else "")
+                   + (f", {p['review_labels']} reviewer label(s) published"
+                      if p.get("review_labels") else "")
                    + (f", {p['label_errors']} label failure(s)" if p["label_errors"] else "")
                    + (f", {p['verdicts']} verdict(s) published" if p["verdicts"] else "")
                    + (f", {p['verdict_errors']} verdict failure(s)" if p["verdict_errors"] else "")

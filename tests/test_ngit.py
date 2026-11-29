@@ -97,7 +97,7 @@ def make_pr(seed: str, *, author: str = TRUSTED_HEX, subject: str = "Add a widge
 def bridge_config(**kwargs) -> ngit_config.BridgeConfig:
     """A BridgeConfig with the allowlists these fixtures assume, unless a test overrides."""
     kwargs.setdefault("maintainers", (TRUSTED_HEX,))
-    kwargs.setdefault("reviewers", (TRUSTED_HEX,))
+    kwargs.setdefault("reviewers", (TRUSTED_HEX, REVIEW_HEX))
     return ngit_config.BridgeConfig(**kwargs)
 
 
@@ -214,6 +214,62 @@ class _Reader:
         return self.harness._comments(ids)
 
 
+class FakeVerdictPublisher:
+    """The review publisher: the comment and, in the same act, the reviewer's label.
+
+    The real one signs both with the review key; this records the calls and keeps the fake
+    relay's label set in step, so `_review_states` sees the label the way it sees one a real
+    relay accepted. `ensure_label` is the heal the pass calls when only the comment landed.
+    """
+
+    def __init__(self, harness: "Harness", pubkey: str = REVIEW_HEX):
+        self.harness = harness
+        self.pubkey = pubkey
+        self.published = 0
+
+    def _label(self, pr_id: str, *, label: str, tip: str = "", address: str = "") -> str:
+        if label not in ngit_labels.VERDICT_LABELS:
+            return ""
+        content = ngit_labels.label_event(pr_id=pr_id, address=address, label=label,
+                                          tip=tip)["content"]
+        held = list(self.harness.carried.get(pr_id, ()))
+        same = next((item for item in held if item.author == self.pubkey
+                     and item.value == label and item.content == content), None)
+        if same is not None:
+            return same.event_id
+        # The reviewer replaces its own previous verdict label; another key's stays.
+        held = [item for item in held
+                if not (item.author == self.pubkey and item.value in ngit_labels.VERDICT_LABELS)]
+        self.published += 1
+        event = f"r{self.published:03d}".ljust(64, "0")
+        held.append(ngit_labels.Label(value=label, event_id=event, created_at=2000,
+                                      relay="wss://relay.example", author=self.pubkey,
+                                      content=content))
+        self.harness.carried[pr_id] = tuple(held)
+        self.harness.review_label_calls.append((pr_id, label, tip))
+        return event
+
+    def __call__(self, pr_id: str, body: str, *, created_at: int = 0,
+                 author: str = "", covers_after: int = 0, tip: str = "",
+                 address: str = "") -> "ngit_verdict.VerdictResult":
+        self.harness.verdict_calls.append((pr_id, body, created_at, author))
+        self.harness.verdict_tips.append(tip)
+        if not self.harness.verdict_ok:
+            return ngit_verdict.VerdictResult(
+                error="the relay did not serve it back on the PR")
+        event = f"v{len(self.harness.verdict_calls):03d}".ljust(64, "0")
+        label = ngit_labels.verdict_in(body) or ""
+        label_event = self._label(pr_id, label=label, tip=tip, address=address)
+        return ngit_verdict.VerdictResult(ok=True, event=event,
+                                          relays=("wss://relay.example",),
+                                          label=label, label_event=label_event)
+
+    def ensure_label(self, pr_id: str, *, label: str, tip: str = "",
+                     address: str = "") -> tuple[str, str]:
+        event = self._label(pr_id, label=label, tip=tip, address=address)
+        return event, ""
+
+
 class Harness:
     """A sync with every external collaborator replaced by something a test can see."""
 
@@ -264,8 +320,11 @@ class Harness:
         self.verdict_calls: list[tuple[str, str, int, str]] = []
         #: The tip each published verdict was asked to cover, in the same order.
         self.verdict_tips: list[str] = []
+        #: The reviewer's label publishes: (pr, label, tip). A verdict label signed by the
+        #: gateway's key is a failure this list makes visible.
+        self.review_label_calls: list[tuple[str, str, str]] = []
         self.verdict_ok = True
-        self.verdict_publisher = verdicts or self._publish_verdict
+        self.verdict_publisher = verdicts or FakeVerdictPublisher(self)
         #: What the pass may publish for an off-box merge: the issue's resolved record. A
         #: test that wants one installs a `FakeResolver`; `None` is a deployment with no
         #: maintainer key, and the pass then says so instead of writing.
@@ -402,7 +461,7 @@ class Harness:
             events.append(event)
             held.append(ngit_labels.Label(value=value, event_id=event,
                                           created_at=2000 + len(self.label_calls),
-                                          relay="wss://relay.example"))
+                                          relay="wss://relay.example", author=SELF_HEX))
         self.carried[pr_id] = tuple(held)
         return ngit_labels.LabelResult(ok=True, events=tuple(events), retracted=True, relays=2)
 
@@ -413,7 +472,8 @@ class Harness:
                                         ready_label="", owns=self.config.owns)
 
     def _publish_verdict(self, pr_id: str, body: str, *, created_at: int = 0,
-                         author: str = "", covers_after: int = 0, tip: str = ""):
+                         author: str = "", covers_after: int = 0, tip: str = "",
+                         address: str = ""):
         """Record what the sync asked to publish on the PR, and say it landed."""
         self.verdict_calls.append((pr_id, body, created_at, author))
         self.verdict_tips.append(tip)
@@ -2560,12 +2620,13 @@ def hand_queued_review_task(harness, pr, *, subject: str = "re-review") -> str:
 
 def review_verdict(harness, pr_id: str, label: str, *, event_id: str = "",
                    created_at: int = 2000, relay: str = "wss://relay.example",
-                   body: str = "") -> str:
+                   body: str = "", author: str = REVIEW_HEX) -> str:
     """One verdict comment on the PR root, as a reviewer publishes it."""
     event_id = event_id or (label[:1] or "v").ljust(64, "0")
     text = body or f"Verdict: {label}\n\nThe reviewer's reasons."
     verdict = ngit_labels.Verdict(label=label, event_id=event_id,
-                                  created_at=created_at, relay=relay, body=text)
+                                  created_at=created_at, relay=relay, body=text,
+                                  author=author)
     harness.verdicts[pr_id] = verdict
     # The relay read carries the whole thread, newest first: an earlier verdict stays in
     # the history after a newer one replaces it as the one in force.
@@ -2576,11 +2637,13 @@ def review_verdict(harness, pr_id: str, label: str, *, event_id: str = "",
 
 
 def carry_label(harness, pr_id: str, value: str, event_id: str, *,
-                relay: str = "wss://relay.example") -> None:
-    """A label event already on a relay: what an earlier writer left behind."""
+                relay: str = "wss://relay.example", author: str = SELF_HEX,
+                content: str = "") -> None:
+    """A label event already on a relay: what an earlier publish of that key left behind."""
     harness.carried[pr_id] = (*harness.carried.get(pr_id, ()),
                               ngit_labels.Label(value=value, event_id=event_id,
-                                                created_at=1000, relay=relay))
+                                                created_at=1000, relay=relay,
+                                                author=author, content=content))
 
 
 def pr_with_review_task(harness, seed: str = "e1", *, commit: str = "c0ffee") -> tuple:
@@ -2606,42 +2669,45 @@ def test_a_new_pr_is_labelled_review_required_exactly_once(harness):
 
 
 def test_a_new_verdict_replaces_the_previous_label_rather_than_adding_to_it(harness):
-    """changes-requested -> approved: the PR carries exactly {approved} afterwards."""
+    """changes-requested -> approved: the reviewer's newer label is the one that survives."""
     pr, _task = pr_with_review_task(harness)
     review_verdict(harness, pr.id, "changes-requested", event_id="c" * 64, created_at=1000)
     harness.prs_data = ([], [])
     harness.sync()
-    assert label_detail(harness, pr.id)["label"] == ["changes-requested"]
-    changes = tuple(label_detail(harness, pr.id)["label_events"])
+    assert harness.review_label_calls[-1][:2] == (pr.id, "changes-requested")
+    # The bridge's own `review-required` is gone -- it was the queue's word, and the review
+    # has now been given. The reviewer's label is the only one left.
+    values = {label.value for label in harness.carried[pr.id]}
+    assert values == {"changes-requested"}
 
     review_verdict(harness, pr.id, "approved", event_id="a" * 64, created_at=2000)
     report = harness.sync()
 
-    assert harness.label_calls[-1] == (pr.id, ADDRESS, ("approved",), changes)
-    assert set(label_detail(harness, pr.id)["label"]) == {"approved"}
-    assert report.prs["labels"] == 1
+    assert harness.review_label_calls[-1][:2] == (pr.id, "approved")
+    assert {label.value for label in harness.carried[pr.id]} == {"approved"}
+    assert report.prs["review_labels"] == 1
+    # The bridge's own key never signed either verdict word: every label it published is a
+    # queue word, and its last call only retracted the `review-required` it wrote before.
+    for _pr, _address, add, _retract in harness.label_calls:
+        assert not (set(add) & set(ngit_labels.VERDICT_LABELS))
 
 
-def test_a_label_left_over_from_a_previous_writer_is_corrected_by_one_pass(harness):
-    """The old writer's `in-review` is in the link row and on the relay; one pass fixes it."""
+def test_a_label_from_another_writer_is_left_alone(harness):
+    """The bridge can only retract its own words; a foreign label is read, not deleted."""
     pr, _task = pr_with_review_task(harness)
-    old = "o" * 64
-    # The relays hold the previous writer's label and nothing of ours: this is the PR as a
-    # bridge that has only ever read it sees.
-    harness.carried[pr.id] = ()
-    carry_label(harness, pr.id, "in-review", old)
-    detail = label_detail(harness, pr.id)
-    detail["label"] = ["in-review"]
-    detail["label_events"] = [old]
-    harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, pr.id, state="signalled",
-                                 board=BOARD, detail=detail)
+    foreign = "o" * 64
+    # An earlier writer's label, on a key that is not the gateway's. The bridge sees it in
+    # the read -- so it can report it -- but NIP-09 would not delete it even if it tried.
+    carry_label(harness, pr.id, "in-review", foreign, author=TRUSTED_HEX)
     review_verdict(harness, pr.id, "approved", event_id="a" * 64, created_at=2000)
 
-    report = harness.sync()
+    harness.sync()
 
-    assert harness.label_calls[-1] == (pr.id, ADDRESS, ("approved",), (old,))
-    assert set(label_detail(harness, pr.id)["label"]) == {"approved"}
-    assert report.prs["labels"] == 1
+    assert foreign in {label.event_id for label in harness.carried[pr.id]}
+    retracted = {event for _pr, _address, _add, retract in harness.label_calls
+                 for event in retract}
+    assert foreign not in retracted
+    assert {label.value for label in harness.carried[pr.id]} == {"in-review", "approved"}
 
 
 def test_a_label_the_link_row_never_recorded_is_still_retracted(harness):
@@ -2659,22 +2725,20 @@ def test_a_label_the_link_row_never_recorded_is_still_retracted(harness):
 
 
 def test_a_second_live_label_with_the_same_value_is_retracted(harness):
-    """Two publishes of `approved` leave two live events: the older one goes, one stays."""
+    """Two publishes of `review-required` leave two live events: one stays, one goes."""
     pr, _task = pr_with_review_task(harness)
-    review_verdict(harness, pr.id, "approved", event_id="a" * 64, created_at=2000)
-    harness.sync()
     survivor = tuple(label_detail(harness, pr.id)["label_events"])
     assert len(survivor) == 1
     # A second pass published the same word: both events are live, and a value test cannot
     # see the pair.
     duplicate = "8" * 64
-    carry_label(harness, pr.id, "approved", duplicate)
+    carry_label(harness, pr.id, "review-required", duplicate)
 
     report = harness.sync()
 
     assert harness.label_calls[-1] == (pr.id, ADDRESS, (), (duplicate,))
     detail = label_detail(harness, pr.id)
-    assert detail["label"] == ["approved"]
+    assert detail["label"] == ["review-required"]
     assert tuple(detail["label_events"]) == survivor
     # Nothing was published: the counter says "labels published", and this pass removed one.
     assert report.prs["labels"] == 0
@@ -2724,37 +2788,35 @@ def test_the_pass_leaves_one_label_when_a_pr_carries_both_shapes(harness, wanted
 def test_a_duplicate_neither_the_row_nor_the_relay_names_keeps_the_newest(harness):
     """The row names an event that is gone; two live duplicates remain. Newest survives."""
     pr, _task = pr_with_review_task(harness)
-    review_verdict(harness, pr.id, "approved", event_id="a" * 64, created_at=2000)
-    harness.sync()
-    lost = tuple(label_detail(harness, pr.id)["label_events"])
     older, newer = "7" * 64, "8" * 64
     harness.carried[pr.id] = (
-        ngit_labels.Label("approved", older, created_at=1000, relay="wss://relay.example"),
-        ngit_labels.Label("approved", newer, created_at=3000, relay="wss://relay.example"))
+        ngit_labels.Label("review-required", older, created_at=1000,
+                          relay="wss://relay.example", author=SELF_HEX),
+        ngit_labels.Label("review-required", newer, created_at=3000,
+                          relay="wss://relay.example", author=SELF_HEX))
 
     harness.sync()
 
-    assert harness.label_calls[-1] == (pr.id, ADDRESS, (), (older, *lost))
+    assert harness.label_calls[-1] == (pr.id, ADDRESS, (), (older,))
     detail = label_detail(harness, pr.id)
-    assert detail["label"] == ["approved"]
+    assert detail["label"] == ["review-required"]
     assert detail["label_events"] == [newer]
 
 
-def test_a_row_that_says_approved_over_a_stale_relay_label_republishes_it(harness):
+def test_a_row_that_says_review_required_over_a_stale_relay_label_republishes_it(harness):
     """The row is not evidence the label is live: publish when no live event carries it."""
     pr, _task = pr_with_review_task(harness)
-    review_verdict(harness, pr.id, "approved", event_id="a" * 64, created_at=2000)
-    harness.sync()
     lost = tuple(label_detail(harness, pr.id)["label_events"])
     stale = "9" * 64
     harness.carried[pr.id] = (
-        ngit_labels.Label("in-review", stale, created_at=500, relay="wss://relay.example"),)
+        ngit_labels.Label("in-review", stale, created_at=500, relay="wss://relay.example",
+                          author=SELF_HEX),)
 
     report = harness.sync()
 
-    assert harness.label_calls[-1] == (pr.id, ADDRESS, ("approved",), (stale, *lost))
+    assert harness.label_calls[-1] == (pr.id, ADDRESS, ("review-required",), (stale,))
     detail = label_detail(harness, pr.id)
-    assert detail["label"] == ["approved"]
+    assert detail["label"] == ["review-required"]
     assert len(detail["label_events"]) == 1 and detail["label_events"][0] not in lost
     assert report.prs["labels"] == 1
 
@@ -2784,21 +2846,63 @@ def test_no_verdict_and_no_review_card_publishes_nothing_when_there_is_nothing_t
     assert harness.label_calls == []
 
 
-def test_a_revision_after_a_verdict_needs_review_not_a_second_label(harness):
+def test_the_bridge_key_never_signs_a_verdict_label(harness):
+    """`approved` and `changes-requested` are the reviewer's words, never the gateway's."""
+    pr, _task = pr_with_review_task(harness)
+    review_verdict(harness, pr.id, "changes-requested", event_id="c" * 64, created_at=2000)
+    harness.sync()
+    review_verdict(harness, pr.id, "approved", event_id="a" * 64, created_at=4000)
+    harness.sync()
+    revision = ngit_fold.Revision(pr_id=pr.id, commit="d1ff" * 10, created_at=5000,
+                                  event_id="1" * 64)
+    harness.prs_data = ngit_fold.PrFeed(revisions=[revision])
+    harness.sync()
+
+    # Every label the gateway's publisher was asked to add is a queue word.
+    for _pr, _address, add, _retract in harness.label_calls:
+        assert not (set(add) & set(ngit_labels.VERDICT_LABELS))
+    # Every live verdict label was signed by the review key, not the gateway's.
+    verdict_labels = [label for label in harness.carried[pr.id]
+                      if label.value in ngit_labels.VERDICT_LABELS]
+    assert verdict_labels
+    assert {label.author for label in verdict_labels} == {REVIEW_HEX}
+
+
+def test_with_the_review_key_removed_no_approval_is_published_and_the_label_stays(harness):
+    """The act fails whole: no comment, no label, and the queue word is untouched."""
+    pr, task_id = pr_with_review_task(harness)
+    harness.verdict_publisher = None
+    review_task_comment(harness, task_id, "Verdict: approved")
+    before = list(harness.label_calls)
+
+    report = harness.sync()
+
+    assert harness.verdict_calls == []
+    assert harness.review_label_calls == []
+    assert harness.label_calls == before
+    assert label_detail(harness, pr.id)["label"] == ["review-required"]
+    assert report.prs["verdicts"] == 0 and report.prs["review_labels"] == 0
+
+
+def test_a_revision_after_a_verdict_reads_stale_not_review_required(harness):
+    """An approval that no longer covers the head is stale, not 'nobody reviewed this'."""
     pr, _task = pr_with_review_task(harness)
     review_verdict(harness, pr.id, "approved", event_id="a" * 64, created_at=2000)
     harness.prs_data = ([], [])
     harness.sync()
-    approved = tuple(label_detail(harness, pr.id)["label_events"])
+    approved = {label.value: label.event_id for label in harness.carried[pr.id]}
 
     revision = ngit_fold.Revision(pr_id=pr.id, commit="d1ff" * 10, created_at=3000,
                              event_id="1" * 64)
     harness.prs_data = ngit_fold.PrFeed(revisions=[revision])
     report = harness.sync()
 
-    assert harness.label_calls[-1] == (pr.id, ADDRESS, ("review-required",), approved)
-    assert label_detail(harness, pr.id)["label"] == ["review-required"]
+    assert harness.label_calls[-1] == (pr.id, ADDRESS, ("stale",), ())
+    assert label_detail(harness, pr.id)["label"] == ["stale"]
     assert report.prs["labels"] == 1
+    # The reviewer's approval stays visible: the bridge marks it stale rather than deleting
+    # a signature that is not its own.
+    assert approved["approved"] in {label.event_id for label in harness.carried[pr.id]}
 
 
 def test_a_re_review_verdict_moves_the_label_and_the_anchor(harness):
@@ -2806,15 +2910,15 @@ def test_a_re_review_verdict_moves_the_label_and_the_anchor(harness):
     pr, _task = pr_with_review_task(harness)
     review_verdict(harness, pr.id, "changes-requested", event_id="c" * 64, created_at=2000)
     harness.sync()
-    changes = tuple(label_detail(harness, pr.id)["label_events"])
+    assert harness.review_label_calls[-1][:2] == (pr.id, "changes-requested")
 
     review_verdict(harness, pr.id, "approved", event_id="b" * 64, created_at=4000)
     harness.prs_data = ([], [])
     report = harness.sync()
 
-    assert harness.label_calls[-1] == (pr.id, ADDRESS, ("approved",), changes)
+    assert harness.review_label_calls[-1][:2] == (pr.id, "approved")
     assert label_detail(harness, pr.id)["label"] == ["approved"]
-    assert report.prs["labels"] == 1
+    assert report.prs["review_labels"] == 1
 
 
 def test_relay_disagreement_newest_verdict_wins_and_the_pass_names_the_relay(harness):
@@ -2822,11 +2926,12 @@ def test_relay_disagreement_newest_verdict_wins_and_the_pass_names_the_relay(har
     harness.readings[pr.id] = (("wss://relay.example", "changes-requested", 1000),
                                ("wss://other.example", "approved", 2000))
     harness.verdicts[pr.id] = ngit_labels.Verdict(
-        label="approved", event_id="a" * 64, created_at=2000, relay="wss://other.example")
+        label="approved", event_id="a" * 64, created_at=2000, relay="wss://other.example",
+        author=REVIEW_HEX)
 
     report = harness.sync()
 
-    assert harness.label_calls[-1][2] == ("approved",)
+    assert harness.review_label_calls[-1][:2] == (pr.id, "approved")
     assert label_detail(harness, pr.id)["label_relay"] == "wss://other.example"
     notes = "\n".join(report.notes)
     assert "wss://other.example" in notes and "disagreed" in notes
@@ -3434,7 +3539,7 @@ def test_an_approved_verdict_finishes_the_review_card(harness):
     assert "Verdict: approved" in result and event in result
     assert "Gates green at c0ffee" in result  # the verdict's own words, not a summary
     # The public half says the same thing, and the guard is gone: nothing is left to refuse.
-    assert harness.label_calls[-1][2] == ("approved",)
+    assert harness.review_label_calls[-1][:2] == (pr.id, "approved")
     assert guard_triggers(harness) == []
     assert report.prs["approved"] == 1
     assert any("approved, and finished" in note for note in report.notes)
@@ -3595,7 +3700,7 @@ def test_a_fix_card_is_not_mistaken_for_the_pr_s_review_card(harness):
 def test_a_verdict_for_a_pr_this_instance_does_not_own_opens_no_fix_card(harness):
     """The fix belongs to the queue that opened the PR; the pass says once that it skipped it."""
     harness.config = ngit_config.BridgeConfig(assignee="default", lookback_hours=0,
-                                       reviewers=(TRUSTED_HEX,), owns=(OTHER_HEX,))
+                                       reviewers=(TRUSTED_HEX, REVIEW_HEX), owns=(OTHER_HEX,))
     pr, task_id = pr_with_review_task(harness)
     review_verdict(harness, pr.id, ngit_labels.CHANGES_REQUESTED, event_id="c" * 64,
                    created_at=2000)
@@ -3617,7 +3722,7 @@ def test_a_verdict_for_a_pr_this_instance_does_not_own_opens_no_fix_card(harness
 def test_the_ownership_default_is_this_instance_s_own_identity(harness):
     """`ngit.owns` unset is the gateway's own key, not "everybody" and not "nobody"."""
     harness.config = ngit_config.BridgeConfig(assignee="default", lookback_hours=0,
-                                       reviewers=(TRUSTED_HEX,))
+                                       reviewers=(TRUSTED_HEX, REVIEW_HEX))
     harness.control = ControlConfig.from_config(
         {"trusted_npubs": [npub(TRUSTED_HEX), npub(SELF_HEX)]})
     pr = make_pr("a9", author=SELF_HEX, commit="c0ffee")
@@ -3644,7 +3749,8 @@ def test_owns_from_falls_back_to_the_identity_and_never_to_everybody():
 def test_the_fix_card_goes_to_ngit_review_fix_assignee_when_it_names_one(harness):
     """`ngit.assignee` unless `ngit.review_fix_assignee` says where fixes go."""
     harness.config = ngit_config.BridgeConfig(assignee="default", lookback_hours=0,
-                                       reviewers=(TRUSTED_HEX,), owns=(TRUSTED_HEX,),
+                                       reviewers=(TRUSTED_HEX, REVIEW_HEX),
+                                       owns=(TRUSTED_HEX,),
                                        review_fix_assignee="fixer")
     pr, task_id = pr_with_review_task(harness)
     review_verdict(harness, pr.id, ngit_labels.CHANGES_REQUESTED, event_id="c" * 64,
@@ -3742,7 +3848,7 @@ def test_a_verdict_does_not_answer_a_card_blocked_on_a_question(harness):
     assert harness.task(task_id)["status"] == "blocked"
     assert report.prs["approved"] == 0
     # The label is still the verdict's: the PR is approved even though the card waits.
-    assert harness.label_calls[-1][2] == ("approved",)
+    assert harness.review_label_calls[-1][:2] == (pr.id, "approved")
 
 
 def test_a_revision_reopens_a_verdict_parked_card(harness):
@@ -4732,14 +4838,15 @@ def relay_comment(relay: str, *, event_id: str, body: str, created_at: int,
 
 
 def relay_label(relay: str, *, value: str, event_id: str, pr_id: str = LABEL_PR,
-                namespace: str = "#t", address: str = "") -> tuple[str, dict]:
+                namespace: str = "#t", address: str = "",
+                pubkey: str = SELF_HEX) -> tuple[str, dict]:
     """One kind-1985 label off a relay. `address` empty is the shape `ngit pr label` writes."""
     tags = [["L", namespace], ["l", value, namespace]]
     if address:
         tags.append(["a", address])
     tags.append(["e", pr_id])
     return (relay, {"id": event_id, "kind": ngit_labels.KIND_LABEL, "content": "",
-                    "created_at": 1000, "relay": relay,
+                    "created_at": 1000, "relay": relay, "pubkey": pubkey,
                     "tags": tags})
 
 

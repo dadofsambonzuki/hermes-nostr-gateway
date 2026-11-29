@@ -216,7 +216,8 @@ permits the merge is the next section's question, answered from the PR's own rec
 ## A merge needs a second signature, covering the tip it lands
 
 Before it applies anything `scripts/merge_pr.sh` answers three questions about the PR's newest
-kind-1111 verdict, and refuses with exit 9 unless all three hold:
+verdict — a kind-1111 comment or a kind-1985 `approved` label — and refuses with exit 9 unless
+all three hold:
 
 - **who signed it.** The signer must be a key the verdict allowlist names — the repository's
   maintainers (the announcement's own list, read from the checkout the merge runs in, unioned
@@ -224,13 +225,16 @@ kind-1111 verdict, and refuses with exit 9 unless all three hold:
   review role's own key. One function (`cli.review_allowlist`) resolves it for both the label
   pass and this guard, so the pair cannot drift into two answers. A self-authored change lands
   only with a second party's signature; a stranger's signature is not a review role's. The
-  refusal names the npub it saw.
+  refusal names the npub it saw. A label is read as an event, not a string, because the guard's
+  question about it is its signer: `ngit pr view --json` renders only the word.
 - **what it says.** An approval, not a changes request: a merge does not overrule a reviewer who
-  asked for work.
-- **which revision it covers.** The published verdict carries a `Tip: <sha>` line (see
-  [ngit-bridge](ngit-bridge.md), "The verdict on the PR"), and it has to match the branch head
-  the merge would apply, read from the remote. An approval of an earlier revision is refused —
-  ask for a re-review of the tip that is there now.
+  asked for work. The newest statement wins, whichever artefact carries it.
+- **which revision it covers.** A comment carries a `Tip: <sha>` line (see
+  [ngit-bridge](ngit-bridge.md), "The verdict on the PR") and it has to match the branch head
+  the merge would apply, read from the PR's own events. A label carries a `Tip:` too when the
+  review bot published it; a label a person set by hand approves the revision it is on, so it
+  covers the current head when it is at least as new as the event that named that head. An
+  approval of an earlier revision is refused — ask for a re-review of the tip that is there now.
 
 A check that cannot run — no config, no `ngit`, no branch head to compare against — is exit 3,
 not 9, because "ask a reviewer" would send the operator to the wrong person. The verdict is the

@@ -23,6 +23,7 @@ from hermes_nostr_gateway import cli, ngit_config
 from hermes_nostr_gateway import ngit_verdict as verdicts
 from hermes_nostr_gateway.control import as_hex
 from hermes_nostr_gateway.crypto import sign_event
+from hermes_nostr_gateway.ngit_labels import Label, label_event
 
 PR = "ab" * 32
 RELAY = "wss://relay.example"
@@ -120,21 +121,41 @@ class FakeRelays:
         self.serve = serve
         self.publish_calls = 0
 
+    @property
+    def comments(self) -> list[dict]:
+        return [event for event in self.events if event.get("kind") == 1111]
+
+    @property
+    def labels(self) -> list[dict]:
+        return [event for event in self.events if event.get("kind") == 1985]
+
+    @property
+    def deletions(self) -> list[dict]:
+        return [event for event in self.events if event.get("kind") == 5]
+
     def publish(self, event: dict, relays, secret: str | None = None):
         self.publish_calls += 1
-        self.events.append(event)
+        # A duplicate is not a new event: an ngit idempotent publish is the same id.
+        if not any(held.get("id") == event.get("id") for held in self.events):
+            self.events.append(event)
         return {relay: (self.accept, None if self.accept else "blocked: not allowed")
                 for relay in relays}
 
     def read(self, pr_id: str):
         if not self.serve:
             return []
-        return [(RELAY, dict(event, relay=RELAY)) for event in self.events]
+        return [(RELAY, dict(event, relay=RELAY)) for event in self.comments]
+
+    def read_labels(self, pr_id: str):
+        if not self.serve:
+            return []
+        return [(RELAY, dict(event, relay=RELAY)) for event in self.labels]
 
 
 def a_publisher(relays: FakeRelays, keys: sdk.Keys = REVIEWER) -> verdicts.VerdictPublisher:
     return verdicts.VerdictPublisher([RELAY], secret=keys.secret_key().to_hex(),
-                                     publish=relays.publish, read=relays.read)
+                                     publish=relays.publish, read=relays.read,
+                                     read_labels=relays.read_labels)
 
 
 def test_publishing_signs_one_event_as_the_review_identity_and_reads_it_back():
@@ -145,8 +166,8 @@ def test_publishing_signs_one_event_as_the_review_identity_and_reads_it_back():
 
     assert result.ok and not result.existing
     assert result.relays == (RELAY,)
-    assert result.event == relays.events[0]["id"]
-    event = relays.events[0]
+    assert result.event == relays.comments[0]["id"]
+    event = relays.comments[0]
     assert event["pubkey"] == key(REVIEWER)
     assert event["kind"] == 1111
     assert event["content"] == "Verdict: approved"
@@ -162,7 +183,7 @@ def test_the_same_verdict_comment_signs_the_same_event():
     a_publisher(first)(PR, "Verdict: changes-requested", created_at=1700000000)
     a_publisher(second)(PR, "Verdict: changes-requested", created_at=1700000000)
 
-    assert first.events[0]["id"] == second.events[0]["id"]
+    assert first.comments[0]["id"] == second.comments[0]["id"]
 
 
 def test_a_verdict_already_on_the_pr_from_this_key_is_not_published_twice():
@@ -176,7 +197,9 @@ def test_a_verdict_already_on_the_pr_from_this_key_is_not_published_twice():
 
     assert result.ok and result.existing
     assert result.event == already["id"]
-    assert relays.publish_calls == 0
+    # The comment is not republished; its label half is still finished.
+    assert [event["id"] for event in relays.comments] == [already["id"]]
+    assert len(relays.labels) == 1
 
 
 def test_an_identical_verdict_older_than_the_tip_does_not_cover_it():
@@ -190,8 +213,9 @@ def test_an_identical_verdict_older_than_the_tip_does_not_cover_it():
                                  covers_after=1500)
 
     assert result.ok and not result.existing
-    assert relays.publish_calls == 1
-    assert relays.events[-1]["id"] != older["id"]
+    assert len(relays.comments) == 2
+    assert relays.comments[-1]["id"] != older["id"]
+    assert len(relays.labels) == 1
 
 
 def test_a_relay_that_serves_nothing_back_is_a_failure():
@@ -217,6 +241,77 @@ def test_publishing_with_no_relays_is_a_failure_not_a_silent_success():
     result = verdicts.VerdictPublisher([], secret=REVIEWER.secret_key().to_hex())(
         PR, "Verdict: approved", created_at=1700000000)
     assert not result.ok and "no relays" in result.error
+
+
+def test_a_publisher_with_no_review_key_publishes_neither_half():
+    """The key removed is the whole act refused, never a label signed by someone else."""
+    relays = FakeRelays()
+
+    result = verdicts.VerdictPublisher([RELAY], secret="", publish=relays.publish,
+                                       read=relays.read,
+                                       read_labels=relays.read_labels)(
+        PR, "Verdict: approved", created_at=1700000000, tip=TIP)
+
+    assert not result.ok and "no review identity" in result.error
+    assert relays.comments == [] and relays.labels == []
+
+
+def test_publishing_a_verdict_publishes_the_label_with_it():
+    """One act, one signature: the comment and the word a client renders."""
+    relays = FakeRelays()
+    tip = "a" * 40
+
+    result = a_publisher(relays)(PR, "Verdict: approved", created_at=1700000000, tip=tip)
+
+    assert result.ok and result.label == "approved" and result.label_event
+    assert len(relays.comments) == 1 and len(relays.labels) == 1
+    label = relays.labels[0]
+    assert label["pubkey"] == key(REVIEWER)
+    assert label["kind"] == 1985
+    assert ["L", "#t"] in label["tags"] and ["l", "approved", "#t"] in label["tags"]
+    assert ["e", PR] in label["tags"]
+    # The public artefact names the revision on its own, without the comment beside it.
+    assert f"Tip: {tip}" in label["content"]
+    sdk.Event.from_json(json.dumps(label)).verify()
+
+
+def test_the_label_half_is_idempotent_on_its_own_words():
+    relays = FakeRelays()
+    tip = "a" * 40
+    first = a_publisher(relays)(PR, "Verdict: approved", created_at=1, tip=tip)
+    published = len(relays.labels)
+
+    again = a_publisher(relays)(PR, "Verdict: approved", created_at=1, tip=tip)
+
+    assert again.ok and len(relays.labels) == published
+    assert again.label_event == first.label_event
+    assert relays.deletions == []
+
+
+def test_a_re_review_retracts_the_reviewer_s_previous_label():
+    relays = FakeRelays()
+    first = a_publisher(relays)(PR, "Verdict: changes-requested", created_at=1, tip=EARLIER)
+    assert first.label_event
+
+    again = a_publisher(relays)(PR, "Verdict: approved", created_at=2, tip=TIP)
+
+    assert again.ok and again.label_event != first.label_event
+    assert any(event["kind"] == 5 and ["e", first.label_event] in event["tags"]
+               for event in relays.deletions)
+
+
+def test_the_reviewer_does_not_retract_another_key_s_label():
+    """A maintainer's label is a second signature, and NIP-09 could not remove it anyway."""
+    relays = FakeRelays()
+    foreign = sign_event(label_event(pr_id=PR, address="", label="approved",
+                                     created_at=1), STRANGER)
+    relays.events.append(foreign)
+
+    result = a_publisher(relays)(PR, "Verdict: approved", created_at=2, tip=TIP)
+
+    assert result.ok
+    assert not any(event["kind"] == 5 and ["e", foreign["id"]] in event["tags"]
+                   for event in relays.deletions)
 
 
 # -- the merge guard's half ----------------------------------------------------
@@ -375,6 +470,135 @@ def test_the_newest_verdict_decides_who_signed_it():
 
     assert not found.ok
     assert "own" in found.why
+
+
+# -- the label as a verdict ---------------------------------------------------
+
+def a_label(keys: sdk.Keys, value: str = "approved", *, created_at: int = 1000,
+            tip: str = "", event_id: str = "") -> Label:
+    """A live review label, signed by `keys`, as the relays serve it."""
+    return Label(value=value, event_id=event_id or f"{created_at:064d}",
+                 created_at=created_at, relay=RELAY, author=key(keys),
+                 content=label_event(pr_id=PR, address="", label=value, tip=tip,
+                                     created_at=created_at)["content"])
+
+
+def test_a_permitted_reviewer_s_label_is_an_approval_on_its_own():
+    """The person labelled the PR in a client; the guard does not make them say it twice."""
+    found = verdicts.check_authorship(
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000},
+        reviewers=[key(REVIEWER)], tip=TIP,
+        labels=[a_label(REVIEWER, created_at=2000)])
+
+    assert found.ok, found.why
+    assert found.source == "label" and found.label == "approved"
+    assert found.covers == TIP and found.signer == REVIEWER.public_key().to_bech32()
+
+
+def test_a_maintainer_s_label_needs_no_tip():
+    """A label is attached to the revision it is on; a person approves the change, not a hash."""
+    found = verdicts.check_authorship(
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000},
+        reviewers=[key(REVIEWER)], tip=TIP,
+        labels=[a_label(REVIEWER, created_at=2000)])
+
+    assert found.ok, found.why
+    assert found.covers == TIP
+
+
+def test_a_label_published_before_the_tip_does_not_cover_it():
+    found = verdicts.check_authorship(
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 2000},
+        reviewers=[key(REVIEWER)], tip=TIP,
+        labels=[a_label(REVIEWER, created_at=1000)])
+
+    assert not found.ok
+    assert "published before" in found.why and "new tip" in found.why
+
+
+def test_a_label_with_an_explicit_tip_is_checked_against_it():
+    found = verdicts.check_authorship(
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000},
+        reviewers=[key(REVIEWER)], tip=TIP,
+        labels=[a_label(REVIEWER, created_at=2000, tip=EARLIER)])
+
+    assert not found.ok
+    assert EARLIER[:8] in found.why and TIP[:8] in found.why
+
+
+def test_the_author_s_own_label_is_not_an_approval():
+    """A self-signed label is the same self-review the comment route refuses."""
+    found = verdicts.check_authorship(
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000},
+        reviewers=[key(REVIEWER)], tip=TIP,
+        labels=[a_label(AUTHOR, created_at=2000)])
+
+    assert not found.ok
+    assert "own" in found.why and "different npub" in found.why
+    assert found.source == "label"
+
+
+def test_a_stranger_s_label_is_not_an_approval():
+    found = verdicts.check_authorship(
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000},
+        reviewers=[key(REVIEWER)], tip=TIP,
+        labels=[a_label(STRANGER, created_at=2000)])
+
+    assert not found.ok
+    assert "not a configured reviewer" in found.why
+
+
+def test_a_changes_requested_label_is_a_refusal():
+    found = verdicts.check_authorship(
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000},
+        reviewers=[key(REVIEWER)], tip=TIP,
+        labels=[a_label(REVIEWER, "changes-requested", created_at=2000)])
+
+    assert not found.ok
+    assert "asks for changes" in found.why
+
+
+def test_a_newer_verdict_comment_supersedes_the_label():
+    """The newest statement wins, whichever artefact carries it."""
+    found = verdicts.check_authorship(
+        a_view(AUTHOR, a_comment(REVIEWER, f"Verdict: changes-requested\n\nTip: {TIP}",
+                                 created_at=3000, event_id="d" * 64)),
+        reviewers=[key(REVIEWER)], tip=TIP,
+        labels=[a_label(REVIEWER, created_at=2000)])
+
+    assert not found.ok
+    assert "asks for changes" in found.why and found.source == "comment"
+
+
+def test_a_newer_label_supersedes_an_older_verdict_comment():
+    view = a_view(AUTHOR, a_comment(REVIEWER, f"Verdict: changes-requested\n\nTip: {TIP}",
+                                    created_at=1000, event_id="d" * 64))
+    view["tip_at"] = 1000
+    found = verdicts.check_authorship(
+        view, reviewers=[key(REVIEWER)], tip=TIP,
+        labels=[a_label(REVIEWER, created_at=3000)])
+
+    assert found.ok, found.why
+    assert found.source == "label"
+
+
+def test_the_guard_s_label_read_keeps_the_signer():
+    """`ngit pr view` renders a label as a string; the guard needs the key that signed it."""
+    label = a_label(REVIEWER, created_at=2000)
+    state = SimpleNamespace(prs={PR: SimpleNamespace(labels=(label,))})
+
+    found = verdicts.read_labels(PR, relays=[RELAY], reader=lambda ids: state)
+
+    assert found == (label,)
+    assert found[0].author == key(REVIEWER)
+
+
+def test_the_guard_s_label_read_that_fails_is_empty_not_a_crash(capsys):
+    def boom(ids):
+        raise RuntimeError("relay down")
+
+    assert verdicts.read_labels(PR, relays=[RELAY], reader=boom) == ()
+    assert "relay down" in capsys.readouterr().err
 
 
 # -- the tip marker ------------------------------------------------------------
@@ -729,6 +953,48 @@ def guard_env(monkeypatch, reviewers=(REVIEWER,)) -> None:
     monkeypatch.setattr(verdicts, "repository_announcement", lambda repo: RepoRef())
     monkeypatch.setattr(verdicts, "permitted_reviewers",
                         lambda config, maintainers=(): tuple(key(who) for who in reviewers))
+
+
+def test_the_guard_uses_a_label_approval_end_to_end(monkeypatch, capsys):
+    """The merge route's own entry point reads the label's signer and permits the merge."""
+    guard_env(monkeypatch)
+    root = sdk.Nip19Event(sdk.EventId.parse(PR), kind=sdk.Kind(1618)).to_bech32()
+    monkeypatch.setattr(
+        verdicts, "repository_relay_reads",
+        lambda config, announcement: verdicts.RelayReads(
+            relays=(RELAY,), address="30617:" + "a" * 64 + ":test"))
+    monkeypatch.setattr(verdicts, "repository_tip_source", lambda *args: (None, ""))
+
+    def view(pr, *, tips=None):
+        return {"id": root, "author": key(AUTHOR), "comments": [], "tip": TIP,
+                "tip_at": 1000}
+
+    monkeypatch.setattr(verdicts, "read_view", view)
+    monkeypatch.setattr(verdicts, "read_labels",
+                        lambda pr, **kwargs: (a_label(REVIEWER, created_at=2000),))
+
+    assert verdicts.main([PR]) == 0
+    out = capsys.readouterr().out
+    assert "OK" in out and "a label" in out
+
+
+def test_the_guard_s_json_names_a_label_as_the_source(monkeypatch, capsys):
+    guard_env(monkeypatch)
+    root = sdk.Nip19Event(sdk.EventId.parse(PR), kind=sdk.Kind(1618)).to_bech32()
+    monkeypatch.setattr(
+        verdicts, "repository_relay_reads",
+        lambda config, announcement: verdicts.RelayReads(
+            relays=(RELAY,), address="30617:" + "a" * 64 + ":test"))
+    monkeypatch.setattr(verdicts, "repository_tip_source", lambda *args: (None, ""))
+    monkeypatch.setattr(verdicts, "read_view",
+                        lambda pr, tips=None: {"id": root, "author": key(AUTHOR),
+                                               "comments": [], "tip": TIP, "tip_at": 1000})
+    monkeypatch.setattr(verdicts, "read_labels",
+                        lambda pr, **kwargs: (a_label(REVIEWER, created_at=2000),))
+
+    assert verdicts.main([PR, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and payload["source"] == "label"
 
 
 def test_the_check_exits_three_when_the_pr_cannot_be_read(monkeypatch, capsys):

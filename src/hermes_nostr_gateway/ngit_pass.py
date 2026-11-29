@@ -94,11 +94,15 @@ from .ngit_labels import (
     ANCHOR_KEYS,
     APPROVED,
     CHANGES_REQUESTED,
+    QUEUE_LABELS,
+    VERDICT_LABELS,
     Labeler,
     Verdict,
     VerdictAnchor,
     anchor_detail,
     anchor_verdict,
+    label_event,
+    newest_label,
     reconcile_labels,
     review_labels,
 )
@@ -2285,7 +2289,8 @@ class Sync:
             try:
                 result = self.verdicts(pr_id, found.body, created_at=found.created_at,
                                        author=str(detail.get("author") or ""),
-                                       covers_after=tip_at, tip=tip)
+                                       covers_after=tip_at, tip=tip,
+                                       address=self.target.address)
             except Exception as exc:  # noqa: BLE001 - a publisher may raise; the pass may not die
                 report.prs["verdict_errors"] += 1
                 report.errors.append(
@@ -2700,6 +2705,10 @@ class Sync:
                 " the label is left as it is and no card is touched")
             self._save_detail(link, detail, task_id=task_id)
             return
+        if read.disagreement():
+            report.notes.append(
+                f"label {pr_id[:8]}: relays disagreed ({read.disagreement()});"
+                " the newest verdict won")
         anchor = anchor_verdict(detail, verdict, tip=tip, tip_at=tip_at)
         if anchor is None:
             # No verdict on the PR (or none any more). An anchor no event backs must not
@@ -2708,8 +2717,16 @@ class Sync:
                 detail.pop(key, None)
         else:
             detail.update(anchor_detail(anchor))
+        # `labelled` means "a verdict label is on the PR that this read cannot explain": the
+        # pass must not rewrite it from a verdict it did not see. A queue word is not that
+        # -- the queue state is derivable -- and a legacy label this key signed is its own
+        # to correct.
+        foreign_verdict = any(
+            label.value in VERDICT_LABELS
+            and as_hex(label.author) != as_hex(self.self_npub)
+            for label in read.labels)
         desired = review_labels(verdict=anchor, review_card=card is not None, tip=tip,
-                                tip_at=tip_at, labelled=bool(detail.get("label") or ()),
+                                tip_at=tip_at, labelled=foreign_verdict,
                                 merged=merged)
         if anchor is not None and verdict is not None and card is not None \
                 and tuple(desired or ()) == (anchor.label,):
@@ -2725,30 +2742,78 @@ class Sync:
                 # profile, and it is the only pass that creates one.
                 report.prs["changes"] += 1
                 log.info("ngit: PR %s changes requested; the fix is its own card", pr_id[:8])
-        if desired is None:
+        # A None state is "leave the PR's label as it is": a merged PR keeps the word it was
+        # decided on, and a PR the pass has labelled but cannot read a verdict for keeps it
+        # rather than being rewritten from a read that did not happen. The bridge can still
+        # tidy its own duplicates -- a second copy of its own word says nothing new -- but it
+        # does not publish a queue state it does not know.
+        unknown_state = desired is None
+        if unknown_state and merged:
             self._save_detail(link, detail, task_id=task_id)
             return
+        if not unknown_state:
+            # Two writers, two halves. A verdict label belongs to the review key, and the
+            # publisher wrote it with the comment; this only finishes one that did not land.
+            # A queue label belongs to the bridge, and the bridge retracts only its own
+            # events: a reviewer's `approved` and a maintainer's label are signatures it
+            # cannot remove.
+            if desired and desired[0] in VERDICT_LABELS:
+                if not self._ensure_verdict_label(pr_id, verdict, desired[0], tip, read,
+                                                  report):
+                    # The verdict is in force but its public word is not: leave the labels
+                    # exactly as they are. Retracting the bridge's `review-required` here
+                    # would leave the PR with no label at all -- the half-act this split
+                    # exists to prevent.
+                    report.notes.append(
+                        f"label {pr_id[:8]}: left as it is; the verdict is {desired[0]} but"
+                        " no reviewer-signed label could be published")
+                    self._save_detail(link, detail, task_id=task_id)
+                    return
+
+        def record_state() -> None:
+            """Remember what readers now see; a failed publish leaves the old words."""
+            if unknown_state or not self.config.labels:
+                return
+            detail["label"] = list(desired or ())
+            if desired and read.relay:
+                detail["label_relay"] = read.relay
+            else:
+                detail.pop("label_relay", None)
+
         labeler = self._labeler()
         if labeler is None:
             # Nothing to publish, but the read still happened: the anchor and the verdict
             # history are what the next pass, and a re-review's brief, decide from.
+            record_state()
             self._save_detail(link, detail, task_id=task_id)
             return
-        # One label per PR, and the relays decide which event carries it. The row only says
-        # what this pass published last: a second event carrying the same word is invisible
-        # to a value test, so the survivor is chosen first and every other live event goes.
-        # A row whose own event is no longer live publishes the label again rather than
-        # leaving the PR with none.
+        if not self.self_npub:
+            report.notes.append(
+                f"label {pr_id[:8]}: no gateway key to sign a queue label with;"
+                " the verdict labels are unchanged")
+            record_state()
+            self._save_detail(link, detail, task_id=task_id)
+            return
+        bridge_desired = (tuple(desired) if desired and desired[0] in QUEUE_LABELS else ())
+        if unknown_state:
+            # Keep the newest queue word this key already has, and retire its duplicates.
+            mine = [item for item in read.labels
+                    if as_hex(item.author) == as_hex(self.self_npub)
+                    and item.value in QUEUE_LABELS]
+            if mine:
+                newest = max(mine, key=lambda item: (item.created_at, item.event_id))
+                bridge_desired = (newest.value,)
+        # One label per writer, and the relays decide which event carries it. The row says
+        # what this writer published last: a second event carrying the same word is invisible
+        # to a value test, so the survivor is chosen first and every other event by this key
+        # goes. `reconcile_labels` never returns another signer's event to retract.
         row_events = [str(event) for event in (detail.get("label_events") or ()) if event]
-        keep, stale = reconcile_labels(read.labels, desired, row_events)
-        add = tuple(desired) if desired and keep is None else ()
-        retract = [label.event_id for label in stale]
-        for event_id in row_events:
-            if keep is not None and event_id == keep.event_id:
-                continue
-            if event_id not in retract:
-                retract.append(event_id)
+        keep, superseded = reconcile_labels(read.labels, bridge_desired, row_events,
+                                            author=self.self_npub)
+        add = bridge_desired if bridge_desired and keep is None else ()
+        retract = [label.event_id for label in superseded]
         if not add and not retract:
+            record_state()
             self._save_detail(link, detail, task_id=task_id)
             return
         try:
@@ -2763,49 +2828,103 @@ class Sync:
             # is what keeps that promise when the PR's own events are no longer in the poll.
             report.prs["label_errors"] += 1
             report.errors.append(
-                f"label {pr_id[:8]} ({', '.join(desired) or 'none'}): {result.error}"[:200])
-            detail["label_pending"] = list(desired)
+                f"label {pr_id[:8]} ({', '.join(bridge_desired) or 'none'}):"
+                f" {result.error}"[:200])
+            detail["label_pending"] = list(bridge_desired)
             self._save_detail(link, detail, task_id=task_id)
             return
-        detail["label"] = list(desired)
+        detail["label_events"] = []
         if add:
             detail["label_events"] = list(result.events)
         elif keep is not None:
             # A correction pass: the event that stayed is the label, and the row names it so
             # the next pass keeps choosing the same one.
             detail["label_events"] = [keep.event_id]
-        else:
-            # A retraction-only pass: the PR carries no label now, and the row must say so
-            # or every later pass would treat it as one that never published.
-            detail["label_events"] = []
-        if desired:
-            detail["label_relay"] = read.relay
-        else:
-            detail.pop("label_relay", None)
+        record_state()
         if add:
             report.prs["labels"] += 1
-            log.info("ngit: PR %s labelled %s", pr_id[:8], ", ".join(desired))
+            log.info("ngit: PR %s labelled %s", pr_id[:8], ", ".join(bridge_desired))
             where = f" from {read.relay}" if read.relay else ""
-            report.notes.append(f"label {pr_id[:8]}: {', '.join(desired)}{where}")
-            if read.disagreement():
-                report.notes.append(
-                    f"label {pr_id[:8]}: relays disagreed ({read.disagreement()});"
-                    " the newest verdict won")
-        elif desired:
-            # The label was live and stayed; the pass only took a duplicate -- or a leftover
-            # from another writer -- off the PR.
+            report.notes.append(f"label {pr_id[:8]}: {', '.join(bridge_desired)}{where}")
+        elif bridge_desired:
+            # The queue label was live and stayed; the pass only took a duplicate -- or a
+            # leftover of its own -- off the PR.
             report.notes.append(
-                f"label {pr_id[:8]}: {', '.join(desired)}; retracted {len(retract)}"
+                f"label {pr_id[:8]}: {', '.join(bridge_desired)}; retracted {len(retract)}"
                 " other live label event(s)")
         else:
             report.notes.append(
-                f"label {pr_id[:8]}: removed {len(retract)} label(s) that did not belong")
+                f"label {pr_id[:8]}: removed {len(retract)} of the bridge's own label(s)")
         detail.pop("label_pending", None)
         if not result.retracted:
             report.notes.append(
                 f"label {pr_id[:8]}: the superseded label could not be retracted"
                 f" ({result.error}); a reader may see both")
         self._save_detail(link, detail, task_id=task_id)
+
+    def _ensure_verdict_label(self, pr_id: str, verdict: Optional[Verdict], label: str,
+                              tip: str, read: "PrRead", report: Report) -> bool:
+        """Finish the reviewer's half of an approval whose label did not land.
+
+        The publisher writes comment and label together; this runs when the comment is on
+        the PR and the label is not -- a relay that took one and refused the other, or an
+        approval published before this split existed. It only ever signs with the review
+        role's key, and only for a verdict that key itself signed. A maintainer's approval
+        is the maintainer's to label: the bridge reports a missing or disagreeing label
+        rather than putting the reviewer's name on someone else's word.
+
+        Returns whether the verdict's public word is on the PR (or is the signer's to place).
+        False is what makes the caller leave every label alone rather than retire the queue
+        word for an approval that would then have no label of its own.
+        """
+        if self.verdicts is None or not self.config.labels:
+            return False
+        review_key = as_hex(getattr(self.verdicts, "pubkey", "") or "")
+        if not review_key:
+            return False
+        author = as_hex(verdict.author) if verdict is not None else ""
+        if author != review_key:
+            newest = newest_label(read.labels)
+            if newest is None:
+                report.notes.append(
+                    f"label {pr_id[:8]}: the verdict is {label} from {npub_of(author)},"
+                    " and no label states it; the bridge does not sign one for its signer")
+            elif newest.label != label:
+                report.notes.append(
+                    f"label {pr_id[:8]}: the newest label says {newest.label}, the newest"
+                    f" verdict says {label}; the label's signer decides its own word")
+            # The verdict is the signer's, and so is its label: a maintainer's comment
+            # permits the merge without one, and the bridge does not invent a label in
+            # their name.
+            return True
+        expected = label_event(pr_id=pr_id, address=self.target.address, label=label,
+                               tip=tip)["content"]
+        if any(as_hex(item.author) == review_key and item.value == label
+               and item.content == expected for item in read.labels):
+            return True
+        ensure = getattr(self.verdicts, "ensure_label", None)
+        if ensure is None:
+            return False
+        try:
+            event_id, error = ensure(pr_id, label=label, tip=tip,
+                                     address=self.target.address)
+        except Exception as exc:  # noqa: BLE001 - a publisher may raise; the pass may not die
+            report.prs["label_errors"] += 1
+            report.errors.append(
+                f"review label {pr_id[:8]}: {type(exc).__name__}: {exc}"[:200])
+            return False
+        if error and not event_id:
+            report.prs["label_errors"] += 1
+            report.errors.append(f"review label {pr_id[:8]} ({label}): {error}"[:200])
+            return False
+        if event_id:
+            report.prs["review_labels"] += 1
+            report.notes.append(
+                f"label {pr_id[:8]}: {label}, signed by the reviewer"
+                + (f" for tip {tip[:12]}" if tip else ""))
+        if error:
+            report.notes.append(f"label {pr_id[:8]}: {error}")
+        return bool(event_id)
 
     def _save_detail(self, link: dict[str, Any], detail: dict[str, Any], *,
                      task_id: str = "") -> None:

@@ -32,13 +32,16 @@ two, `newest_verdict` reads it, so the label can show `approved` while the merge
 it -- the refusal is correct, and a re-review of the tip that is there is the answer.
 
 The merge guard uses the other half of the same read: `check_authorship` takes
-`ngit pr view <pr> --json --comments` and answers with the same rules the label pass applies
-— the newest verdict must come from a key in `ngit.reviewers` or the repository's own
+`ngit pr view <pr> --json --comments` and the PR's label events, and answers with the same
+rules the label pass applies — the newest verdict, from either a comment or an `approved` /
+`changes-requested` label, must come from a key in `ngit.reviewers` or the repository's own
 maintainers (or the review identity derived from `review_secret_file`), it must approve rather
 than ask for changes, and it must cover the
 tip the merge would land. A review the author wrote about their own work is not a second
 signature, a stranger's approval is not a review role's, and an approval of an earlier
-revision is not an approval of this one.
+revision is not an approval of this one. A label is checked exactly like a comment: the word
+without its signer is not a verdict, which is why the guard reads the event rather than the
+string `ngit pr view` renders.
 
 The tip is carried in the verdict itself: the pass appends a `Tip: <sha>` line to every
 verdict it publishes, so the merge route compares the revision the reviewer saw against the
@@ -73,7 +76,19 @@ import nostr_sdk as sdk
 from .control import as_hex
 from .crypto import parse_secret, pubkey_from_secret, sign_event
 from .fetch import fetch_many_blocking, fetch_tagged_blocking
-from .ngit_labels import APPROVED, Verdict, newest_verdict, verdict_in
+from .ngit_labels import (
+    APPROVED,
+    KIND_LABEL,
+    VERDICT_LABELS,
+    Label,
+    Verdict,
+    label_event,
+    live_label,
+    newest_label,
+    newest_verdict,
+    retraction_event,
+    verdict_in,
+)
 from .publisher import publish as publish_events
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime
@@ -249,6 +264,11 @@ class VerdictResult:
 
     `existing` is the idempotent case: the PR already carried this text from this key, so
     nothing was sent. `ok` alone would not say whether anything changed.
+
+    `event` is the verdict comment, `label_event` the kind-1985 label published beside it.
+    `ok` covers both halves: a comment that landed while its label did not is a failed act,
+    because the next pass must finish it -- the comment is found again and the label retried,
+    and no reader is left with an approval whose public word is missing.
     """
 
     ok: bool = False
@@ -256,13 +276,18 @@ class VerdictResult:
     relays: tuple[str, ...] = ()
     existing: bool = False
     error: str = ""
+    label: str = ""
+    label_event: str = ""
 
 
 #: `read(pr_id) -> [(relay, event), ...]`: the PR root's comments, per relay.
 Reader = Callable[[str], Sequence[tuple[str, Mapping[str, Any]]]]
 
-#: `publish(pr_id, body, *, created_at, author, covers_after, tip) -> VerdictResult`: what
-#: the pass calls.
+#: `read(pr_id) -> [(relay, event), ...]`: the PR's live kind-1985 events, per relay.
+LabelReader = Callable[[str], Sequence[tuple[str, Mapping[str, Any]]]]
+
+#: `publish(pr_id, body, *, created_at, author, covers_after, tip, address) -> VerdictResult`:
+#: what the pass calls. One act publishes the comment and the reviewer's label.
 VerdictPublisherFn = Callable[..., "VerdictResult"]
 
 
@@ -279,24 +304,54 @@ def relay_reader(relays: Sequence[str], *, secret: str = "",
     return read
 
 
+def label_event_reader(relays: Sequence[str], *, secret: str = "",
+                       limit: int = READ_LIMIT) -> LabelReader:
+    """The real label reader: one `#e` REQ per relay for the PR's kind-1985 events.
+
+    Reads by `e` alone, for the same reason the pass does: a label event that names the PR
+    and carries no repository `a` (the shape `ngit pr label` writes) is still this PR's
+    state, and the publisher has to see its own earlier event to replace it rather than
+    accumulate a second one.
+    """
+    urls = tuple(str(url) for url in relays if str(url or "").strip())
+
+    def read(pr_id: str) -> Sequence[tuple[str, Mapping[str, Any]]]:
+        return fetch_tagged_blocking(relays=urls, kinds=[KIND_LABEL], tag="e",
+                                     values=[str(pr_id)], limit=limit,
+                                     secret=secret or None)
+
+    return read
+
+
 class VerdictPublisher:
-    """Publish one verdict comment as the review identity, once per verdict.
+    """Publish one verdict as the review identity: the comment and the label, one act.
 
     Signing is the review role's key, never the gateway's: the guard reads the author of the
     event, and a comment signed by the identity that authored the PR is not a second
     signature. The relay set is the one the pass reads PRs from, so a reader that can see the
     PR can see its verdict.
+
+    The label is part of the act, not a second pass's work. A reader of `ngit pr list` sees
+    `approved` and knows who said it because the same key signed it; the comment carries the
+    reasoning and the tip, the label carries the word where a client renders it. If the label
+    cannot be published the act is reported failed, and the next pass finds the comment and
+    retries only the missing half -- never the other way round, because a label without its
+    comment would be an approval with no reasons and no tip.
     """
 
     def __init__(self, relays: Sequence[str], *, secret: str,
                  publish: Callable[..., dict[str, tuple[bool, Optional[str]]]] = publish_events,
                  sign: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
-                 read: Optional[Reader] = None):
+                 read: Optional[Reader] = None,
+                 read_labels: Optional[LabelReader] = None,
+                 publish_labels: bool = True):
         self.relays = tuple(str(relay) for relay in relays if str(relay or "").strip())
         self._secret = secret
         self._publish = publish
         self._sign = sign
         self._read = read or relay_reader(self.relays, secret=secret)
+        self._read_labels = read_labels or label_event_reader(self.relays, secret=secret)
+        self.publish_labels = bool(publish_labels)
         self.pubkey = pubkey_from_secret(parse_secret(secret or "")) if secret else ""
 
     # -- signing and sending -------------------------------------------
@@ -315,6 +370,11 @@ class VerdictPublisher:
         if not self.relays:
             return {}
         return self._publish(event, self.relays, secret=self._secret)
+
+    def _send_signed(self, event: dict[str, Any]
+                     ) -> tuple[str, dict[str, tuple[bool, Optional[str]]]]:
+        signed = self._signed(event)
+        return str(signed.get("id") or ""), self._send(signed)
 
     # -- reading back ---------------------------------------------------
 
@@ -358,11 +418,86 @@ class VerdictPublisher:
         return any(isinstance(event, Mapping) and str(event.get("id") or "") == event_id
                    for _relay, event in events)
 
+    def _live_labels(self, pr_id: str) -> list[Label]:
+        """This PR's live labels in the review namespace, or [] when the read failed.
+
+        A read that failed is treated as "none found": the publisher then publishes rather
+        than skipping, and a duplicate is retracted by the `reconcile_labels` pass from the
+        relay's answer on a later loop. Refusing to publish because a read timed out would
+        leave the verdict comment live and the public word missing for ever.
+        """
+        try:
+            events = self._read_labels(pr_id) or ()
+        except Exception:  # noqa: BLE001 - a read that failed is "nothing found"
+            return []
+        found: list[Label] = []
+        for _relay, event in events:
+            if not isinstance(event, Mapping):
+                continue
+            label = live_label(event)
+            if label is not None and _tag_value(event, "e") in ("", str(pr_id)):
+                found.append(label)
+        return found
+
+    # -- the label half -------------------------------------------------
+
+    def _publish_label(self, pr_id: str, *, label: str, tip: str = "",
+                       address: str = "") -> tuple[str, str]:
+        """Publish the reviewer's label, and retire the reviewer's previous one.
+
+        Returns `(event_id, error)`. The same signed event is what makes a retry idempotent:
+        the content carries the verdict word and the tip, so a live event that says exactly
+        the same thing is the one to keep rather than a reason to sign a second.
+
+        Only this key's events are retracted. Another signer's `approved` -- a maintainer's,
+        a second reviewer's -- is a second signature, not a duplicate, and NIP-09 could not
+        remove it from this key anyway.
+        """
+        if not self.publish_labels or label not in VERDICT_LABELS:
+            return "", ""
+        unsigned = label_event(pr_id=pr_id, address=address, label=label, tip=tip)
+        live = self._live_labels(pr_id)
+        mine = [item for item in live
+                if item.author.lower() == self.pubkey and item.value in VERDICT_LABELS]
+        same = next((item for item in mine if item.content == unsigned["content"]), None)
+        if same is not None:
+            keep = same.event_id
+        else:
+            try:
+                keep, results = self._send_signed(unsigned)
+            except Exception as exc:  # noqa: BLE001 - a signing/publish failure is a report line
+                return "", f"label {label}: {type(exc).__name__}: {exc}"[:200]
+            if not any(good for good, _why in results.values()):
+                reason = next((why for good, why in results.values() if not good),
+                              "no relay accepted it")
+                return "", f"label {label}: {reason}"[:200]
+        errors: list[str] = []
+        for item in mine:
+            if not item.event_id or item.event_id == keep:
+                continue
+            try:
+                _, results = self._send_signed(
+                    retraction_event(item.event_id, created_at=unsigned["created_at"]))
+            except Exception as exc:  # noqa: BLE001 - reported, never fatal to the label
+                errors.append(f"retract {item.event_id[:8]}: {type(exc).__name__}: {exc}"[:200])
+                continue
+            if not any(good for good, _why in results.values()):
+                reason = next((why for good, why in results.values() if not good),
+                              "no relay accepted it")
+                errors.append(f"retract {item.event_id[:8]}: {reason}"[:200])
+        return keep, "; ".join(errors)
+
+    def ensure_label(self, pr_id: str, *, label: str, tip: str = "",
+                     address: str = "") -> tuple[str, str]:
+        """Finish an approval whose label half did not land: the heal the pass calls."""
+        return self._publish_label(pr_id, label=label, tip=tip, address=address)
+
     # -- the call -------------------------------------------------------
 
     def __call__(self, pr_id: str, body: str, *, created_at: int = 0,
-                 author: str = "", covers_after: int = 0, tip: str = "") -> VerdictResult:
-        """Publish the verdict, unless it is already on the PR.
+                 author: str = "", covers_after: int = 0, tip: str = "",
+                 address: str = "") -> VerdictResult:
+        """Publish the verdict and its label, unless both are already on the PR.
 
         `author` is the PR author's key, written into `P`/`p` so the thread says whose work
         the verdict is about. It is advisory metadata; the authorship rule lives in
@@ -372,39 +507,58 @@ class VerdictPublisher:
         predates it does not cover the tip, so it does not stand in for this one.
 
         `tip` is the revision this verdict is about, and it is published **in** the comment
-        (`with_tip`): the merge route reads it back and refuses an approval whose tip is not
-        the branch's head, so the revision a reviewer saw is part of the record rather than
-        something the merge has to infer from timestamps.
+        (`with_tip`) and in the label: the merge route reads it back and refuses an approval
+        whose tip is not the branch's head, so the revision a reviewer saw is part of the
+        record rather than something the merge has to infer from timestamps.
+
+        `address` is the repository coordinate the label names; empty is a deployment whose
+        repository has no NIP-34 address, and the label then cannot be published either.
         """
         if not self.relays:
             return VerdictResult(error="no relays to publish a verdict to")
         if not self._secret:
             return VerdictResult(error="no review identity to sign with")
         published = with_tip(body, tip)
+        stated = verdict_in(published) or ""
         existing = self._published(pr_id, published, covers_after=covers_after)
         if existing:
-            return VerdictResult(ok=True, event=existing, relays=self.relays, existing=True)
-        try:
-            signed = self._signed(comment_event(pr_id=pr_id, body=published,
-                                               created_at=created_at,
-                                               author=as_hex(author) or str(author or "")))
-        except Exception as exc:  # noqa: BLE001 - a signing failure is a report line
-            return VerdictResult(error=f"{type(exc).__name__}: {exc}"[:200])
-        event_id = str(signed.get("id") or "")
-        try:
-            results = self._send(signed)
-        except Exception as exc:  # noqa: BLE001 - a publisher may raise; the pass may not die
-            return VerdictResult(error=f"{type(exc).__name__}: {exc}"[:200])
-        landed = tuple(relay for relay, (good, _why) in results.items() if good)
-        if not landed:
-            reason = next((why for good, why in results.values() if not good),
-                          "no relay accepted it")
-            return VerdictResult(error=str(reason or "no relay accepted it")[:200])
-        if not self._seen(pr_id, event_id):
-            return VerdictResult(
-                error="the verdict was signed and accepted, but no relay served it back "
-                      "on the PR; the next pass asks again", relays=landed)
-        return VerdictResult(ok=True, event=event_id, relays=landed)
+            event_id = existing
+            landed = self.relays
+        else:
+            try:
+                signed = self._signed(comment_event(pr_id=pr_id, body=published,
+                                                   created_at=created_at,
+                                                   author=as_hex(author) or str(author or "")))
+            except Exception as exc:  # noqa: BLE001 - a signing failure is a report line
+                return VerdictResult(error=f"{type(exc).__name__}: {exc}"[:200])
+            event_id = str(signed.get("id") or "")
+            try:
+                results = self._send(signed)
+            except Exception as exc:  # noqa: BLE001 - a publisher may raise; the pass may not die
+                return VerdictResult(error=f"{type(exc).__name__}: {exc}"[:200])
+            landed = tuple(relay for relay, (good, _why) in results.items() if good)
+            if not landed:
+                reason = next((why for good, why in results.values() if not good),
+                              "no relay accepted it")
+                return VerdictResult(error=str(reason or "no relay accepted it")[:200])
+            if not self._seen(pr_id, event_id):
+                return VerdictResult(
+                    error="the verdict was signed and accepted, but no relay served it back "
+                          "on the PR; the next pass asks again", relays=landed)
+        label_event_id, label_error = self._publish_label(
+            pr_id, label=stated, tip=tip, address=address)
+        if label_error and not label_event_id:
+            # The comment is the record and the merge guard can read it; the public word is
+            # missing, so the act is not finished. The next pass finds the comment and
+            # retries only this half.
+            return VerdictResult(ok=False, event=event_id, relays=tuple(landed),
+                                 existing=bool(existing), label=stated,
+                                 error=f"the verdict landed but its label did not ({label_error})"
+                                 [:200])
+        return VerdictResult(ok=True, event=event_id, relays=tuple(landed),
+                             existing=bool(existing), label=stated,
+                             label_event=label_event_id,
+                             error=(f"label: {label_error}"[:200] if label_error else ""))
 
 
 # -- the merge guard's half ----------------------------------------------------
@@ -430,6 +584,9 @@ class Authorship:
     covers: str = ""
     tip: str = ""
     reviewers: int = 0
+    #: Which artefact stated the verdict: `comment` or `label`. A reader that sees the
+    #: word `approved` in a client should be able to find out what said it.
+    source: str = ""
 
     @property
     def label(self) -> str:
@@ -462,12 +619,23 @@ def _as_verdict_events(comments: Iterable[Any]) -> list[dict[str, Any]]:
 
 
 def check_authorship(view: Mapping[str, Any], *, reviewers: Sequence[str] = (),
-                     tip: str = "") -> Authorship:
+                     tip: str = "", labels: Iterable[Label] = (),
+                     tip_at: int = 0) -> Authorship:
     """Whether `ngit pr view --json --comments` carries a verdict that permits a merge.
 
-    The comment is parsed once (`newest_verdict`, the same parse the label pass uses) and then
-    asked four questions in the order a reader would: who signed it, whether that key is a
-    permitted reviewer, whether they approved, and which revision they approved.
+    Two artefacts state a verdict, and the newest one wins: a kind-1111 comment
+    (`newest_verdict`) and a kind-1985 `approved`/`changes-requested` label
+    (`newest_label`). Both are read, because a person who sets the label in a client has said
+    the word where `ngit pr list` renders it, and making them repeat it as a comment is how
+    an approval gets lost. The label's signer is checked exactly like the comment's: it must
+    be a permitted reviewer, not the PR's author, and it must say `approved`.
+
+    A comment's approval must name the tip it covers (`Tip:`); that is a statement about a
+    commit, and the merge route compares it with the branch head. A label's approval either
+    names a tip in its own content (the review bot writes one) or is as new as the current
+    tip event: a label is attached to the PR as it stands, so a maintainer who labels the
+    current revision has approved it without copying a hash. A label older than the tip event
+    approved an earlier one and is refused -- that is the revision `stale` is about.
 
     `reviewers` is the resolved verdict allowlist -- the repository's maintainers, then
     `ngit.reviewers`, then the review role -- resolved by one function (`cli.review_allowlist`)
@@ -485,12 +653,22 @@ def check_authorship(view: Mapping[str, Any], *, reviewers: Sequence[str] = (),
     -- an operator checking a specific revision deliberately means exactly that one.
     """
     author = str(view.get("author") or "")
-    newest = newest_verdict(_as_verdict_events(view.get("comments") or ()))
+    comment = newest_verdict(_as_verdict_events(view.get("comments") or ()))
+    labelled = newest_label(labels)
+    source = "comment"
+    newest = comment
+    if labelled is not None and (
+            comment is None
+            or (labelled.created_at, labelled.event_id) > (comment.created_at,
+                                                           comment.event_id)):
+        newest = labelled
+        source = "label"
     allowed = {as_hex(value) for value in reviewers if str(value or "").strip()}
     tip = str(tip or view.get("tip") or "").strip().lower()
+    tip_at = int(tip_at or view.get("tip_at") or 0)
     if newest is None:
-        return Authorship(why="no verdict on the PR", author=author, tip=tip,
-                          reviewers=len(allowed))
+        return Authorship(why="no verdict on the PR: no comment and no label states one",
+                          author=author, tip=tip, reviewers=len(allowed))
     if not newest.readable:
         return Authorship(why="the newest verdict states a verdict that cannot be read",
                           author=author, verdict=newest, tip=tip, reviewers=len(allowed))
@@ -498,53 +676,68 @@ def check_authorship(view: Mapping[str, Any], *, reviewers: Sequence[str] = (),
     if not who:
         return Authorship(why=f"the verdict's author {newest.author!r} is not a key",
                           author=author, verdict=newest, event=newest.event_id, tip=tip,
-                          reviewers=len(allowed))
+                          reviewers=len(allowed), source=source)
     if who == as_hex(author):
         return Authorship(why=f"the newest verdict is the PR author's own ({_npub(author)});"
                               " a merge needs a verdict from a different npub",
                           author=author, verdict=newest, event=newest.event_id, tip=tip,
-                          reviewers=len(allowed))
+                          reviewers=len(allowed), source=source)
     if not allowed:
         return Authorship(why="no reviewer is configured (`ngit.reviewers`, or a maintainer of"
                               " the repository), so no verdict permits a merge",
-                          author=author, verdict=newest, event=newest.event_id, tip=tip)
+                          author=author, verdict=newest, event=newest.event_id, tip=tip,
+                          source=source)
     if who not in allowed:
         return Authorship(
             why=(f"the newest verdict was signed by {_npub(newest.author)}, which is not a"
                  " configured reviewer (`ngit.reviewers`) and not a maintainer of the"
                  " repository; a merge needs a verdict from a permitted reviewer"),
             author=author, verdict=newest, event=newest.event_id, tip=tip,
-            reviewers=len(allowed))
+            reviewers=len(allowed), source=source)
     if newest.label != APPROVED:
         return Authorship(
             why=(f"the newest verdict from {_npub(newest.author)} asks for changes"
                  f" ({newest.label}); a merge does not overrule it -- review the fix and"
                  " approve the tip first"),
             author=author, verdict=newest, event=newest.event_id, tip=tip,
-            reviewers=len(allowed))
+            reviewers=len(allowed), source=source)
     covers = verdict_tip(newest.body)
+    if not covers and source == "label":
+        # A label is attached to the PR as it stands. One published after the event that
+        # named the current tip covers that tip; one published before it is an approval of
+        # an earlier revision, and the bridge marks it `stale`.
+        if tip_at and newest.created_at and newest.created_at >= tip_at:
+            covers = tip
+        elif (comment is not None and comment.label == newest.label
+              and as_hex(comment.author) == who):
+            # The same signer's comment supplies the tip the label's own content omits.
+            covers = verdict_tip(comment.body)
     if not covers:
+        why = (f"the approval from {_npub(newest.author)} does not name the tip it covers;"
+               " the merge cannot show it covers the current revision -- ask for a re-review")
+        if source == "label":
+            why = (f"the approval label from {_npub(newest.author)} names no tip and was"
+                   " published before the PR's current revision, so the merge cannot show it"
+                   " covers what would land -- label the new tip, or approve it by comment"
+                   " naming the tip")
         return Authorship(
-            why=(f"the approval from {_npub(newest.author)} does not name the tip it covers;"
-                 " the merge cannot show it covers the current revision -- ask for a"
-                 " re-review"),
-            author=author, verdict=newest, event=newest.event_id, tip=tip,
-            reviewers=len(allowed))
+            why=why, author=author, verdict=newest, event=newest.event_id, tip=tip,
+            reviewers=len(allowed), source=source)
     if not tip:
         return Authorship(
             why=("the PR's current tip could not be read from its events (no revision or"
                  " root names one) and none was given, so the approval cannot be matched"
                  " to a revision"),
             author=author, verdict=newest, event=newest.event_id, covers=covers,
-            reviewers=len(allowed))
+            reviewers=len(allowed), source=source)
     if not same_commit(covers, tip):
         return Authorship(
             why=(f"the approval covers tip {short(covers)}, but the PR is now at"
                  f" {short(tip)}: review the new tip before merging"),
             author=author, verdict=newest, event=newest.event_id, covers=covers, tip=tip,
-            reviewers=len(allowed))
+            reviewers=len(allowed), source=source)
     return Authorship(ok=True, author=author, verdict=newest, event=newest.event_id,
-                      covers=covers, tip=tip, reviewers=len(allowed))
+                      covers=covers, tip=tip, reviewers=len(allowed), source=source)
 
 
 def _npub(key: str) -> str:
@@ -583,6 +776,16 @@ TipSource = Callable[[str], "Tip"]
 #: How many revisions one tip read asks each relay for. A revision is a force-push, not a
 #: commit; this is a ceiling, not a page.
 TIP_READ_LIMIT = 100
+
+
+@dataclass(frozen=True)
+class RelayReads:
+    """Where a PR's own events are read from: the pass's relay set and the repo's address."""
+
+    relays: tuple[str, ...] = ()
+    secret: Optional[str] = None
+    address: str = ""
+    error: str = ""
 
 
 def read_tip(pr_id: str, *, relays: Sequence[str], secret: Optional[str] = None,
@@ -737,41 +940,89 @@ def repository_announcement(repo: str | Path) -> "RepoRef":
         return RepoRef()
 
 
-def repository_tip_source(config: Mapping[str, Any], announcement: "RepoRef",
-                          repo: str | Path) -> tuple[Optional[TipSource], str]:
-    """The reader that answers what revision a PR is at, and why when there is none.
+def repository_relay_reads(config: Mapping[str, Any], announcement: "RepoRef") -> "RelayReads":
+    """Where the PR's own events live, and the key to read an auth-gated relay with.
 
     The relay set is the pass's: an explicit `ngit.relays`, else the checkout's own
-    announcement hints, then the gateway's read set (`relays.read`). The address comes from
-    the same announcement, so a checkout that is not announced on Nostr gets no reader:
-    there is nowhere to ask, and the guard says so rather than judging an approval against
-    a tip it could not read.
+    announcement hints, then the gateway's read set (`relays.read`). The address is the
+    announcement's coordinate, so a label read can scope itself the way the pass does. A
+    checkout that is not announced has nowhere to ask, and the caller says so rather than
+    judging an approval against a tip it could not read.
     """
     from .cli import read_relays, secret_from  # noqa: PLC0415 - cli imports this module
     from .ngit_config import BridgeConfig  # noqa: PLC0415 - same reason, one level down
 
-    path = str(repo or ".")
     if not announcement.address:
-        return None, (f"{path} is not an announced NIP-34 repository, so the relays its PRs"
-                      " live on are unknown")
+        return RelayReads(error=("the checkout is not an announced NIP-34 repository, so the"
+                                 " relays its PRs live on are unknown"))
     ngit_cfg = BridgeConfig.from_config((config or {}).get("ngit"))
-    cfg = dict(config or {})
     relays = (ngit_cfg.relays or tuple(dict.fromkeys(
-        (*announcement.relays, *read_relays(cfg))))[:8])
+        (*announcement.relays, *read_relays(dict(config or {})))))[:8])
     if not relays:
-        return None, ("no relays to read the PR's events from (ngit.relays, the repository"
-                      " announcement's hints, or relays.read)")
+        return RelayReads(address=announcement.address,
+                          error=("no relays to read the PR's events from (ngit.relays, the"
+                                 " repository announcement's hints, or relays.read)"))
     try:
-        secret = secret_from(cfg) or None
+        secret = secret_from(dict(config or {})) or None
     except (SystemExit, OSError):
         # Reading a repository's public events needs no identity; the key is only what a
         # NIP-42-gated relay asks for, and a box without one still gets the read.
         secret = None
+    return RelayReads(relays=tuple(relays), secret=secret, address=announcement.address)
+
+
+def repository_tip_source(config: Mapping[str, Any], announcement: "RepoRef",
+                          repo: str | Path) -> tuple[Optional[TipSource], str]:
+    """The reader that answers what revision a PR is at, and why when there is none.
+
+    Thin over `repository_relay_reads`, so the tip and the labels are read from one relay
+    set: an approval's `Tip:` and the label that carries it cannot come from different views
+    of the repository.
+    """
+    path = str(repo or ".")
+    reads = repository_relay_reads(config, announcement)
+    if reads.error:
+        return None, f"{path}: {reads.error}"
 
     def tip_of(root: str) -> Tip:
-        return read_tip(root, relays=relays, secret=secret)
+        return read_tip(root, relays=reads.relays, secret=reads.secret)
 
     return tip_of, ""
+
+
+def read_labels(pr_id: str, *, relays: Sequence[str], address: str = "",
+                secret: Optional[str] = None,
+                reader: Optional[Callable[[Sequence[str]], Any]] = None
+                ) -> tuple[Label, ...]:
+    """The PR's live kind-1985 labels, with their signers, from the relays.
+
+    `ngit pr view --json` renders a label as a string, which cannot say who signed it, and
+    the guard's whole question about a label is its signer. So the labels are read the way
+    the bridge reads them -- by `e` alone, then scoped to this repository's `a` -- and the
+    guard gets the same `Label` objects the label pass uses.
+
+    A read that fails is an empty answer, not a crash: the comment half of the verdict is
+    still evaluated, and a PR whose only approval is a label is then refused rather than
+    merged on a read that did not happen.
+    """
+    from .ngit import RelayLabels  # noqa: PLC0415 - ngit imports this module; one level down
+
+    root = str(pr_id or "").strip()
+    urls = tuple(str(url) for url in relays if str(url or "").strip())
+    if not root or not urls:
+        return ()
+    try:
+        if reader is not None:
+            state = reader([root])
+        else:
+            state = RelayLabels(urls, address, secret=secret).read([root])
+    except Exception as exc:  # noqa: BLE001 - a failed read refuses more, never less
+        print(f"note: the PR's labels could not be read ({type(exc).__name__}: {exc});"
+              " only its comments count", file=sys.stderr)
+        return ()
+    found = getattr(state, "prs", {}) or {}
+    read = found.get(root)
+    return tuple(getattr(read, "labels", ()) or ())
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -821,6 +1072,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     reviewers = permitted_reviewers(config, maintainers=announcement.maintainers)
     # The tip, from the record rather than from a ref: `ngit pr apply` lands the commit the
     # PR event carries, and this repository's remote does not advertise `pr/*` at all.
+    reads = repository_relay_reads(config, announcement)
     tips: Optional[TipSource] = None
     tip_why = ""
     if not args.tip:
@@ -838,20 +1090,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         why = str(view.get("tip_error") or "") or tip_why or "the PR's events name none"
         print(f"FAIL the PR's current tip could not be read: {why}", file=sys.stderr)
         return EXIT_UNREADABLE
-    found = check_authorship(view, reviewers=reviewers, tip=tip)
+    # A label is a verdict too, and the guard has to know who signed it: `ngit pr view`
+    # renders only the words. Read the events the way the label pass does, from the same
+    # relays the tip came from; a read that fails leaves only the comment half.
+    labels: tuple[Label, ...] = ()
+    if reads.relays:
+        from .ngit import event_hex  # noqa: PLC0415 - one level down
+        root = event_hex(str(view.get("id") or args.pr))
+        if root:
+            labels = read_labels(root, relays=reads.relays, address=reads.address,
+                                 secret=reads.secret)
+    found = check_authorship(view, reviewers=reviewers, tip=tip, labels=labels)
     if args.json:
         print(json.dumps({"ok": found.ok, "why": found.why, "pr_author": found.author,
                           "verdict": found.label, "event": found.event,
-                          "signer": found.signer, "covers": found.covers,
-                          "tip": found.tip, "reviewers": found.reviewers}, indent=2))
+                          "source": found.source, "signer": found.signer,
+                          "covers": found.covers, "tip": found.tip,
+                          "reviewers": found.reviewers}, indent=2))
     elif found.ok:
+        said = "label" if found.source == "label" else "comment"
         print(f"OK   {short(args.pr)} carries an approval from {found.signer}"
-              f" covering tip {short(found.covers)}")
+              f" (a {said}) covering tip {short(found.covers)}")
     else:
         print(f"REFUSED: {found.why}", file=sys.stderr)
         print("  A merge needs an approving verdict from a permitted reviewer"
-              " (`ngit.reviewers`, or a maintainer of the repository) that names the tip it"
-              " covers.", file=sys.stderr)
+              " (`ngit.reviewers`, or a maintainer of the repository) -- a comment naming"
+              " the tip it covers, or an `approved` label on the revision being merged.",
+              file=sys.stderr)
     return 0 if found.ok else EXIT_REFUSED
 
 

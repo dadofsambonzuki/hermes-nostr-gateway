@@ -38,13 +38,15 @@ ngit:
                            # count) and the review key (see "A merge needs a second signature"
                            # in working-on-this-repo.md)
   verdicts: true           # false = read no verdict and finish no card by one
-  labels: true             # publish each PR's review state as a NIP-34 label (see below)
+  labels: true             # publish the bridge's queue words as a NIP-34 label (see below);
+                           # the verdict words travel with the verdict, signed by the review role
   ready_label: ready       # an issue is queued only when a trusted npub labels it this
   mentions: true           # an @mention in an issue/PR comment becomes a reply task
   mention_assignee: default  # profile a mention reply task is dispatched to
   reply_secret_file: /path/to/reply.json  # key a reply is signed with; default identity.secret_file
   verdicts: true           # publish the review card's verdict on the PR as a kind-1111
-                           # comment, signed by the review role; inert until the key below
+                           # comment and a kind-1985 label, signed by the review role;
+                           # inert until the key below
   # review_secret_file: /etc/hermes-nostr-gateway/review.json
                            # the review role's key (nsec or hex): outside every checkout,
                            # mode 0600 -- the same rule as --nsec-file below
@@ -602,9 +604,9 @@ Three properties the pass keeps:
   hand-published comment that names no `Tip:` is published once more with the marker added:
   the words are already on the thread, but an approval the merge route cannot match to a
   revision is not one it can act on.) When the hand comment is the newer of the two, it is the
-  one `newest_verdict` reads, so the PR can show `approved` in its label column while the merge
-  still refuses it: the refusal is correct, and the answer is a re-review of the tip that is
-  there.
+  one `newest_verdict` reads, and the merge still refuses it until it names a tip the branch
+  carries: the refusal is correct, and the answer is a review of the tip that is there. The
+  label is the signer's to set; the bridge does not invent one for a verdict it did not sign.
 - **Read back before it is recorded.** A relay's OK is not the thread: the pass fetches the
   PR's comments again and records the verdict only when the event is on the PR. A failure is
   reported as an error and retried on the next poll; it never holds the cursor.
@@ -628,66 +630,82 @@ is a no-op once the card is queued and cannot loop.
 
 ## The label on the PR
 
-`ngit pr list` has a LABELS column, and it is where a reader looks before opening anything. The
-bridge keeps it current, so "waiting on a review", "approved" and "changes asked for" are on
-the PR rather than only in a task comment. Three words, one namespace, and one label per PR:
+`ngit pr list` has a LABELS column, and it is where a reader looks before opening anything.
+Two writers keep it current, one namespace, four words:
 
-| label | when |
-| --- | --- |
-| `review-required` | no verdict yet, or a revision since the last one — what a new PR gets |
-| `changes-requested` | the newest verdict asks for changes |
-| `approved` | the newest verdict approves it; merging is still the operator's |
+| label | who signs it | when |
+| --- | --- | --- |
+| `review-required` | the bridge (the gateway's key) | no verdict yet — what a new PR gets |
+| `stale` | the bridge | a verdict exists, and it does not cover the tip the PR carries |
+| `changes-requested` | the reviewer (the same key as the verdict comment) | the newest verdict asks for changes |
+| `approved` | the reviewer | the newest verdict approves that revision; merging is still the operator's |
 
 `in-review` is deliberately gone: an open PR with a review card already *is* in review, and a
 second word for "a reviewer is looking at it" says nothing a reader cannot see on the board.
-`stale` is gone the same way — a revision after a verdict means `review-required`, which says
-the same thing in the one word a reader has to look at.
+`stale` is not `review-required`: the first says an approval was given and no longer covers the
+head, the second says nobody has approved anything yet. They were one word while one writer
+published both; a reviewer's old `approved` cannot be retracted by the bridge's key, so the two
+sit together as a legible history rather than an argument.
+
+**The reviewer publishes both artefacts, and the bridge only reads the verdict labels.** The
+reviewer's publisher signs the kind-1111 comment and the kind-1985 label in one act, with the
+review identity's key (see "The verdict on the PR"). The label's content carries the same
+`Tip: <sha>` line as the comment, so the public word is checkable on its own. The bridge never
+signs `approved` or `changes-requested`: a verdict it published would be the implementer's
+identity approving the work it is meant to check. What the bridge does is read the label with
+its signer, report a disagreement between the newest verdict and the newest label, and — when
+the comment landed and the label did not — ask the review publisher to finish the missing half.
+
+**The bridge keeps the queue words.** `review-required` on a new proposal or a revision, and
+`stale` when an approval no longer covers the head, are statements about the queue rather than
+about the code, so the gateway's key signs them. Each writer reconciles only its own events:
+NIP-09 deletion is effective for its own key, and a maintainer's label is sticky. The bridge
+retracts a duplicate queue word or a legacy verdict label it signed itself; it leaves every
+other key's event alone, including a reviewer's superseded `approved`.
 
 **The verdict is read from the PR root, not from the board.** The bridge publishes the review
 card's verdict as a NIP-22 kind-1111 comment on the PR (root `E` = the PR, signed by the review
-identity — see "The verdict on the PR"), and the label pass reads the newest verdict comment off
-the PR root. The newest verdict wins — **from a configured reviewer**. The `reviewers` list (or
-the review key it is derived from) is applied in the relay read and again on the parsed comment;
-an empty list means no verdict is in force, and no card is finished or re-queued by one.
-The card is the queue and the PR is the record: a reader of the label can fetch the comment it
-was derived from, and a verdict nobody published leaves the label where it was rather than
+identity — see "The verdict on the PR"), and the label pass reads the newest verdict off the PR
+root. The newest verdict wins — **from a configured reviewer**. The `reviewers` list (or the
+review key it is derived from) is applied in the relay read and again on the parsed comment; an
+empty list means no verdict is in force, and no card is finished or re-queued by one. The card
+is the queue and the PR is the record: a reader of the label can fetch the comment it was
+derived from, and a verdict nobody published leaves the label where it was rather than
 publishing a state the PR itself does not carry.
 
 **The same read finishes the card.** The verdict a label is derived from is the review's end,
 so the pass applies it to the PR's card in the same step: `approved` completes the card with
-the verdict as its result (the merge stays the operator's, and the `approved` label is what
-the merge route reads), and `changes-requested` opens the fix card the verdict asks for — one
-card per verdict event, with the findings, on the implementer's desk — while the review card
-stays parked on the verdict until a revision reopens it. One rule decides both — a verdict
-covers the tip it was given for — so a revision that moves the tip leaves the label at
-`review-required` and the card untouched until a reviewer reads the new tip. Only a card the
-bridge parked, or one in the `review` lane, is acted on: a card blocked on a person's question
-is never finished or re-queued by a verdict, however green it is.
+the verdict as its result (the merge stays the operator's, and the `approved` label is the
+public half), and `changes-requested` opens the fix card the verdict asks for — one card per
+verdict event, with the findings, on the implementer's desk — while the review card stays
+parked on the verdict until a revision reopens it. One rule decides both — a verdict covers
+the tip it was given for — so a revision that moves the tip leaves the label at `stale` (or
+`review-required`, if nothing was approved) and the card untouched until a reviewer reads the
+new tip. Only a card the bridge parked, or one in the `review` lane, is acted on: a card
+blocked on a person's question is never finished or re-queued by a verdict, however green it
+is.
 
-**One writer.** The label pass — the sync that walks `ngit_links` — is the only thing that
-writes a label. It reads each open PR's verdict comments and the label events the PR currently
-carries off the same relay set it publishes to, decides the one label that belongs there,
-publishes it and retracts every other label event the PR carries — including one an earlier
-writer left (`in-review`, `stale`, a second word from a version with more of them), one this
-bridge's link row never recorded, and a second event carrying the same value (two publishes
-racing; a test by value cannot see the pair). The survivor is chosen first — the row's own
-event when the relays still serve it, otherwise the newest live one — and the rest are
-retracted. A row that says the label is there is not evidence the relays still hold it: when
-no live event carries the word, the pass publishes it again. That is what makes a leftover a
-one-pass correction rather than a manual cleanup. The link row only remembers what this pass
-published, so a poll with no news publishes nothing. A merge leaves the last verdict in place:
-it is the verdict the merge was decided on.
+**One pass corrects each writer's own leftovers.** The label pass walks `ngit_links`, reads
+each open PR's verdict and the label events the PR carries off the same relay set it publishes
+to, and decides the queue word that belongs there. It publishes that word with the gateway's
+key and retracts every other live event **by that key** — including a second event carrying
+the same value (two publishes racing; a test by value cannot see the pair) and a verdict word
+an earlier version of the bridge signed. The survivor is chosen first — the row's own event
+when the relays still serve it, otherwise the newest live one — and the rest are retracted. A
+row that says the label is there is not evidence the relays still hold it: when no live event
+carries the word, the pass publishes it again. A merge leaves the last verdict in place: it is
+the verdict the merge was decided on.
 
-**The label and the merge guard ask the same question with the same list.** Both read the
-newest verdict from the PR root, and both accept it only from a key `ngit.reviewers` names (or
-the review identity that list is derived from) — one resolver, `cli.reviewer_keys`, feeds the
-label pass and the merge route alike. What they do with the answer differs by one step, and the
-gap is deliberate: the label reports the verdict (**`approved`**) as soon as a permitted
-reviewer says so, while `scripts/merge_pr.sh` additionally requires that the verdict names the
-tip the merge would land. So a PR approved at an earlier revision reads `approved` on the
-column and is still refused a merge (exit 9) until somebody reviews the tip that is there now;
-a stranger's or the author's own verdict moves neither. The label is the state, the guard is
-the safety, and the guard is the authority when the two disagree.
+**The label and the merge guard ask the same question with the same list.** Both accept a
+verdict only from a key the verdict allowlist names, and both read the label's signer as well
+as the comment's. What they do with the answer differs by one step, and the gap is deliberate:
+the label reports the verdict (`approved`) as soon as a permitted reviewer says so, while
+`scripts/merge_pr.sh` additionally requires that the verdict covers the tip the merge would
+land — a comment by its `Tip:` line, a label by its own `Tip:` line or by being newer than the
+event that named the current head. So a PR approved at an earlier revision reads `stale` on
+the column and is still refused a merge (exit 9) until somebody reviews the tip that is there
+now; a stranger's or the author's own verdict moves neither. The label is the state, the guard
+is the safety, and the guard is the authority when the two disagree.
 
 **A verdict that cannot be read does not fall back.** If the newest comment states a verdict in
 words the bridge does not recognise, the label is left untouched and the pass records the event
@@ -706,13 +724,16 @@ Two things about the format were measured against ngit 3.0.5 and decide how it i
   namespace of the bridge's own does not appear in the column at all. One kind-1985 event
   carries `L=#t`, `l=<label>,#t`, the repository's `a` and the PR's `e`.
 - A later label does **not** supersede an earlier one: ngit merges `#t` labels, so publishing
-  `approved` over `review-required` shows both. The bridge therefore retracts the label it is
-  replacing with a NIP-09 kind-5, sent to every relay it published the label to. Without that
-  the column accumulates a history and a superseded `approved` still reads as a green light.
+  `approved` over `review-required` shows both. Each writer therefore retracts the event it is
+  replacing with a NIP-09 kind-5, sent to every relay it published to — and only its own. The
+  reviewer's new verdict label replaces the reviewer's previous one; the bridge's queue word
+  replaces the bridge's previous one. Without the retraction the column accumulates a history,
+  and a superseded `approved` still reads as a green light.
 
 A PR with no verdict and no review card carries **no label at all** (reviews turned off, or a
 card that could not be made): nothing says a review is coming, and a label would be the bridge
-inventing one. Any label left on such a PR is retracted.
+inventing one. The bridge retracts its own labels on such a PR; another key's event is left to
+its signer.
 
 A reader with a cached checkout may still show the previous label until ngit refreshes its
 `.git/nostr-cache.lmdb`: the events on the relays are the state, and the cache is a copy of

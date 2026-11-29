@@ -747,6 +747,9 @@ operator publishes an event is a card that was never actually gated by a merge.
 
 ## Three labels, one writer
 
+*Superseded by "The reviewer signs its own verdict; the bridge signs the queue" at the end of
+this file: there are now two writers and four words, and the verdict labels are the reviewer's.*
+
 A PR's review state is one of three words — `review-required`, `changes-requested`, `approved`
 — and the label pass is the only thing that writes it. `in-review` and `stale` are retired: an
 open PR with a review card already *is* in review, and a revision that leaves a verdict behind
@@ -1817,3 +1820,48 @@ cost every future verb two files. Recorded here so the next batch report does no
 the review can read: a change that edits all three is usually several changes wearing one branch,
 and the ones that genuinely need it should name the surface they cross in their description. Most
 do not need to.
+
+## The reviewer signs its own verdict; the bridge signs the queue
+
+The label pass used to be one writer with the gateway's key: it read the review's verdict and
+published `approved` or `changes-requested` in the gateway's name. On a PR the gateway's own
+identity had opened, that made the implementer sign the approval it was meant to be checked by —
+two identities performing one act, and the wrong one holding the pen. `ngit pr list` showed the
+word, and nothing in the column said whose it was.
+
+**The reviewer publishes both artefacts in one act.** The publisher that already signs the
+kind-1111 verdict comment now signs the kind-1985 label with the same review key, in the same
+call. The label's content carries the `Tip: <sha>` line, so the public artefact is checkable
+without the comment beside it; the comment carries the reasoning and the findings. A reader who
+sees `approved` can fetch both and find the same signature on them. If either half cannot be
+published the act is reported failed: the comment is the record and is published first, the
+label is retried on the next pass, and no path publishes a verdict label without its comment —
+a label alone would be permission with no reasons and no tip.
+
+**The bridge keeps the queue's words.** `review-required` on a new proposal or a revision, and
+`stale` when an approval no longer covers the head, are statements about the queue rather than
+about the code, and the gateway's key signs them. `stale` returns because the reviewer's old
+`approved` cannot be retracted by another key: a revision leaves `approved` and `stale` side by
+side, which is a legible history, where `approved` beside `review-required` was an argument
+about which word meant what.
+
+**Each writer corrects only its own events.** NIP-09 deletion is effective for the key that
+signed the event, and a maintainer's label is sticky. The pass reads every live label and its
+signer, publishes or retracts with the gateway's key, and never returns another key's event for
+retraction. A hand-set label a maintainer owns therefore survives a reconciliation, and a
+reviewer's superseded approval survives the bridge's queue change. The pass may report that the
+newest verdict and the newest label disagree; it does not resolve the disagreement by deleting a
+signature it does not hold.
+
+**A verdict label is an approval on its own.** `check_authorship` accepts either artefact: a
+comment starting `Verdict: approved` naming its tip, or the newest kind-1985 `approved` label
+whose signer is a permitted reviewer and not the PR's author. A label published after the event
+that named the current head covers that head; a label the reviewer's publisher wrote carries its
+own `Tip:`; a label older than the head is the revision `stale` is about. The author cannot
+approve their own work by either route, a label with no permitted signer is not an approval, and
+the newest statement wins whichever kind it is.
+
+The alternative — the bridge signing verdict labels in the reviewer's name — was rejected: the
+signature would claim an act nobody performed. The alternative of keeping one writer and one
+key was rejected for the reason the card was written: on this repository the gateway is often
+the PR's author, so the approval would always be self-signed.
