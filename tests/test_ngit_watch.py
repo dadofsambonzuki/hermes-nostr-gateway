@@ -16,7 +16,7 @@ import pytest
 
 from hermes_nostr_gateway import gateway as gateway_mod
 from hermes_nostr_gateway import ngit_watch as watch
-from hermes_nostr_gateway.ngit import DEFAULT_WATCH_DEBOUNCE_S, BridgeConfig
+from hermes_nostr_gateway.ngit_config import DEFAULT_WATCH_DEBOUNCE_S, BridgeConfig
 from hermes_nostr_gateway.ngit_watch import KIND_PR_UPDATE
 from hermes_nostr_gateway.projects import ProjectMap
 

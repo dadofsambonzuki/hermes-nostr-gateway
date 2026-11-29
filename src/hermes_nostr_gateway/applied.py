@@ -6,7 +6,7 @@ landed on, however cleanly the change applied. A forge that fast-forwards (`git 
 `gh pr merge`) makes ancestry the whole answer; this repository's only merge route makes it
 useless. The bridge therefore asks in order:
 
-1. **the record** -- a kind-1631 `applied` status naming the PR. `ngit.Sync` reads it and
+1. **the record** -- a kind-1631 `applied` status naming the PR. `ngit_pass.Sync` reads it and
    never reaches this module for a PR the relay already answered;
 2. **the content** -- does the base branch already carry the patches the proposal adds?
    ``git patch-id`` hashes a diff with the line numbers stripped, so a replayed, rebased or
@@ -15,7 +15,7 @@ useless. The bridge therefore asks in order:
    checked first and not trusted alone.
 
 ``probe()`` answers (2) and (3); the record is the caller's. Nothing here decides policy:
-``ngit.Sync`` asks, and writes what came back on the card and in the refusal.
+``ngit_pass.Sync`` asks, and writes what came back on the card and in the refusal.
 """
 
 from __future__ import annotations

@@ -75,8 +75,9 @@ verdict queues a fix card".
   itself parked it (`Verdict:`/`Revision:` in the reason), in which case the revision reopens
   it; an `applied` PR is final, so a late revision cannot revive it.
 
-**Enforced in** `_fold_repeats`/`_fold_root` and `_revisions` in
-`src/hermes_nostr_gateway/ngit.py`, the `ngit:pr:<root>` idempotency key on the card, and
+**Enforced in** `fold_repeats`/`_fold_root` in `src/hermes_nostr_gateway/ngit_fold.py`, the
+pass's `Sync._revisions` in `src/hermes_nostr_gateway/ngit_pass.py`, the `ngit:pr:<root>`
+idempotency key on the card, and
 `Board.reopen` in `src/hermes_nostr_gateway/kanban.py`. `tests/test_ngit.py` pins one card
 across two passes, a republished proposal and a revision of a `done` card — and, since the
 queue grew a duplicate review card for a re-push, the two real kind-1618 roots it published
@@ -166,9 +167,9 @@ feed is incremental — each pass fetches from a stored cursor, so silence about
 relays after the pass whose window covered its timestamp sits behind the cursor for good, and
 re-asserting `open` on that silence rewrites a truthful row into a refusal no later pass can
 undo. The guard reads each card's existing state before refreshing it and leaves a terminal
-one alone (`TERMINAL_GUARD_STATES` in `ngit.py`, used by `Sync._guards`); the **link** is
-another half, because a link whose state is `merged` or that carries `note["merge"]` is
-skipped outright, and so is a card already `done` or `archived` — a finished card has nothing
+one alone (`TERMINAL_GUARD_STATES` in `ngit.py`, used by `Sync._guards` in `ngit_pass.py`); the
+**link** is another half, because a link whose state is `merged` or that carries `note["merge"]`
+is skipped outright, and so is a card already `done` or `archived` — a finished card has nothing
 left to guard.
 
 `applied` is in the set because a merge is final, and `closed` because a proposal closed
@@ -191,7 +192,7 @@ refuses completion. The trailing sweep is the lookback — it re-reads the two s
 `hng ngit sync --since` repair is only for an event older than that window, or when the sweep
 is turned off — see `docs/ngit-bridge.md`, "A missed status event heals on the next pass".
 
-**Enforced in** `Sync._guards` (`src/hermes_nostr_gateway/ngit.py`), via `_guard_covers_tip`.
+**Enforced in** `Sync._guards` (`src/hermes_nostr_gateway/ngit_pass.py`), via `_guard_covers_tip`.
 **Tested by** `test_a_pass_with_no_news_does_not_reopen_a_released_guard`,
 `test_a_pass_with_no_news_does_not_reopen_a_closed_guard`,
 `test_a_pass_with_no_news_does_not_reopen_an_approved_guard`,
@@ -267,7 +268,7 @@ publish; selecting leftovers by value alone cannot see it). That correction is w
 the only writer: no cleanup follows by hand.
 
 **Enforced in** `src/hermes_nostr_gateway/ngit_labels.py`, the only module that signs a
-kind-1985 label, called from the pass in `ngit.py`; on by default, and `ngit.labels: false`
+kind-1985 label, called from the pass in `ngit_pass.py`; on by default, and `ngit.labels: false`
 turns it off. `tests/test_ngit_labels.py` pins "a verdict replaces the previous one, never adds
 to it" and "two live events with the desired value leave one"; the pass's tests pin that the
 row names the survivor and that a row whose event is gone republishes the label.
@@ -289,7 +290,7 @@ because the timestamp is the comment's own. A review already published by hand i
 The channel gets one line when it lands: `review <pr> -> approved|changes-requested (task <id>)`.
 
 **Enforced in** `src/hermes_nostr_gateway/ngit_verdict.py` (the only writer of a verdict
-comment), called from the pass in `ngit.py`, with the review role's key from
+comment), called from the pass in `ngit_pass.py`, with the review role's key from
 `ngit.review_secret_file`; `ngit.verdicts: false` turns it off, and with no key configured the
 pass publishes nothing and says so. `tests/test_ngit_verdict.py` pins the event shape (root
 `E`/`K`/`P`, parent `e`/`k`/`p`, no `a`), verbatim content, one publish per card, and the

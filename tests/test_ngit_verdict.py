@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import nostr_sdk as sdk
 import pytest
 
-from hermes_nostr_gateway import cli
+from hermes_nostr_gateway import cli, ngit_config
 from hermes_nostr_gateway import ngit_verdict as verdicts
 from hermes_nostr_gateway.control import as_hex
 from hermes_nostr_gateway.crypto import sign_event
@@ -793,7 +793,7 @@ def test_the_merge_guard_reads_the_allowlist_the_label_pass_reads(monkeypatch, t
     built, so the list the label pass filters verdicts with and the list the merge route
     checks them against cannot be two different answers.
     """
-    from hermes_nostr_gateway import cli, ngit
+    from hermes_nostr_gateway import cli
 
     identity = tmp_path / "identity.json"
     identity.write_text(json.dumps({"secret_key_hex": sdk.Keys.generate().secret_key().to_hex()}),
@@ -804,11 +804,11 @@ def test_the_merge_guard_reads_the_allowlist_the_label_pass_reads(monkeypatch, t
               "ngit": {"review_secret_file": str(keyfile)}}
 
     guard = verdicts.permitted_reviewers(config)
-    labels = cli.review_allowlist(ngit.BridgeConfig.from_config(config["ngit"]))
+    labels = cli.review_allowlist(ngit_config.BridgeConfig.from_config(config["ngit"]))
 
     assert guard == labels == (key(REVIEWER),)
     # And that resolved list is exactly what the label pass is constructed from.
-    bridged = ngit.BridgeConfig(reviewers=labels)
+    bridged = ngit_config.BridgeConfig(reviewers=labels)
     assert {as_hex(who) for who in bridged.reviewers} == {key(REVIEWER)}
 
 
@@ -819,11 +819,11 @@ def test_a_maintainer_may_approve_without_a_second_reviewers_list():
     repository's own announcement (or `ngit.maintainers`), so a deployment whose owner reviews
     its PRs needs no reviewer entry to say so.
     """
-    from hermes_nostr_gateway import cli, ngit
+    from hermes_nostr_gateway import cli
 
     config = {"ngit": {"maintainers": [STRANGER.public_key().to_bech32()]}}
     guard = verdicts.permitted_reviewers(config)
-    labels = cli.review_allowlist(ngit.BridgeConfig.from_config(config["ngit"]))
+    labels = cli.review_allowlist(ngit_config.BridgeConfig.from_config(config["ngit"]))
 
     assert guard == labels == (STRANGER.public_key().to_bech32(),)
     found = verdicts.check_authorship(a_view(AUTHOR, an_approval(STRANGER)), reviewers=guard,
@@ -837,20 +837,20 @@ def test_an_explicit_reviewers_list_adds_to_the_review_role_instead_of_replacing
     The role signs the verdict it publishes; if the explicit list replaced its key, the pass
     would publish verdicts it could never read back and its review cards would never close.
     """
-    from hermes_nostr_gateway import cli, ngit
+    from hermes_nostr_gateway import cli
 
     keyfile = tmp_path / "review.hex"
     keyfile.write_text(REVIEWER.secret_key().to_hex() + "\n", encoding="utf-8")
-    cfg = ngit.BridgeConfig(reviewers=(STRANGER.public_key().to_bech32(),),
+    cfg = ngit_config.BridgeConfig(reviewers=(STRANGER.public_key().to_bech32(),),
                             review_secret_file=str(keyfile))
 
     assert cli.reviewer_keys(cfg) == (STRANGER.public_key().to_bech32(), key(REVIEWER))
 
 
 def test_verdicts_off_accepts_no_reviewer_even_a_maintainer():
-    from hermes_nostr_gateway import cli, ngit
+    from hermes_nostr_gateway import cli
 
-    cfg = ngit.BridgeConfig(maintainers=(key(STRANGER),), verdicts=False)
+    cfg = ngit_config.BridgeConfig(maintainers=(key(STRANGER),), verdicts=False)
 
     assert cli.review_allowlist(cfg, maintainers=(key(AUTHOR),)) == ()
 
@@ -890,11 +890,11 @@ def test_a_review_key_that_cannot_be_read_is_an_empty_allowlist_and_a_named_reas
     reviewer" about a box that in fact cannot read its own config, so the line naming the file
     is the only thing that tells the two apart.
     """
-    from hermes_nostr_gateway import cli, ngit
+    from hermes_nostr_gateway import cli
 
     missing = tmp_path / "review-absent.hex"
 
-    resolved = cli.reviewer_keys(ngit.BridgeConfig(review_secret_file=str(missing)))
+    resolved = cli.reviewer_keys(ngit_config.BridgeConfig(review_secret_file=str(missing)))
 
     assert resolved == ()
     err = capsys.readouterr().err
@@ -905,21 +905,19 @@ def test_a_review_key_that_cannot_be_read_is_an_empty_allowlist_and_a_named_reas
 # -- the configured review identity --------------------------------------------
 
 def a_review_config(tmp_path: Path, *, gateway: str, review: str) -> tuple[dict, object]:
-    from hermes_nostr_gateway import ngit
 
     identity = tmp_path / "identity.json"
     identity.write_text(json.dumps({"secret_key_hex": gateway}), encoding="utf-8")
     keyfile = tmp_path / "review.hex"
     keyfile.write_text(review + "\n", encoding="utf-8")
     return ({"identity": {"secret_file": str(identity)}},
-            ngit.BridgeConfig(review_secret_file=str(keyfile)))
+            ngit_config.BridgeConfig(review_secret_file=str(keyfile)))
 
 
 def test_a_missing_review_key_publishes_nothing_and_says_why():
-    from hermes_nostr_gateway import ngit
 
     secret, why = cli.review_secret_from({"identity": {"secret_file": "/nonexistent"}},
-                                         ngit.BridgeConfig())
+                                         ngit_config.BridgeConfig())
 
     assert secret == ""
     assert "review_secret_file" in why and "not set" in why

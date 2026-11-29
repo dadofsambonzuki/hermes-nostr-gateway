@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from .kanban import Board, BoardError
-from .ngit import event_hex
+from .ngit_fold import event_hex
 from .projects import ProjectMap, board_dir, hermes_home
 
 #: The PR root's kind: the event `ngit_links` keys a PR by.

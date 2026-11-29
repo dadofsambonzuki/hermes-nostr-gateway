@@ -42,7 +42,8 @@ from pathlib import Path
 from typing import Any, Optional, Sequence, TextIO
 
 from .kanban import Board, BoardError
-from .ngit import board_path, event_hex
+from .ngit import board_path
+from .ngit_fold import event_hex
 
 #: Where the bot's clones live. Kept across runs so a proposal is a fetch, not a clone.
 DEFAULT_WORKSPACE = "/opt/deps-bot"
@@ -376,7 +377,7 @@ def task_title(pr_id: str) -> str:
 def task_body(repo: DepsRepo, proposal: Proposal, cfg: DepsConfig) -> str:
     """What a reviewer needs to judge a dependency proposal, and the one thing they must not do.
 
-    Modelled on the ngit bridge's review brief (`ngit.review_body`): the facts in a fixed
+    Modelled on the ngit bridge's review brief (`ngit_report.review_body`): the facts in a fixed
     block, the steps, then the rule that the merge -- not the reviewer -- finishes the card.
     The findings line is the scan's own numbers, so the card says what the bump is worth
     without anyone having to re-derive it.

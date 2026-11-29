@@ -1747,3 +1747,73 @@ advertised one.
 record — a checkout that is not announced on Nostr, relays that answer nothing — the guard
 exits 3 and the merge route stops. The warning that used to stand in for the check is gone:
 once the tip can be read, a route that cannot check must not merge.
+## Merging costs more than the changes: a moved hunk is a three-way merge, and the log is union
+
+A batch of approved PRs was costing more than the changes in it, and the cost was concentrated
+rather than spread. Of the PRs merged on 2026-11-08, nearly all "conflicted" in `ngit.py`,
+`cli.py` or `docs/decisions.md`, and almost all of those were **additive** — both sides appended a
+decision, or added a different verb. Git was refusing a merge it could have made, and the person
+paid for it once per PR.
+
+**The decision log merges by union.** `docs/decisions.md` is append-only by convention: every card
+adds its section at the end, so two cards that do it at once are not a disagreement. `.gitattributes`
+now says `merge=union` for that one path, and a three-way merge keeps both sides' lines instead of
+writing a conflict marker. Nothing else is weakened: the attribute names one file, and a union merge
+of two appends is the semantics the file already had by hand.
+
+**The attribute is only half, because this repository does not merge.** The remote is an ngit
+remote, so the route is `ngit pr apply`, which replays a proposal's patches with `git am` — textual
+application, no merge driver, and a hunk whose context has moved is refused however additive the
+change is. So `scripts/merge_pr.sh` now retries a failed apply once the way a rebase would: the same
+patch series (`ngit pr apply --stdout`), applied with `git am -3`, which reconstructs the base tree
+and does a real three-way merge — and therefore consults `.gitattributes`. A fresh worktree is used
+because the failed apply leaves its own part-way through an `am`. The union names only the decision
+log: two verbs added to the same dispatch chain still conflict under `git am -3`, so that class
+needs a rebase and a person. Exit 1 still means a person: the three-way merge could not settle it
+either.
+
+Measured on five proposals that each append a section to the same file, all cut from one base:
+plain apply landed **1 of 5**; `git am -3` without the attribute also landed **1** (a three-way
+merge conflicts where both sides append); `git am -3` with `merge=union` landed **5 of 5**, with
+every section present. The pair is what removes the class, and
+`test_a_batch_of_five_appends_lands_with_no_person_needed` is the measurement — five proposals,
+zero needing a person, run through the real script against a sandbox origin.
+
+## ngit.py is four surfaces, and cli.py stays one dispatch chain
+
+The other half of the same measurement: the conflicts were concentrated in three files rather
+than spread, and the biggest was `ngit.py` because the whole bridge was in it.
+
+**`ngit.py` is no longer the module.** It was 5435 lines at the rebase parent (`4d653af`; 5431 at
+the branch point, `c96c8c9`) because the whole bridge was in it, so every card edited the file
+every other card edited: a conflict route no tooling fixes. The pieces
+are now one file per reason to change, which is what `ngit_guard`, `ngit_verdict`, `ngit_labels`,
+`ngit_merge`, `ngit_close` and `ngit_watch` already were — this finishes the split rather than
+inventing a second scheme:
+
+| module | why it changes |
+|---|---|
+| `ngit_fold` | the shape of a read: the NIP-34 records, the `ngit --json` documents, and the fold that turns several reads into one `PrFeed` (`merge_feeds`, `with_statuses`, `fold_repeats`, `_fold_root`) |
+| `ngit_pass` | the state machine: one transition — a card, a link, a notice, a guard, a label, a verdict |
+| `ngit_report` | the words: the operator's counts and the texts a channel, a card and a PR reader act on |
+| `ngit_config` | the `ngit:` block, and one channel resolved to its checkout and board |
+| `ngit` | the read surface that remains: the binary preflight, `Ngit`, `RelayPrs`, `RelayLabels`, target resolution, `answer` |
+
+**The move is a move, with two named exceptions.** 92 of the 94 top-level definitions in the new
+modules have the same AST as they had in `ngit.py` (checked with `ast.dump`). `Sync` lost
+`_fold_repeats` to `ngit_fold.fold_repeats` and calls the function instead of the method; and
+`review_body` gained the review-brief paragraph that asks a PR crossing the fold, the pass and the
+report to say why — card item 4, not a side effect of the move. The full suite passes on the moved
+tree. `fold_repeats` now takes the link rows rather than reaching into the pass's store, which is
+why it can be read as a fold: many reads, one record.
+
+**`cli.py` stays one dispatch chain.** It is the third hot file, but its conflicts are the cheap
+kind — two cards adding two different verbs at the end of the same table — and the chain is the one
+thing a reader needs in one place. Splitting it would move the conflict rather than remove it, and
+cost every future verb two files. Recorded here so the next batch report does not re-open it: if
+`cli.py` becomes the top conflict site, the fix is a dispatch registry, not five modules.
+
+**A PR that touches the fold, the pass and the report together says why.** The three are a symptom
+the review can read: a change that edits all three is usually several changes wearing one branch,
+and the ones that genuinely need it should name the surface they cross in their description. Most
+do not need to.

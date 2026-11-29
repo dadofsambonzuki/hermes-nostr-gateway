@@ -1,0 +1,7 @@
+# docs/decisions.md is append-only: every card adds one section at the end, so two cards that
+# do it at once are not a conflict -- git just cannot tell. A union merge keeps both sides'
+# lines instead of refusing, and the reader gets both decisions rather than a conflict marker.
+# Git only consults this on a three-way merge, which is why scripts/merge_pr.sh retries an
+# `ngit pr apply` that failed with `git am -3`; see docs/decisions.md, "Merging costs more
+# than the changes: a moved hunk is a three-way merge, and the log is union".
+docs/decisions.md merge=union

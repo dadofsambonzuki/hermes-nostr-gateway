@@ -396,7 +396,7 @@ def pr_detail(repo: Path, ref: str) -> dict[str, Any]:
     """`ngit pr view <ref> --json` for one proposal: its full id, author and status.
 
     The id a caller has is often a short prefix or a nevent; ngit resolves it, and the
-    nevent it prints decodes to the full 64-character root (`ngit.event_hex`).
+    nevent it prints decodes to the full 64-character root (`ngit_fold.event_hex`).
     """
     data = run_ngit(repo, ["pr", "view", str(ref)])
     if not isinstance(data, dict) or not data.get("id"):

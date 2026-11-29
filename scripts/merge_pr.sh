@@ -13,6 +13,12 @@
 #      10 merged and applied, but the resolved record (kind-1631) for an issue the card
 #         came from did not publish.
 #
+# Exit 1 is a conflict *after* the three-way retry below: a proposal whose patches apply
+# textually is applied as it is, and one whose hunks no longer apply is replayed with
+# `git am -3` before it counts as a conflict -- as is a retry that could not run at all,
+# because both end at the same person. Two cards that both append a section to
+# `docs/decisions.md` land with both sections instead of needing one.
+#
 # Why by PR id and not by branch: this repository's remote is an ngit remote, and a
 # fetch prunes `pr/*` refs back to `master`. `git merge origin/pr/...` therefore fails
 # with "not something we can merge" however cleanly the PR would apply; the patches
@@ -69,10 +75,16 @@ git fetch -q origin 2>/dev/null || { echo "FAIL fetch"; exit 3; }
 # this script never switched it. The work happens in a worktree; the daemon reads this tree.
 before=$("$GUARD" snapshot 2>/dev/null) || before=""
 wt=""
+series=""
+mailbox=""
 cleanup() {
   if [ -n "$wt" ]; then
     git -C "$REPO" worktree remove --force "$wt" >/dev/null 2>&1
   fi
+  # The retry's patch series is scratch, not output: remove it on every exit path.
+  for file in "$series" "$mailbox"; do
+    [ -n "$file" ] && rm -f "$file"
+  done
   return 0
 }
 finish() {
@@ -133,10 +145,43 @@ esac
 wt=$(mktemp -d "${TMPDIR:-/tmp}/merge-pr.XXXXXX")
 git worktree add --detach -q "$wt" origin/master || { echo "FAIL worktree"; exit 3; }
 
+# `ngit pr apply` replays the proposal's patches with `git am`, which applies textually: a
+# hunk whose context has moved is refused even when the change is additive and the merge
+# would be trivial. Two cards that both append a section to `docs/decisions.md` are exactly
+# that case, and they are most of what a batch of approved PRs hits. So a failed apply is
+# retried once the way a rebase would: the same patch series, applied with a three-way merge
+# (`git am -3`), which reconstructs the base tree and consults `.gitattributes`
+# (`docs/decisions.md` is `merge=union`). A fresh worktree is used because the failed apply
+# leaves its own part-way through an `am`. The union names only the decision log: two verbs
+# added to the same dispatch chain still conflict under the retry, so that class needs a
+# rebase and a person. Exit 1 still means a real conflict: the three-way merge could not
+# settle it either.
 if ! (cd "$wt" && timeout 180 ngit pr apply "$pr" >/dev/null 2>&1); then
-  echo "CONFLICT $pr against origin/master"
-  git -C "$wt" diff --name-only --diff-filter=U | head -5
-  exit 1
+  git -C "$REPO" worktree remove --force "$wt" >/dev/null 2>&1 || true
+  wt=$(mktemp -d "${TMPDIR:-/tmp}/merge-pr.XXXXXX")
+  git worktree add --detach -q "$wt" origin/master || { echo "FAIL worktree"; exit 3; }
+  echo "RETRY $pr: the patch series needed a three-way merge"
+  series=$(mktemp "${TMPDIR:-/tmp}/merge-pr-patches.XXXXXX")
+  mailbox="$series.mbox"
+  if ! (cd "$wt" && timeout 180 ngit pr apply --stdout "$pr" > "$series" 2>/dev/null); then
+    echo "CONFLICT $pr against origin/master"
+    echo "     ngit could not print the patch series to retry it"
+    exit 1
+  fi
+  # ngit's own notices can precede the patches on stdout (its `--json` output has the same
+  # habit); `git am` wants a mailbox and nothing else, so start at the first `From ` line.
+  awk 'seen || /^From [0-9a-f][0-9a-f]* Mon Sep 17/ {seen = 1; print}' "$series" > "$mailbox"
+  if ! grep -q '^From [0-9a-f]' "$mailbox"; then
+    echo "CONFLICT $pr against origin/master"
+    echo "     the patch series is not a mailbox git am can read"
+    exit 1
+  fi
+  if ! (cd "$wt" && timeout 180 git am -3 "$mailbox" >/dev/null 2>&1); then
+    echo "CONFLICT $pr against origin/master"
+    git -C "$wt" diff --name-only --diff-filter=U | head -5
+    git -C "$wt" am --abort >/dev/null 2>&1 || true
+    exit 1
+  fi
 fi
 
 # Authorship, on the commits this PR adds. Every one of them has to say which card wrote it,

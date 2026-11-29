@@ -17,7 +17,7 @@ from __future__ import annotations
 import nostr_sdk as sdk
 import pytest
 
-from hermes_nostr_gateway import crypto, ngit, pr_status
+from hermes_nostr_gateway import crypto, ngit, ngit_fold, pr_status
 from hermes_nostr_gateway.store import Store
 
 RELAYS = ("wss://relay.example", "wss://other.example")
@@ -62,7 +62,7 @@ def feed_reader(events, seen):
 # -- the applied record ------------------------------------------------------
 
 def test_the_applied_record_parses_to_this_pr_root_and_this_commit():
-    merge = ngit.merge_from_event(applied())
+    merge = ngit_fold.merge_from_event(applied())
 
     assert merge is not None
     assert merge.pr_id == PR_ID
@@ -84,7 +84,7 @@ def test_the_applied_record_carries_every_tag_the_readers_look_for():
 
 def test_the_bridge_feed_sees_the_applied_record_and_drops_one_without_the_address():
     # The second event is the shape a hand-publish produced: right kind, right root, no `a`.
-    bare = {"kind": ngit.KIND_APPLIED, "id": "f" * 64, "pubkey": OWNER, "created_at": 5,
+    bare = {"kind": ngit_fold.KIND_APPLIED, "id": "f" * 64, "pubkey": OWNER, "created_at": 5,
             "content": "", "tags": [["e", PR_ID, "", "root"], ["merge-commit-id", COMMIT]]}
     seen: dict = {}
 
@@ -92,8 +92,8 @@ def test_the_bridge_feed_sees_the_applied_record_and_drops_one_without_the_addre
                          fetcher=feed_reader([applied(), bare], seen)).events(0)
 
     assert seen["a_tag"] == ADDRESS
-    assert seen["kinds"] == [ngit.KIND_PR, ngit.KIND_PR_REVISION,
-                             ngit.KIND_APPLIED, ngit.KIND_CLOSED]
+    assert seen["kinds"] == [ngit_fold.KIND_PR, ngit_fold.KIND_PR_REVISION,
+                             ngit_fold.KIND_APPLIED, ngit_fold.KIND_CLOSED]
     assert [merge.pr_id for merge in feed.merges] == [PR_ID]
     assert [merge.commit for merge in feed.merges] == [COMMIT]
 
@@ -112,7 +112,7 @@ def test_a_close_the_tooling_publishes_is_visible_to_the_repository_feed():
 
 def test_a_close_without_the_repository_address_is_invisible():
     """The tag gap as it bit: `e`/`alt`/`p` only, and the bridge never sees the close."""
-    hand_published = {"kind": ngit.KIND_CLOSED, "id": "9" * 64, "pubkey": OWNER,
+    hand_published = {"kind": ngit_fold.KIND_CLOSED, "id": "9" * 64, "pubkey": OWNER,
                       "created_at": 5, "content": "Closed.", "tags": [
                           ["e", PR_ID, "", "root"], ["alt", "PR closed"],
                           ["p", AUTHOR]]}
@@ -190,11 +190,11 @@ def test_the_hng_applied_command_publishes_the_record_for_a_merged_pr(tmp_path, 
     config = tmp_path / "config.yaml"
     config.write_text("ngit:\n  assignee: default\n", encoding="utf-8")
 
-    nevent = sdk.Nip19Event(sdk.EventId.parse(PR_ID), kind=sdk.Kind(ngit.KIND_PR)).to_bech32()
+    nevent = sdk.Nip19Event(sdk.EventId.parse(PR_ID), kind=sdk.Kind(ngit_fold.KIND_PR)).to_bech32()
     monkeypatch.setattr(ngit.Ngit, "repository", lambda self: ngit.RepoRef(
         address=ADDRESS, relays=RELAYS))
     monkeypatch.setattr(pr_status, "pr_detail", lambda repo, ref: {
-        "id": nevent, "author": ngit.npub_of(AUTHOR), "status": "open"})
+        "id": nevent, "author": ngit_fold.npub_of(AUTHOR), "status": "open"})
     monkeypatch.setattr(pr_status, "root_commit", lambda repo: ROOT)
     captured: dict = {}
     monkeypatch.setattr(pr_status, "publish_status",
@@ -210,9 +210,9 @@ def test_the_hng_applied_command_publishes_the_record_for_a_merged_pr(tmp_path, 
     assert f"applied-record {PR_ID[:8]} -> {COMMIT}" in out.out
     assert "2/2 relays" in out.out
     event = captured["event"]
-    assert event["kind"] == ngit.KIND_APPLIED
+    assert event["kind"] == ngit_fold.KIND_APPLIED
     assert ["a", ADDRESS, RELAYS[0]] in event["tags"]
-    assert ngit.merge_from_event(event).commit == COMMIT
+    assert ngit_fold.merge_from_event(event).commit == COMMIT
 
 
 def _record(captured: dict, event: dict, relays, secret: str) -> pr_status.Published:
@@ -233,7 +233,7 @@ def resolved() -> dict:
 
 
 def test_the_resolved_record_parses_to_this_issue_root_and_this_commit():
-    merge = ngit.merge_from_event(resolved(), [pr_status.signer_pubkey(SECRET)])
+    merge = ngit_fold.merge_from_event(resolved(), [pr_status.signer_pubkey(SECRET)])
 
     assert merge is not None
     assert merge.pr_id == ISSUE_ID
@@ -244,7 +244,7 @@ def test_the_resolved_record_carries_every_tag_the_readers_look_for():
     event = resolved()
     tags = event["tags"]
 
-    assert event["kind"] == ngit.KIND_APPLIED          # NIP-34 spells resolve as 1631
+    assert event["kind"] == ngit_fold.KIND_APPLIED          # NIP-34 spells resolve as 1631
     assert ["e", ISSUE_ID, RELAYS[0], "root"] in tags  # the root a reader follows
     assert ["E", ISSUE_ID] in tags and ["q", ISSUE_ID] in tags
     assert ["a", ADDRESS, RELAYS[0]] in tags           # what a repository feed filters on
@@ -280,10 +280,10 @@ def _linked_issue(tmp_path, monkeypatch) -> tuple[object, dict]:
                       encoding="utf-8")
     store = Store(tmp_path / "gateway.db", identity="test")
     store.ngit_link_save(
-        ADDRESS, ngit.KIND_ISSUE, ISSUE_ID, board="example", state="ready", task_id=CARD,
-        detail={"nevent": ngit.nevent_of({"id": ISSUE_ID, "pubkey": AUTHOR,
-                                          "kind": ngit.KIND_ISSUE}),
-                "subject": "Fix the parser", "author": ngit.npub_of(AUTHOR)})
+        ADDRESS, ngit_fold.KIND_ISSUE, ISSUE_ID, board="example", state="ready", task_id=CARD,
+        detail={"nevent": ngit_fold.nevent_of({"id": ISSUE_ID, "pubkey": AUTHOR,
+                                          "kind": ngit_fold.KIND_ISSUE}),
+                "subject": "Fix the parser", "author": ngit_fold.npub_of(AUTHOR)})
     store.close()
     monkeypatch.setattr(ngit.Ngit, "repository", lambda self: ngit.RepoRef(
         address=ADDRESS, relays=RELAYS, maintainers=(pr_status.signer_pubkey(SECRET),)))
@@ -306,7 +306,7 @@ def _keep(captured: dict, event: dict, relays, secret: str) -> pr_status.Publish
 class _FixedStatuses:
     """A stand-in for `RelayPrs` that answers one status read, and records what it was asked."""
 
-    def __init__(self, feed: ngit.PrFeed):
+    def __init__(self, feed: ngit_fold.PrFeed):
         self.feed = feed
         self.asked: list[str] = []
 
@@ -327,7 +327,7 @@ def test_the_hng_resolved_command_publishes_the_record_for_a_linked_issue(
     from hermes_nostr_gateway import cli
 
     config, captured = _linked_issue(tmp_path, monkeypatch)
-    monkeypatch.setattr(ngit, "RelayPrs", _FixedStatuses(ngit.PrFeed()))
+    monkeypatch.setattr(ngit, "RelayPrs", _FixedStatuses(ngit_fold.PrFeed()))
 
     code = cli.main(["--config", str(config), "ngit", "resolved", "--card", CARD,
                      "--pr", PR_ID, "--commit", COMMIT, "--repo", str(tmp_path),
@@ -338,7 +338,7 @@ def test_the_hng_resolved_command_publishes_the_record_for_a_linked_issue(
     assert f"resolved-record {ISSUE_ID[:8]} -> {COMMIT}" in out.out
     assert "2/2 relays" in out.out
     event, relays, _secret = captured["published"][0]
-    assert event["kind"] == ngit.KIND_APPLIED
+    assert event["kind"] == ngit_fold.KIND_APPLIED
     assert ["e", ISSUE_ID, RELAYS[0], "root"] in event["tags"]
     assert ["a", ADDRESS, RELAYS[0]] in event["tags"]
     assert ["p", AUTHOR] in event["tags"]          # from the link's note
@@ -370,7 +370,7 @@ def test_an_already_resolved_issue_prints_the_existing_event_and_publishes_nothi
     config, captured = _linked_issue(tmp_path, monkeypatch)
     signer = pr_status.signer_pubkey(SECRET)
     existing = "9" * 64
-    feed = ngit.PrFeed(merges=[ngit.Merge(pr_id=ISSUE_ID, commit=COMMIT,
+    feed = ngit_fold.PrFeed(merges=[ngit_fold.Merge(pr_id=ISSUE_ID, commit=COMMIT,
                                           created_at=1_800_000_000, event_id=existing,
                                           author=signer)])
     monkeypatch.setattr(ngit, "RelayPrs", _FixedStatuses(feed))
@@ -391,7 +391,7 @@ def test_two_runs_publish_once(tmp_path, monkeypatch, capsys):
 
     config, captured = _linked_issue(tmp_path, monkeypatch)
     signer = pr_status.signer_pubkey(SECRET)
-    reader = _FixedStatuses(ngit.PrFeed())
+    reader = _FixedStatuses(ngit_fold.PrFeed())
     monkeypatch.setattr(ngit, "RelayPrs", reader)
     argv = ["--config", str(config), "ngit", "resolved", "--card", CARD, "--pr", PR_ID,
             "--commit", COMMIT, "--repo", str(tmp_path),
@@ -400,7 +400,7 @@ def test_two_runs_publish_once(tmp_path, monkeypatch, capsys):
     assert cli.main(argv) == 0
     first = captured["event_id"]
     # What a relay would answer on the next run: the record the first run published.
-    reader.feed = ngit.PrFeed(merges=[ngit.Merge(
+    reader.feed = ngit_fold.PrFeed(merges=[ngit_fold.Merge(
         pr_id=ISSUE_ID, commit=COMMIT, created_at=1_800_000_000, event_id=first,
         author=signer)])
     capsys.readouterr()
@@ -419,8 +419,8 @@ def test_the_positional_route_resolves_the_issue_named_on_the_command_line(
     from hermes_nostr_gateway import cli
 
     config, captured = _linked_issue(tmp_path, monkeypatch)
-    monkeypatch.setattr(ngit, "RelayPrs", _FixedStatuses(ngit.PrFeed()))
-    nevent = ngit.nevent_of({"id": ISSUE_ID, "pubkey": AUTHOR, "kind": ngit.KIND_ISSUE})
+    monkeypatch.setattr(ngit, "RelayPrs", _FixedStatuses(ngit_fold.PrFeed()))
+    nevent = ngit_fold.nevent_of({"id": ISSUE_ID, "pubkey": AUTHOR, "kind": ngit_fold.KIND_ISSUE})
 
     code = cli.main(["--config", str(config), "ngit", "resolved", nevent,
                      "--commit", COMMIT, "--repo", str(tmp_path),

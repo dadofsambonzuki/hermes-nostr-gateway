@@ -26,7 +26,7 @@ both without patching the kernel. A trigger that aborts surfaces as a SQLite err
 tool path renders it as a structured tool error, and the CLI exits non-zero with the
 refusal on stderr.
 
-Nothing here decides *policy*: `ngit.Sync` decides when a card is open, applied or closed,
+Nothing here decides *policy*: `ngit_pass.Sync` decides when a card is open, applied or closed,
 and calls `guard` / `release` / `close`. This module only writes the rows and the trigger.
 """
 

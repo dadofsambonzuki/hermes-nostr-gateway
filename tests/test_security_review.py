@@ -12,7 +12,7 @@ from dataclasses import replace
 
 import pytest
 
-from hermes_nostr_gateway import ngit, ngit_labels, peer_inbox
+from hermes_nostr_gateway import ngit, ngit_fold, ngit_labels, peer_inbox
 from hermes_nostr_gateway.gateway import Gateway
 from hermes_nostr_gateway.store import Inbound
 from test_ngit import (
@@ -58,31 +58,31 @@ def _feed(events, *, maintainers=(REPO_OWNER,)):
 
 
 def test_a_merge_is_read_only_from_a_maintainer_and_is_checked_again_when_parsed():
-    forged = _event("a1", ngit.KIND_APPLIED, author=STRANGER_HEX, created_at=100,
+    forged = _event("a1", ngit_fold.KIND_APPLIED, author=STRANGER_HEX, created_at=100,
                     tags=[["e", event_id("a2")], ["merge-commit", "a" * 40]])
-    genuine = _event("a3", ngit.KIND_APPLIED, author=REPO_OWNER, created_at=200,
+    genuine = _event("a3", ngit_fold.KIND_APPLIED, author=REPO_OWNER, created_at=200,
                      tags=[["e", event_id("a4")], ["merge-commit", "b" * 40]])
 
     feed, reads = _feed([forged, genuine])
 
     assert [merge.pr_id for merge in feed.merges] == [event_id("a4")]
     # The relay filter carried the allowlist, not just the parser.
-    applied = [call for call in reads if call["kinds"] == [ngit.KIND_APPLIED]]
+    applied = [call for call in reads if call["kinds"] == [ngit_fold.KIND_APPLIED]]
     assert applied and applied[0]["authors"] == (REPO_OWNER,)
 
 
 def test_no_maintainers_means_no_merge_status_is_read_at_all():
-    genuine = _event("b1", ngit.KIND_APPLIED, author=REPO_OWNER, created_at=100,
+    genuine = _event("b1", ngit_fold.KIND_APPLIED, author=REPO_OWNER, created_at=100,
                      tags=[["e", event_id("b2")], ["merge-commit", "c" * 40]])
 
     feed, reads = _feed([genuine], maintainers=())
 
     assert feed.merges == []
-    assert not [call for call in reads if call["kinds"] == [ngit.KIND_APPLIED]]
+    assert not [call for call in reads if call["kinds"] == [ngit_fold.KIND_APPLIED]]
 
 
 def test_a_future_dated_event_cannot_win_a_newest_wins_rule():
-    future = _event("c1", ngit.KIND_APPLIED, author=REPO_OWNER, created_at=99_999,
+    future = _event("c1", ngit_fold.KIND_APPLIED, author=REPO_OWNER, created_at=99_999,
                     tags=[["e", event_id("c2")], ["merge-commit", "d" * 40]])
 
     feed, _ = _feed([future])
@@ -91,14 +91,14 @@ def test_a_future_dated_event_cannot_win_a_newest_wins_rule():
 
 
 def test_a_commit_that_is_not_hex_is_not_a_tip():
-    event = _event("d1", ngit.KIND_APPLIED, author=REPO_OWNER, created_at=100,
+    event = _event("d1", ngit_fold.KIND_APPLIED, author=REPO_OWNER, created_at=100,
                    tags=[["e", event_id("d2")], ["merge-commit", "not a commit"]])
-    merge = ngit.merge_from_event(event, [REPO_OWNER])
+    merge = ngit_fold.merge_from_event(event, [REPO_OWNER])
     assert merge is not None and merge.commit == ""
 
-    bad = _event("d3", ngit.KIND_PR_REVISION, author=REPO_OWNER, created_at=100,
+    bad = _event("d3", ngit_fold.KIND_PR_REVISION, author=REPO_OWNER, created_at=100,
                  tags=[["E", event_id("d2")], ["c", "merge me"]])
-    assert ngit.revision_from_event(bad) is None
+    assert ngit_fold.revision_from_event(bad) is None
 
 
 # -- the pass: forged statuses and revisions --------------------------------
@@ -111,7 +111,7 @@ def test_a_revision_from_a_stranger_is_ignored_and_does_not_touch_the_card(harne
     set_review_status(harness, task_id, "review")
     comments = len(harness.comments(task_id))
 
-    harness.prs_data = ngit.PrFeed(revisions=[ngit.Revision(
+    harness.prs_data = ngit_fold.PrFeed(revisions=[ngit_fold.Revision(
         pr_id=pr.id, commit="b" * 40, created_at=2000, event_id=event_id("e2"),
         author=STRANGER_HEX)])
     report = harness.sync()
@@ -123,7 +123,7 @@ def test_a_revision_from_a_stranger_is_ignored_and_does_not_touch_the_card(harne
 
 def test_a_merge_from_a_stranger_does_not_finish_a_card(harness):
     pr, task_id = pr_with_review_task(harness)
-    harness.prs_data = ngit.PrFeed(merges=[ngit.Merge(
+    harness.prs_data = ngit_fold.PrFeed(merges=[ngit_fold.Merge(
         pr_id=pr.id, commit="c" * 40, created_at=2000, author=STRANGER_HEX)])
     report = harness.sync()
 
@@ -134,7 +134,7 @@ def test_a_merge_from_a_stranger_does_not_finish_a_card(harness):
 
 def test_a_close_from_a_stranger_does_not_block_a_card(harness):
     pr, task_id = pr_with_review_task(harness)
-    harness.prs_data = ngit.PrFeed(closed=[ngit.Closed(
+    harness.prs_data = ngit_fold.PrFeed(closed=[ngit_fold.Closed(
         pr_id=pr.id, event_id=event_id("f1"), created_at=2000, author=STRANGER_HEX)])
     report = harness.sync()
 
@@ -144,7 +144,7 @@ def test_a_close_from_a_stranger_does_not_block_a_card(harness):
 
 def test_a_close_from_the_pr_author_is_accepted(harness):
     pr, task_id = pr_with_review_task(harness)
-    harness.prs_data = ngit.PrFeed(closed=[ngit.Closed(
+    harness.prs_data = ngit_fold.PrFeed(closed=[ngit_fold.Closed(
         pr_id=pr.id, event_id=event_id("f2"), created_at=2000, author=TRUSTED_HEX)])
     report = harness.sync()
 
@@ -159,7 +159,7 @@ def test_a_pr_card_queued_before_the_gate_is_held_on_the_next_pass(harness):
         title=f"Review PR {pr.id[:8]}: {pr.subject}", body="old brief",
         assignee="default", status="ready", idempotency_key=f"ngit:pr:{pr.id}")
     harness.store.ngit_link_save(
-        ADDRESS, ngit.KIND_PR, pr.id, board=BOARD, state="signalled", task_id=task_id,
+        ADDRESS, ngit_fold.KIND_PR, pr.id, board=BOARD, state="signalled", task_id=task_id,
         detail={"author": pr.author, "subject": pr.subject, "branch": pr.branch,
                 "nevent": pr.nevent, "commit": "a" * 40})
     harness.prs_data = ([], [])
@@ -169,7 +169,7 @@ def test_a_pr_card_queued_before_the_gate_is_held_on_the_next_pass(harness):
     assert harness.task(task_id)["status"] == "blocked"
     assert report.prs["held"] == 1
     assert "Unrecognised author for PR" in harness.messages[-1][1]
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "asked"
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "asked"
 
 
 def test_a_maintainer_s_pr_is_queued_even_when_the_control_list_does_not_name_them(home, store):
@@ -199,7 +199,7 @@ def test_a_pr_from_a_stranger_is_held_not_queued(harness):
     assert "Unrecognised author for PR" in harness.messages[-1][1]
     assert "Nothing reviews or runs this proposal" in harness.messages[-1][1]
     # The question reached the channel, so the link records that it was asked.
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "asked"
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "asked"
 
 
 def test_answering_yes_releases_a_held_pr_into_the_review_lane(harness):
@@ -213,7 +213,7 @@ def test_answering_yes_releases_a_held_pr_into_the_review_lane(harness):
 
     assert answer["status"] == "ready"
     assert harness.task(task_id)["status"] == "ready"
-    assert harness.store.ngit_link(ADDRESS, ngit.KIND_PR, pr.id)["state"] == "signalled"
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["state"] == "signalled"
 
 
 def test_a_held_card_is_not_released_by_a_merge_it_mentions(harness):
@@ -237,7 +237,7 @@ def test_a_held_card_is_not_released_by_a_merge_it_mentions(harness):
     ngit.answer(harness.store, harness.control, ref=held["id"], yes=False,
                 by=TRUSTED_HEX, home=harness.home)
 
-    harness.prs_data = ngit.PrFeed(merges=[ngit.Merge(
+    harness.prs_data = ngit_fold.PrFeed(merges=[ngit_fold.Merge(
         pr_id=pr.id, commit="e" * 40, created_at=2000, author=TRUSTED_HEX)])
     harness.sync()
 
@@ -307,7 +307,7 @@ def test_the_relay_read_applies_the_reviewer_filter_too():
     calls.clear()
     ngit.RelayLabels(["wss://relay.example"], ADDRESS, fetcher=fetch, reviewers=[]).read(
         [event_id("b1")])
-    assert not [call for call in calls if call["kinds"] == [ngit.KIND_COMMENT]]
+    assert not [call for call in calls if call["kinds"] == [ngit_fold.KIND_COMMENT]]
     assert calls[0]["kinds"] == [ngit_labels.KIND_LABEL]
 
 

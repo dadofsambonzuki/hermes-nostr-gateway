@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from .ngit import event_hex
+from .ngit_fold import event_hex
 
 #: `ngit pr view` prints the proposal's short id as a suffix on the branch it names.
 _BRANCH_SUFFIX = re.compile(r"\(([0-9a-f]{8})\)$")
