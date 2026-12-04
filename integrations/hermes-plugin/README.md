@@ -1,8 +1,8 @@
 # Nostr for Hermes
 
-Nostr as a Hermes platform. Everything Nostr — NIP-17 and NIP-04 DMs, kind-1 mentions and feeds,
-Concord channels, Marmot groups — arrives as one message stream, and one policy decides what is
-worth waking an agent for.
+Nostr as a Hermes platform. Everything Nostr — NIP-17 and NIP-04 DMs, kind-1 mentions and the
+NIP-22 comments that answer them, feeds, Concord channels, Marmot groups — arrives as one message
+stream, and one policy decides what is worth waking an agent for.
 
 This directory is the **adapter only**. The daemon behind it,
 [`hermes-nostr-gateway`](https://github.com/dadofsambonzuki/hermes-nostr-gateway), holds the Nostr

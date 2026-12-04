@@ -599,8 +599,8 @@ deny:     [npub1blocked…]      # refused before any rule, on every plane
 policies:
   # first: `any` below would otherwise match a stranger too
   - match: {group: unknown}                           -> {reach: drop, authority: none}
-  - match: {group: family, kinds: [1], mention: true} -> {reach: immediate, authority: instructions}
-  - match: {group: any,    kinds: [1], mention: true} -> {reach: digest(15m), authority: none}
+  - match: {group: family, kinds: [1, 1111], mention: true} -> {reach: immediate, authority: instructions}
+  - match: {group: any,    kinds: [1, 1111], mention: true} -> {reach: digest(15m), authority: none}
   - match: {group: family, kinds: [9], plane: marmot} -> {reach: immediate, authority: instructions}
   - match: {group: peer,   kinds: [1]}                -> {reach: digest(60m), authority: instructions}
 defaults: {reach: drop, authority: none}
