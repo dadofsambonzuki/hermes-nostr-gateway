@@ -169,6 +169,21 @@ def test_our_own_note_is_not_a_mention(store):
 # ── the write side: a public answer in the thread that asked ────────────────
 
 
+async def test_the_frame_the_adapter_gets_names_the_thread(tmp_path):
+    """The seam that matters: what Hermes echoes back as `to` is the thread, not a person."""
+    gw = gateway_for(tmp_path)
+    try:
+        msg = gw.nip01.handle(RELAY, comment(FRIEND, ident="c1", root="note-4", p=gw.me))
+        frame = gw.frame_for(msg)
+
+        assert frame["type"] == "message"
+        assert frame["conversation"] == "nip01:note-4"
+        assert (frame["plane"], frame["reply_to"]) == ("nip01", "note-4")
+        assert frame["reach"] == "immediate"
+    finally:
+        gw.store.close()
+
+
 async def test_a_trusted_mention_is_answered_in_the_note(tmp_path):
     gw = gateway_for(tmp_path)
     try:
