@@ -1865,3 +1865,57 @@ The alternative — the bridge signing verdict labels in the reviewer's name —
 signature would claim an act nobody performed. The alternative of keeping one writer and one
 key was rejected for the reason the card was written: on this repository the gateway is often
 the PR's author, so the approval would always be self-signed.
+## A public mention is answered in public, in the thread that asked
+
+A public note naming this identity reached the agent as a turn and the answer never reached
+Nostr. `nip01.handle` stored the conversation as the literal `mention`, `_dispatch_send` had
+three destinations — a Concord channel, a Marmot group, a NIP-17 DM to a pubkey — and none of
+them is a public thread, so the answer fell through to the DM branch, `hex_of("mention")`
+handed the string back unchanged, the wrap build failed, and the delivery came back `ok:
+false`. A NIP-22 comment (kind 1111) naming the identity was worse off: `MENTION_KINDS` held
+`{1}` and the mention subscription asked for one kind, so the daemon never read the comment at
+all. Both are one job, and the answer to it is a shape the code already knew how to build.
+
+**The conversation is the thread, and the store is the parent.** `nip01:<root event id>` is
+the conversation, so an answer has somewhere to go: it is what Hermes hands back, and what
+`_dispatch_send` routes to the public publisher. The pubkey-shaped conversations keep their
+meaning — a real key is still a DM. Which *event* is answered never comes from the
+conversation, because a thread is not a message: it comes from the stored row Hermes names as
+`reply_to`, which is also why a comment answer can be built at all. The two must agree; a
+conversation naming one thread and a row belonging to another is refused rather than
+published, and a row this store never saw is refused too — guessing the event would invent
+the thing being replied to.
+
+**Kind 1 stays NIP-10; kind 1111 stays NIP-22.** A note is answered with `e` root, `e` reply
+and `p` the author, marked rather than positional so a reader can place the answer under the
+note it answers. A comment is answered with a comment: `K`/`E`/`P` for the thread's root and
+`k`/`e`/`p` for the message answered. The tag set is `concord_write.thread_tags`, lifted out
+of the channel writer rather than re-derived, because a thread's tags are a NIP-22 fact and
+not a Concord one — the two writers differ in what they carry *beside* those tags.
+
+**A comment's root travels with it.** A comment hangs off a note this store usually never
+read, so the root's kind and author cannot be looked up afterwards: the `K` and `P` the
+comment carried are stored with the row (`root_kind`, `root_author`) and an answer names them
+back. `reply_to` already meant the thread's root for a kind-1111 row.
+
+**Only a trusted npub is answered.** Reach and trust are two decisions and both apply: policy
+decides whether a mention becomes a turn, and `control.trusted_npubs` — unioned with the
+nip01 plane's own list, the same gate an issue label resolves — decides whether an answer may
+be published. A stranger whose mention some rule still lets through gets no reply, and a bot
+peer gets none either however trusted its key: reach already keeps a bot out of an immediate
+turn, and the publish end reads the same switch so no configuration turns a bot's words into
+a loop. The shipped example's mention rules name kinds `[1, 1111]` for the same reason at the
+other end: a rule that names only kind 1 leaves every comment on `defaults`, which is `drop`,
+and a public reply path nothing can reach.
+
+**A root the ngit bridge owns is the bridge's.** The review bot publishes verdicts as
+kind-1111 comments p-tagging the PR's maintainers, this identity among them. Answering those
+would file every verdict twice — once on the card, once as a mention turn — so a comment whose
+root has an `ngit_links` row is skipped in the plane: no row, no turn, nothing published. The
+filter is the link table rather than the comment's own `K` tag, because the tag is the
+sender's claim and the link is the bridge's record.
+
+**The daemon's own reply is not a mention.** A comment on our own note answers with a `P` tag
+naming us, so `sender == me` in the plane is what stops the loop. It is the same rule the
+plane has always had for our own notes, and it is the reason the tag can be published
+correctly rather than omitted to avoid the echo.

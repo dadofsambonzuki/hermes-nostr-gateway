@@ -378,6 +378,11 @@ _RUMOR_COLUMNS = {
     "thread_root": "TEXT",
     "thread_session": "TEXT",
     "thread_seed": "TEXT",
+    #: A kind-1111 comment's thread root, when the root was not itself stored: the root's
+    #: kind (`K`) and author (`P`). `reply_to` already carries the root's id for a comment,
+    #: and null is the truth for every kind-1 row.
+    "root_kind": "INTEGER",
+    "root_author": "TEXT",
 }
 
 #: The states an invite can be in. `held` is the default, and the truth for every row
@@ -629,6 +634,12 @@ class Inbound:
     #: the store, and never refreshed. Set on the one message that starts the session, so a
     #: thread keeps its bearings without reading the room on every turn.
     thread_seed: str = ""
+    #: A NIP-22 comment's thread root, beyond the id in `reply_to`: the root's kind (`K`,
+    #: the `k` of a NIP-10 note) and its author (`P`), which an answer must name back. A
+    #: comment frequently hangs off a note this store never read, so the root row is not
+    #: there to look up — these travel with the comment that carried them.
+    root_kind: int | None = None
+    root_author: str = ""
 
     def to_frame(self) -> dict[str, Any]:
         frame = {
@@ -1350,8 +1361,9 @@ class Store:
                     "INSERT OR IGNORE INTO rumors (id, wrapper_id, sender, kind, created_at,"
                     " conversation, content, reply_to, plane, reach, authority, rule, why,"
                     " received_at, cursor, digest_rule, digest_state, digest_batch,"
-                    " blocked_reason, route, mode, thread_root, thread_session, thread_seed)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " blocked_reason, route, mode, thread_root, thread_session, thread_seed,"
+                    " root_kind, root_author)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         msg.id, msg.wrapper_id, msg.sender, msg.kind, msg.created_at,
                         msg.conversation, msg.content, msg.reply_to, msg.plane,
@@ -1359,7 +1371,7 @@ class Store:
                         cursor, digest_rule, digest_state, None, msg.blocked_reason,
                         json.dumps(msg.route) if msg.route else None, msg.mode,
                         msg.thread_root or None, msg.thread_session or None,
-                        msg.thread_seed or None,
+                        msg.thread_seed or None, msg.root_kind, msg.root_author or None,
                     ),
                 )
                 if cur.rowcount == 0:
