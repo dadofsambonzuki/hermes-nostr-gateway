@@ -205,7 +205,12 @@ class Sync:
         self.store = store
         self.board = board
         self.control = control
-        self.config = config
+        # A target may narrow the global switches (`ngit.repositories` entries): a deps repo
+        # needs the bridge's linking, verdicts and mentions but not a second review card, so
+        # `reviews: false` on the entry reaches the pass here rather than in one caller.
+        narrowed = {name: getattr(target, name) for name in ("issues", "prs", "reviews")
+                    if getattr(target, name) is not None}
+        self.config = replace(config, **narrowed) if narrowed else config
         self.target = target
         #: Status events and verdicts are allowlisted by key. The config carries both; the
         #: checkout's announcement contributes its maintainers before this point.
@@ -1152,7 +1157,9 @@ class Sync:
             # outcome is written here, with the claim: saving the link again afterwards would
             # drop `task_error` and lose the retry that makes the task.
             self.store.ngit_link_save(
-                self.target.key, KIND_PR, pr.id, board=self.target.board, state="pending",
+                self.target.key, KIND_PR, pr.id, board=self.target.board,
+                state=("pending" if str(self.target.conversation or "").strip()
+                       else "signalled"),
                 task_id=task_id or None, detail=pr_detail(pr, task_error=problem))
             notice = ("merged" if merge is not None else
                       "closed" if stopped is not None else
@@ -2972,7 +2979,18 @@ class Sync:
         is ready for review after it has already merged is noise, and the review line never
         landed, so nothing is being hidden. A close supersedes it for the same reason, and an
         issue's resolution supersedes whatever was waiting to be said about that issue.
+
+        A target with no conversation (`ngit.repositories`: a checkout watched without a
+        channel) has nowhere to post. The card on its board is the whole record, so nothing
+        is queued -- and the link is written `signalled`, never `pending`, because a pending
+        row is a promise of a delivery that this target can never make.
         """
+        if not str(self.target.conversation or "").strip():
+            if not getattr(self, "_no_channel_noted", False):
+                self._no_channel_noted = True
+                log.info("ngit: %s has no channel: notices are not queued (the board is the"
+                         " record)", self.target.key)
+            return False
         if notice in ("merged", "closed", "resolved"):
             self.store.ngit_notice_drop(self.target.key, source_id)
         return self.store.ngit_notice_put(

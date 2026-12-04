@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 
 from .ngit import Ngit
-from .ngit_config import DEFAULT_WATCH_DEBOUNCE_S, BridgeConfig
+from .ngit_config import DEFAULT_WATCH_DEBOUNCE_S, REPO_TOKEN_PREFIX, BridgeConfig
 from .ngit_fold import (
     KIND_APPLIED,
     KIND_CLOSED,
@@ -269,9 +269,29 @@ def watch_plan(cfg: dict[str, Any], projects: ProjectMap, streams: Sequence[Any]
                                    roots=_roots_of(known_roots, repository.address)))
         hints.extend(getattr(repository, "relays", ()) or ())
 
+    # Checkouts watched without a channel (`ngit.repositories`): the deps bot's repositories.
+    # They have no conversation to wake, so the token names the entry and the pass runs as
+    # `hng ngit sync --repository <name>`. A comment on one of their PRs is the event this
+    # exists for: without a target here it was read by nobody at all.
+    for entry in settings.repositories:
+        try:
+            repository = repo_ref(entry.path)
+        except Exception as exc:  # noqa: BLE001 - one checkout must not stop the rest
+            skips.append(f"{entry.name}: cannot read {entry.path}: {exc}")
+            continue
+        if not getattr(repository, "address", ""):
+            skips.append(f"{entry.name}: {entry.path} is not announced on Nostr"
+                         " (no NIP-34 address): PRs and issues are not watched here")
+            continue
+        targets.append(WatchTarget(address=repository.address, channel=entry.token,
+                                   repo=entry.path, board=entry.board,
+                                   roots=_roots_of(known_roots, repository.address)))
+        hints.extend(getattr(repository, "relays", ()) or ())
+
     if not targets:
         return WatchPlan(debounce_s=config.debounce_s, skips=tuple(skips),
-                         reason="no mapped channel has a checkout announced on Nostr")
+                         reason="no mapped channel or ngit.repositories entry has a checkout"
+                                " announced on Nostr")
 
     # The pass's own rule: an explicit `ngit.relays` is the operator's choice; otherwise the
     # repositories' announcement hints and then the daemon's read set, capped. Listening
@@ -348,7 +368,12 @@ def pass_command(target: WatchTarget, *, config_path: str | Path | None = None,
     argv = [python or sys.executable, "-m", "hermes_nostr_gateway.cli"]
     if config_path:
         argv += ["--config", str(config_path)]
-    argv += ["ngit", "sync", "--channel", target.channel]
+    if target.channel.startswith(REPO_TOKEN_PREFIX):
+        # A checkout watched without a channel: the wake's token names the entry, and the
+        # pass is told the entry's name rather than a conversation it does not have.
+        argv += ["ngit", "sync", "--repository", target.channel[len(REPO_TOKEN_PREFIX):]]
+    else:
+        argv += ["ngit", "sync", "--channel", target.channel]
     if socket_path:
         argv += ["--socket", str(socket_path)]
     return argv

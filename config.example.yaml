@@ -419,6 +419,12 @@ defaults:
 #                                # `false` is exactly the cron-only behaviour (cron stays
 #                                # as the floor either way -- see docs/ngit-bridge.md)
 #   watch_debounce_s: 30         # coalesce a channel's events this long before the pass
+#   repositories:                # checkouts watched without a Concord channel, the deps bot's
+#     - name: attestr            # repositories: their PRs are linked, their comments read, and
+#       path: ~/Projects/attestr # their cards queue on `board`. No notices are posted (there
+#       board: gateway           # is no conversation) -- the card is the record. `name` is
+#       reviews: false           # also the token a wake and `hng ngit sync --repository` take.
+#       issues: false            # `reviews: false` leaves the review card to the deps pipeline
 
 # The Hermes plugin and this checkout: `integrations/hermes-plugin/adapter.py` is canonical, and
 # Hermes loads a *copy* of it from its plugins directory -- so a merged adapter change reaches a

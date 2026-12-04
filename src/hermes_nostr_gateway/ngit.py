@@ -106,7 +106,7 @@ from . import ngit_guard
 from .control import ControlConfig, as_hex
 from .fetch import fetch_many_blocking, fetch_tagged_blocking
 from .kanban import Board, BoardError
-from .ngit_config import Target
+from .ngit_config import REPO_TOKEN_PREFIX, BridgeConfig, Target
 from .ngit_fold import (
     _HEX,
     KIND_APPLIED,
@@ -1202,6 +1202,36 @@ def resolve_target(cfg: dict[str, Any], *, channel: str, repo: str | None = None
         address = (f"concord:{project.community.strip().lower()}:"
                    f"{project.channel.strip().lower()}")
     return Target(conversation=address, repo=path, board=slug, project=project.project)
+
+
+def resolve_repository(cfg: dict[str, Any], *, name: str) -> Target:
+    """A checkout watched without a channel, from `ngit.repositories`.
+
+    The dependency bot's repositories have no Concord channel, so there is no conversation
+    to announce into and no `concord.projects` entry to resolve: the entry names the
+    checkout and the board. The pass still links their PRs, applies their verdicts, closes
+    their cards on a merge and answers a comment that names a role -- the board is the one
+    destination, and `Target.conversation` is empty because nothing is announced.
+
+    The name is the entry's `name`, and a `repo:<name>` token (what a wake passes) is
+    accepted unchanged so the watcher and the command line spell one thing.
+    """
+    settings = BridgeConfig.from_config(cfg.get("ngit"))
+    wanted = str(name or "").strip()
+    if wanted.startswith(REPO_TOKEN_PREFIX):
+        wanted = wanted[len(REPO_TOKEN_PREFIX):]
+    if not wanted:
+        raise NgitError("--repository is required: the name of an ngit.repositories entry")
+    entry = next((item for item in settings.repositories if item.name == wanted), None)
+    if entry is None:
+        known = ", ".join(item.name for item in settings.repositories) or "none"
+        raise NgitError(f"no ngit.repositories entry is named {wanted!r} "
+                        f"(configured: {known}); see `hng projects`")
+    path = entry.path.expanduser()
+    if not path.is_dir():
+        raise NgitError(f"checkout {path} does not exist")
+    return Target(conversation="", repo=path, board=entry.board, issues=entry.issues,
+                  prs=entry.prs, reviews=entry.reviews)
 
 
 def board_path(slug: str, *, home: str | Path | None = None) -> Path:

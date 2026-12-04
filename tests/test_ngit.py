@@ -1385,6 +1385,37 @@ def test_a_new_pr_gets_one_review_task_and_one_message(harness):
     assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)["task_id"] == task["id"]
 
 
+def test_a_repository_with_no_channel_cards_a_pr_and_queues_no_notice(harness):
+    """`ngit.repositories`: a checkout watched without a channel still links a PR, files its
+    review task and answers its comments -- but there is nowhere to post, so no notice is
+    queued and the link never claims a delivery that cannot happen."""
+    harness.target = replace(harness.target, conversation="")
+    pr = make_pr("c4")
+    harness.prs_data = ([pr], [])
+
+    report = harness.sync()
+
+    assert len(review_tasks(harness)) == 1
+    assert harness.messages == []
+    assert harness.store.ngit_notice_count(ADDRESS, kind=ngit_fold.KIND_PR) == 0
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)
+    assert link["state"] == "signalled", link["state"]
+    assert report.errors == []
+
+
+def test_a_repository_may_turn_reviews_off(harness):
+    """A deps repo's review card is its pipeline's: the bridge links the PR and files no
+    second card, which is what `reviews: false` on the entry asks for."""
+    harness.target = replace(harness.target, conversation="", reviews=False)
+    pr = make_pr("c5")
+    harness.prs_data = ([pr], [])
+
+    harness.sync()
+
+    assert review_tasks(harness) == []
+    assert harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id) is not None
+
+
 def test_a_second_pass_makes_neither_a_task_nor_a_message(harness):
     pr = make_pr("a7")
     harness.prs_data = ([pr], [])
@@ -4376,6 +4407,54 @@ def test_a_project_board_gives_the_task_a_worktree_and_a_branch(home, store):
 
 
 # -- resolving the channel ----------------------------------------------------
+
+def test_resolve_repository_reads_an_ngit_repositories_entry(tmp_path):
+    """A deps repo has no channel: the entry names the checkout and the board, and the
+    target carries no conversation because nothing is announced."""
+    repo = tmp_path / "attestr"
+    repo.mkdir()
+    cfg = {"ngit": {"repositories": [
+        {"name": "attestr", "path": str(repo), "board": "gateway"}]}}
+
+    target = ngit.resolve_repository(cfg, name="attestr")
+
+    assert target.repo == repo and target.board == "gateway"
+    assert target.conversation == ""
+
+
+def test_resolve_repository_accepts_the_wake_token(tmp_path):
+    """A wake passes `repo:<name>`; the command line passes the name. One spelling each."""
+    repo = tmp_path / "attestr"
+    repo.mkdir()
+    cfg = {"ngit": {"repositories": [
+        {"name": "attestr", "path": str(repo), "board": "gateway"}]}}
+
+    assert ngit.resolve_repository(cfg, name="repo:attestr").repo == repo
+
+
+def test_resolve_repository_refuses_an_unknown_name():
+    with pytest.raises(ngit.NgitError) as exc:
+        ngit.resolve_repository({"ngit": {"repositories": []}}, name="attestr")
+
+    assert "no ngit.repositories entry" in str(exc.value)
+
+
+def test_repositories_from_requires_a_path_and_a_board():
+    """A repository config entry is used whole or not at all: no board, no queue to card."""
+    entries = ngit_config.repositories_from([
+        {"name": "attestr", "path": "/tmp/attestr", "board": "gateway",
+         "issues": False, "reviews": False},
+        {"name": "noboard", "path": "/tmp/noboard"},
+        {"path": "/tmp/unnamed", "board": "gateway"},
+        {"name": "attestr", "path": "/tmp/dupe", "board": "gateway"},
+    ])
+
+    assert [(entry.name, entry.board) for entry in entries] == [
+        ("attestr", "gateway"), ("unnamed", "gateway")]
+    # A per-entry switch is a tri-state: named is honoured, absent inherits the global one.
+    assert (entries[0].issues, entries[0].reviews, entries[0].prs) == (False, False, None)
+    assert (entries[1].issues, entries[1].reviews) == (None, None)
+
 
 def test_resolve_target_reads_the_one_mapping(tmp_path):
     repo = tmp_path / "checkout"

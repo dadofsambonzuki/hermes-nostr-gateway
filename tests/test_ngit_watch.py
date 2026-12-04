@@ -216,6 +216,69 @@ def test_plan_skips_a_mapping_with_no_board(tmp_path):
     assert plan.skips == ()
 
 
+def a_repo_cfg(tmp_path: Path, *, name: str = "deps-repo",
+               board: str = "example-board") -> tuple[Path, dict]:
+    """A config whose only target is an `ngit.repositories` entry: no channel at all."""
+    checkout = tmp_path / "deps" / "checkout"
+    checkout.mkdir(parents=True, exist_ok=True)
+    return checkout, {"ngit": {"assignee": "default", "repositories": [
+        {"name": name, "path": str(checkout), "board": board}]}}
+
+
+def test_plan_watches_a_repository_with_no_channel(tmp_path):
+    """`ngit.repositories`: a checkout linked and carded with nowhere to announce."""
+    checkout, cfg = a_repo_cfg(tmp_path)
+    plan = watch.watch_plan(cfg, ProjectMap.from_config({}), [], read_relays=(RELAY,),
+                            repo_ref=lambda _path: a_repo(),
+                            known_roots=lambda _address: ())
+
+    assert plan.enabled
+    assert [target.channel for target in plan.targets] == ["repo:deps-repo"]
+    assert plan.targets[0].address == ADDRESS
+    assert plan.targets[0].board == "example-board"
+    assert plan.targets[0].repo == checkout
+
+
+def test_a_repository_target_runs_the_pass_by_name(tmp_path):
+    """The token names the entry, so the pass asks for it rather than a conversation."""
+    _, cfg = a_repo_cfg(tmp_path)
+    plan = watch.watch_plan(cfg, ProjectMap.from_config({}), [], read_relays=(RELAY,),
+                            repo_ref=lambda _path: a_repo())
+    argv = watch.pass_command(plan.targets[0], config_path="/etc/hng.yaml",
+                              socket_path="/run/hng.sock")
+
+    assert argv == [sys.executable, "-m", "hermes_nostr_gateway.cli",
+                    "--config", "/etc/hng.yaml",
+                    "ngit", "sync", "--repository", "deps-repo",
+                    "--socket", "/run/hng.sock"]
+
+
+async def test_an_event_on_a_repository_wakes_its_token(tmp_path):
+    """A comment on one of its PRs is the event this exists for: it wakes that target."""
+    _, cfg = a_repo_cfg(tmp_path)
+    plan = watch.watch_plan(cfg, ProjectMap.from_config({}), [], read_relays=(RELAY,),
+                            repo_ref=lambda _path: a_repo(),
+                            known_roots=lambda _address: ("ab" * 32,))
+    runner = Runner()
+    watcher, clock = a_watcher(plan, runner=runner)
+    watcher.handle_event(RELAY, a_comment(event_id="cd" * 32, root="ab" * 32))
+    clock.advance(watcher.debounce_s)
+    await watcher.tick()
+    await asyncio.sleep(0)
+
+    assert runner.calls == ["repo:deps-repo"]
+
+
+def test_plan_skips_a_repository_that_is_not_a_nostr_repo(tmp_path):
+    _, cfg = a_repo_cfg(tmp_path)
+    plan = watch.watch_plan(cfg, ProjectMap.from_config({}), [], read_relays=(RELAY,),
+                            repo_ref=lambda _path: a_repo(address=""),
+                            known_roots=lambda _address: ())
+
+    assert not plan.enabled
+    assert "not announced on Nostr" in plan.skips[0]
+
+
 def test_plan_watches_a_mapping_keyed_by_the_whole_conversation(tmp_path):
     checkout = tmp_path / "checkout"
     checkout.mkdir()
