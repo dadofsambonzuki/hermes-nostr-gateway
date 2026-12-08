@@ -67,7 +67,7 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional, Sequence
 
@@ -214,6 +214,119 @@ def same_commit(one: str, other: str) -> bool:
         return True
     short, long = (left, right) if len(left) <= len(right) else (right, left)
     return len(short) >= TIP_MIN_CHARS and long.startswith(short)
+
+
+# -- the workflows ------------------------------------------------------------
+
+#: What the tip's CI says, as one of five words. Only `green` is a merge; the rest are refused
+#: with the word naming which state it is, because "red" and "no result" want different fixes.
+CI_GREEN = "green"
+CI_RED = "red"
+CI_CANCELLED = "cancelled"
+CI_RUNNING = "running"
+CI_ABSENT = "absent"
+
+#: A run that was called off is its own word, not red: it says a person stopped it and the
+#: answer is to run it again, while red says the work failed and the answer is to read the log.
+_CI_CANCELLED = frozenset({"cancelled", "canceled"})
+
+#: Conclusions (and, when a run has no conclusion yet, states) that mean "not settled". A
+#: missing conclusion on a run whose state is also missing is *not* here: it is an unknown
+#: settled word, and unknown must never read as a pass.
+_CI_RUNNING = frozenset({"pending", "queued", "requested", "running", "in_progress",
+                         "in-progress", "started", "waiting"})
+
+
+@dataclass(frozen=True)
+class CiState:
+    """What the tip's workflows say: green, red, cancelled, still running, or nothing at all.
+
+    `state` is the whole answer and `green` is the only state an approval may merge on.
+    `commit` is the revision the run behind the answer was for -- always the tip when one
+    matched, empty for `absent` -- so a reader can see the run is the head's and not an older
+    commit's. `runs` is how many runs the view held for that commit.
+    """
+
+    state: str = CI_ABSENT
+    conclusion: str = ""
+    commit: str = ""
+    runs: int = 0
+
+    @property
+    def green(self) -> bool:
+        return self.state == CI_GREEN
+
+    @property
+    def reason(self) -> str:
+        """The one clause a refusal adds after `approved, but`: the state, named."""
+        if self.state == CI_GREEN:
+            return "the tip's workflows are green"
+        if self.state == CI_RED:
+            tail = f" (conclusion: {self.conclusion})" if self.conclusion else ""
+            return f"the tip's workflows are red{tail}"
+        if self.state == CI_CANCELLED:
+            return "the tip's workflows were cancelled"
+        if self.state == CI_RUNNING:
+            return "the tip's workflows are still running"
+        return "no workflow result for this tip"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"state": self.state, "conclusion": self.conclusion,
+                "commit": self.commit, "runs": self.runs}
+
+
+def _run_order(run: Mapping[str, Any]) -> tuple[int, int]:
+    """Which of two runs for one commit is the newer attempt: attempt first, then report."""
+    return (int(run.get("attempt_of") or 1),
+            int(run.get("reported_at") or run.get("timestamp") or 0))
+
+
+def _state_of(run: Mapping[str, Any]) -> CiState:
+    """One run as a `CiState`. Anything this build does not recognise is not green."""
+    conclusion = str(run.get("conclusion") or "").strip().lower()
+    state = str(run.get("state") or "").strip().lower()
+    commit = str(run.get("commit") or "").strip().lower()
+    word = conclusion or state
+    if conclusion == "success":
+        return CiState(state=CI_GREEN, conclusion=conclusion, commit=commit, runs=1)
+    if conclusion in _CI_CANCELLED:
+        return CiState(state=CI_CANCELLED, conclusion=conclusion, commit=commit, runs=1)
+    if word in _CI_RUNNING:
+        return CiState(state=CI_RUNNING, conclusion=conclusion, commit=commit, runs=1)
+    # A settled run that is not a success, and a conclusion this build does not know, are
+    # both "not green": an unrecognised word must never be read as a pass.
+    return CiState(state=CI_RED, conclusion=conclusion or state, commit=commit, runs=1)
+
+
+def tip_ci(view: Mapping[str, Any], tip: str) -> CiState:
+    """What the workflows say about `tip`, from one `ngit pr view --json` mapping.
+
+    The run must be *for that commit*. `ci.runs` are the current revision's; `ci.outdated`
+    holds the runs of revisions the PR has moved past, and a green there is a statement about
+    a commit the merge would not land -- so it is not read at all. A view whose `ci` is
+    missing (an event shape older than the CI field, a branch no workflow watches) is
+    `absent`: no result, which is not the same fact as a pass and is refused the same way.
+
+    The newest attempt for the commit decides. A retry after a failure is a new run, and a
+    run in progress on top of an older success is not a settled pass; ordering by attempt and
+    then by report time is what makes "the run for this commit" one answer rather than a set.
+    """
+    want = str(tip or "").strip().lower()
+    ci = view.get("ci") if isinstance(view, Mapping) else None
+    if not want or not isinstance(ci, Mapping):
+        return CiState()
+    runs = [run for run in (ci.get("runs") or ()) if isinstance(run, Mapping)]
+    matching = [run for run in runs if same_commit(str(run.get("commit") or ""), want)]
+    if not matching:
+        # A revision whose workflows are in flight may have no per-run entry yet. Saying
+        # "running" rather than "absent" is the truthful difference between waiting and a
+        # branch nothing watches; both refuse, and neither is green.
+        if (str(ci.get("state") or "").strip().lower() in _CI_RUNNING
+                and ci.get("revision_matched")):
+            return CiState(state=CI_RUNNING)
+        return CiState()
+    found = _state_of(max(matching, key=_run_order))
+    return replace(found, runs=len(matching))
 
 
 # -- the verdict, on the card --------------------------------------------------
@@ -587,6 +700,9 @@ class Authorship:
     #: Which artefact stated the verdict: `comment` or `label`. A reader that sees the
     #: word `approved` in a client should be able to find out what said it.
     source: str = ""
+    #: What the tip's workflows said when the guard asked. Filled only once every earlier
+    #: question passed, so a `ci` that is not green is always the refusal.
+    ci: Optional[CiState] = None
 
     @property
     def label(self) -> str:
@@ -736,8 +852,16 @@ def check_authorship(view: Mapping[str, Any], *, reviewers: Sequence[str] = (),
                  f" {short(tip)}: review the new tip before merging"),
             author=author, verdict=newest, event=newest.event_id, covers=covers, tip=tip,
             reviewers=len(allowed), source=source)
+    # The last gate, read here and not at review time: CI can turn red after the verdict,
+    # and an approval is a judgement about the code while the run is a fact about the commit.
+    ci = tip_ci(view, tip)
+    if not ci.green:
+        return Authorship(
+            why=f"approved, but {ci.reason}",
+            author=author, verdict=newest, event=newest.event_id, covers=covers, tip=tip,
+            reviewers=len(allowed), source=source, ci=ci)
     return Authorship(ok=True, author=author, verdict=newest, event=newest.event_id,
-                      covers=covers, tip=tip, reviewers=len(allowed), source=source)
+                      covers=covers, tip=tip, reviewers=len(allowed), source=source, ci=ci)
 
 
 def _npub(key: str) -> str:
@@ -1129,17 +1253,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                           "verdict": found.label, "event": found.event,
                           "source": found.source, "signer": found.signer,
                           "covers": found.covers, "tip": found.tip,
+                          "ci": (found.ci.as_dict() if found.ci is not None else None),
                           "reviewers": found.reviewers}, indent=2))
     elif found.ok:
         said = "label" if found.source == "label" else "comment"
         print(f"OK   {short(args.pr)} carries an approval from {found.signer}"
-              f" (a {said}) covering tip {short(found.covers)}")
+              f" (a {said}) covering tip {short(found.covers)}, and its workflows are green")
     else:
         print(f"REFUSED: {found.why}", file=sys.stderr)
-        print("  A merge needs an approving verdict from a permitted reviewer"
-              " (`ngit.reviewers`, or a maintainer of the repository) -- a comment naming"
-              " the tip it covers, or an `approved` label on the revision being merged.",
-              file=sys.stderr)
+        if found.ci is not None and not found.ci.green:
+            # The verdict is fine; the work is not. Sending the operator to a reviewer here
+            # would be asking for a second review of code nobody has changed.
+            print("  The approval stands; the merge waits for the workflows on the tip to"
+                  " pass. Re-run them, or review a revision that fixes what failed.",
+                  file=sys.stderr)
+        else:
+            print("  A merge needs an approving verdict from a permitted reviewer"
+                  " (`ngit.reviewers`, or a maintainer of the repository) -- a comment naming"
+                  " the tip it covers, or an `approved` label on the revision being merged.",
+                  file=sys.stderr)
     return 0 if found.ok else EXIT_REFUSED
 
 

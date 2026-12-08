@@ -137,10 +137,15 @@ def failing_merge_env(tmp_path: Path, bindir: Path, made: Sandbox) -> dict[str, 
     """
     git(made.repo, "push", "-q", "origin", "HEAD:refs/heads/pr/test")
     view = tmp_path / "pr.json"
-    view.write_text(json.dumps({**SECOND_PARTY_VIEW, "comments": [
-        {**SECOND_PARTY_VIEW["comments"][0],
-         "body": SECOND_PARTY_VIEW["comments"][0]["body"].format(tip=made.head)}]}),
-        encoding="utf-8")
+    view.write_text(json.dumps({**SECOND_PARTY_VIEW,
+                                "comments": [
+                                    {**SECOND_PARTY_VIEW["comments"][0],
+                                     "body": SECOND_PARTY_VIEW["comments"][0]["body"].format(
+                                         tip=made.head)}],
+                                # The guard's fifth question: the approved tip ran green.
+                                "ci": {"runs": [{"commit": made.head,
+                                                 "conclusion": "success"}]}}),
+                    encoding="utf-8")
     (made.repo / "config.yaml").write_text(
         f"store: {tmp_path / 'gateway.db'}\nngit:\n  reviewers: [{'2' * 64}]\n",
         encoding="utf-8")

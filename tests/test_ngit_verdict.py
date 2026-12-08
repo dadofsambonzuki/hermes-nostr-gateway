@@ -15,6 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Optional
 
 import nostr_sdk as sdk
 import pytest
@@ -323,8 +324,22 @@ EARLIER = "b" * 40
 STRANGER = sdk.Keys.generate()
 
 
-def a_view(pr_author: sdk.Keys, *comments: dict) -> dict:
-    return {"author": pr_author.public_key().to_bech32(), "comments": list(comments)}
+def a_green_ci(tip: str = TIP) -> dict:
+    """The run the guard's fifth question reads: a success for the tip."""
+    return {"runs": [{"commit": tip, "conclusion": "success"}]}
+
+
+def a_view(pr_author: sdk.Keys, *comments: dict, tip: str = TIP,
+           ci: Optional[dict] = None) -> dict:
+    """A `pr view --json` mapping: the thread, and a green run for the tip by default.
+
+    The CI run is the fifth question the guard asks, so a fixture about the other four has to
+    answer it -- otherwise every test of a permitted approval would refuse for the wrong
+    reason. A test about the workflows passes its own `ci`.
+    """
+    view = {"author": pr_author.public_key().to_bech32(), "comments": list(comments)}
+    view["ci"] = a_green_ci(tip) if ci is None else ci
+    return view
 
 
 def a_comment(keys: sdk.Keys, body: str, *, created_at: int = 1000,
@@ -486,7 +501,7 @@ def a_label(keys: sdk.Keys, value: str = "approved", *, created_at: int = 1000,
 def test_a_permitted_reviewer_s_label_is_an_approval_on_its_own():
     """The person labelled the PR in a client; the guard does not make them say it twice."""
     found = verdicts.check_authorship(
-        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000},
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000, "ci": a_green_ci()},
         reviewers=[key(REVIEWER)], tip=TIP,
         labels=[a_label(REVIEWER, created_at=2000)])
 
@@ -498,7 +513,7 @@ def test_a_permitted_reviewer_s_label_is_an_approval_on_its_own():
 def test_a_maintainer_s_label_needs_no_tip():
     """A label is attached to the revision it is on; a person approves the change, not a hash."""
     found = verdicts.check_authorship(
-        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000},
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000, "ci": a_green_ci()},
         reviewers=[key(REVIEWER)], tip=TIP,
         labels=[a_label(REVIEWER, created_at=2000)])
 
@@ -508,7 +523,7 @@ def test_a_maintainer_s_label_needs_no_tip():
 
 def test_a_label_published_before_the_tip_does_not_cover_it():
     found = verdicts.check_authorship(
-        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 2000},
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 2000, "ci": a_green_ci()},
         reviewers=[key(REVIEWER)], tip=TIP,
         labels=[a_label(REVIEWER, created_at=1000)])
 
@@ -518,7 +533,7 @@ def test_a_label_published_before_the_tip_does_not_cover_it():
 
 def test_a_label_with_an_explicit_tip_is_checked_against_it():
     found = verdicts.check_authorship(
-        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000},
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000, "ci": a_green_ci()},
         reviewers=[key(REVIEWER)], tip=TIP,
         labels=[a_label(REVIEWER, created_at=2000, tip=EARLIER)])
 
@@ -529,7 +544,7 @@ def test_a_label_with_an_explicit_tip_is_checked_against_it():
 def test_the_author_s_own_label_is_not_an_approval():
     """A self-signed label is the same self-review the comment route refuses."""
     found = verdicts.check_authorship(
-        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000},
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000, "ci": a_green_ci()},
         reviewers=[key(REVIEWER)], tip=TIP,
         labels=[a_label(AUTHOR, created_at=2000)])
 
@@ -540,7 +555,7 @@ def test_the_author_s_own_label_is_not_an_approval():
 
 def test_a_stranger_s_label_is_not_an_approval():
     found = verdicts.check_authorship(
-        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000},
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000, "ci": a_green_ci()},
         reviewers=[key(REVIEWER)], tip=TIP,
         labels=[a_label(STRANGER, created_at=2000)])
 
@@ -550,7 +565,7 @@ def test_a_stranger_s_label_is_not_an_approval():
 
 def test_a_changes_requested_label_is_a_refusal():
     found = verdicts.check_authorship(
-        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000},
+        {"author": key(AUTHOR), "comments": [], "tip": TIP, "tip_at": 1000, "ci": a_green_ci()},
         reviewers=[key(REVIEWER)], tip=TIP,
         labels=[a_label(REVIEWER, "changes-requested", created_at=2000)])
 
@@ -964,7 +979,8 @@ def test_the_merge_route_lets_a_maintainer_s_approval_through(merge_route, tmp_p
         "identifier": "guard-test",
     }), encoding="utf-8")
 
-    past = run_merge(merge_route, a_view(AUTHOR, an_approval(STRANGER, tip=merge_route.tip)),
+    past = run_merge(merge_route, a_view(AUTHOR, an_approval(STRANGER, tip=merge_route.tip),
+                            tip=merge_route.tip),
                      FAKE_REPO_JSON=str(announced))
 
     assert "REFUSED" not in past.stdout, past.stdout + past.stderr
@@ -981,7 +997,7 @@ def test_the_merge_route_refuses_an_approval_of_an_earlier_tip(merge_route):
 
 def test_the_merge_route_lets_a_permitted_approval_of_the_current_tip_through(merge_route):
     """Past the guard it reaches the apply step -- which the fake fails, as a marker."""
-    past = run_merge(merge_route, a_view(AUTHOR, an_approval(REVIEWER, tip=merge_route.tip)))
+    past = run_merge(merge_route, a_view(AUTHOR, an_approval(REVIEWER, tip=merge_route.tip), tip=merge_route.tip))
 
     assert "REFUSED" not in past.stdout
     assert past.returncode == 1 and "CONFLICT" in past.stdout
@@ -1031,7 +1047,7 @@ def test_the_guard_uses_a_label_approval_end_to_end(monkeypatch, capsys):
 
     def view(pr, *, tips=None):
         return {"id": root, "author": key(AUTHOR), "comments": [], "tip": TIP,
-                "tip_at": 1000}
+                "tip_at": 1000, "ci": a_green_ci()}
 
     monkeypatch.setattr(verdicts, "read_view", view)
     monkeypatch.setattr(verdicts, "read_labels",
@@ -1052,7 +1068,7 @@ def test_the_guard_s_json_names_a_label_as_the_source(monkeypatch, capsys):
     monkeypatch.setattr(verdicts, "repository_tip_source", lambda *args: (None, ""))
     monkeypatch.setattr(verdicts, "read_view",
                         lambda pr, tips=None: {"id": root, "author": key(AUTHOR),
-                                               "comments": [], "tip": TIP, "tip_at": 1000})
+                                               "comments": [], "tip": TIP, "tip_at": 1000, "ci": a_green_ci()})
     monkeypatch.setattr(verdicts, "read_labels",
                         lambda pr, **kwargs: (a_label(REVIEWER, created_at=2000),))
 
@@ -1271,3 +1287,171 @@ def test_the_gateway_s_own_key_is_refused_as_a_review_identity(tmp_path):
 
     assert secret == ""
     assert "self-review" in why
+
+
+def test_a_permitted_approval_of_a_green_tip_permits_the_merge():
+    """The fifth question, answered: the run for the tip is a success."""
+    found = a_guard(a_view(AUTHOR, an_approval(REVIEWER)))
+
+    assert found.ok, found.why
+    assert found.ci is not None and found.ci.green
+    assert found.ci.commit == TIP
+
+def test_an_approval_of_a_tip_whose_workflows_are_red_is_refused_naming_the_state():
+    found = a_guard(a_view(AUTHOR, an_approval(REVIEWER),
+                           ci={"runs": [{"commit": TIP, "conclusion": "failure"}]}))
+
+    assert not found.ok
+    assert found.why == "approved, but the tip's workflows are red (conclusion: failure)"
+    assert found.ci is not None and found.ci.state == "red"
+
+def test_an_approval_of_a_tip_no_workflow_ever_saw_is_refused_as_no_result():
+    """Absent is not green: nothing resolved means no, as with an unresolved allowlist."""
+    found = a_guard(a_view(AUTHOR, an_approval(REVIEWER), ci={}))
+
+    assert not found.ok
+    assert "no workflow result for this tip" in found.why
+    assert "red" not in found.why
+    assert found.ci is not None and found.ci.state == "absent"
+
+def test_a_green_run_for_an_earlier_commit_is_not_evidence_about_the_head():
+    found = a_guard(a_view(
+        AUTHOR, an_approval(REVIEWER),
+        ci={"conclusion": "success",
+            "runs": [{"commit": EARLIER, "conclusion": "success"}],
+            "outdated": [{"commit": EARLIER, "conclusion": "success"}]}))
+
+    assert not found.ok
+    assert "no workflow result for this tip" in found.why
+
+def test_a_run_ngit_lists_as_outdated_never_counts_even_for_this_commit():
+    """The trap the `ci.outdated` list exists for: a green there is a superseded commit's."""
+    found = a_guard(a_view(
+        AUTHOR, an_approval(REVIEWER),
+        ci={"conclusion": "success", "revision_matched": False, "runs": [],
+            "outdated": [{"commit": TIP, "conclusion": "success"}]}))
+
+    assert not found.ok
+    assert "no workflow result for this tip" in found.why
+
+def test_a_cancelled_run_is_refused_as_cancelled_not_as_red():
+    found = a_guard(a_view(AUTHOR, an_approval(REVIEWER),
+                           ci={"runs": [{"commit": TIP, "conclusion": "cancelled"}]}))
+
+    assert not found.ok
+    assert "the tip's workflows were cancelled" in found.why
+
+def test_a_run_still_in_progress_is_not_green():
+    found = a_guard(a_view(AUTHOR, an_approval(REVIEWER),
+                           ci={"runs": [{"commit": TIP, "conclusion": None,
+                                         "state": "running"}]}))
+
+    assert not found.ok
+    assert "still running" in found.why
+
+def test_the_newest_attempt_for_the_commit_decides():
+    """A retried run is the run: a later success clears an earlier failure and vice versa."""
+    cleared = a_guard(a_view(
+        AUTHOR, an_approval(REVIEWER),
+        ci={"runs": [{"commit": TIP, "conclusion": "failure", "attempt_of": 1},
+                     {"commit": TIP, "conclusion": "success", "attempt_of": 2}]}))
+    assert cleared.ok, cleared.why
+
+    broken = a_guard(a_view(
+        AUTHOR, an_approval(REVIEWER),
+        ci={"runs": [{"commit": TIP, "conclusion": "success", "attempt_of": 1},
+                     {"commit": TIP, "conclusion": "failure", "attempt_of": 2}]}))
+    assert not broken.ok
+    assert "workflows are red" in broken.why
+
+def test_an_unrecognised_conclusion_is_not_a_pass():
+    found = a_guard(a_view(AUTHOR, an_approval(REVIEWER),
+                           ci={"runs": [{"commit": TIP, "conclusion": "skipped"}]}))
+
+    assert not found.ok
+    assert "red (conclusion: skipped)" in found.why
+
+def test_the_ci_answer_is_read_for_a_commit_spelled_by_prefix():
+    found = a_guard(a_view(AUTHOR, an_approval(REVIEWER, tip=TIP[:8]),
+                           ci={"runs": [{"commit": TIP, "conclusion": "success"}]}))
+
+    assert found.ok, found.why
+    assert found.ci is not None and found.ci.commit == TIP
+
+def test_a_changes_request_is_refused_before_the_workflows_are_asked():
+    """The order is a reader's: a no is a no whatever CI says, and the message says which."""
+    found = a_guard(a_view(
+        AUTHOR,
+        a_comment(REVIEWER, f"Verdict: changes-requested\n\nFix it.\n\nTip: {TIP}"),
+        ci={"runs": [{"commit": TIP, "conclusion": "failure"}]}))
+
+    assert not found.ok
+    assert "asks for changes" in found.why
+    assert "workflows" not in found.why
+    assert found.ci is None
+
+
+# -- the workflows, as a value -------------------------------------------------
+
+def test_tip_ci_reads_only_the_run_for_that_commit():
+    view = {"ci": {"conclusion": "success",
+                   "runs": [{"commit": EARLIER, "conclusion": "success"},
+                            {"commit": TIP, "conclusion": "failure"}],
+                   "outdated": [{"commit": EARLIER, "conclusion": "success"}]}}
+
+    found = verdicts.tip_ci(view, TIP)
+
+    assert found.state == verdicts.CI_RED
+    assert found.commit == TIP and found.runs == 1
+    # The aggregate top-level conclusion says success (an older commit's run); it is not read.
+    assert not found.green
+
+def test_tip_ci_is_absent_with_no_ci_field_and_with_no_run_for_the_tip():
+    assert verdicts.tip_ci({}, TIP).state == verdicts.CI_ABSENT
+    assert verdicts.tip_ci({"ci": None}, TIP).state == verdicts.CI_ABSENT
+    assert verdicts.tip_ci({"ci": {"runs": []}}, TIP).state == verdicts.CI_ABSENT
+    assert verdicts.tip_ci({"ci": {"runs": [{"commit": EARLIER, "conclusion": "success"}]}},
+                           TIP).state == verdicts.CI_ABSENT
+
+def test_tip_ci_without_a_tip_is_not_green():
+    """No revision to compare against is not a licence to read the newest run."""
+    assert verdicts.tip_ci({"ci": {"runs": [{"commit": TIP, "conclusion": "success"}]}},
+                           "").state == verdicts.CI_ABSENT
+
+def test_tip_ci_names_a_revision_whose_workflows_are_in_flight():
+    """No per-run entry yet, but this revision's workflows are running: waiting, not absent."""
+    view = {"ci": {"state": "running", "revision_matched": True, "runs": []}}
+
+    assert verdicts.tip_ci(view, TIP).state == verdicts.CI_RUNNING
+    # The same state with no evidence it belongs to this revision is no result, not running.
+    assert verdicts.tip_ci({**view, "ci": {**view["ci"], "revision_matched": False}},
+                           TIP).state == verdicts.CI_ABSENT
+
+def test_the_merge_route_refuses_a_tip_whose_workflows_are_red(merge_route):
+    refused = run_merge(
+        merge_route, a_view(AUTHOR, an_approval(REVIEWER, tip=merge_route.tip),
+                            ci={"runs": [{"commit": merge_route.tip,
+                                          "conclusion": "failure"}]}))
+
+    assert refused.returncode == 9, refused.stdout + refused.stderr
+    assert "approved, but the tip's workflows are red" in refused.stdout
+    assert "The approval stands" in refused.stdout
+
+def test_the_merge_route_refuses_a_tip_with_no_workflow_result(merge_route):
+    refused = run_merge(
+        merge_route, a_view(AUTHOR, an_approval(REVIEWER, tip=merge_route.tip), ci={}))
+
+    assert refused.returncode == 9, refused.stdout + refused.stderr
+    assert "no workflow result for this tip" in refused.stdout
+    assert "red" not in refused.stdout
+
+def test_the_merge_route_does_not_count_a_green_run_on_an_earlier_commit(merge_route):
+    refused = run_merge(
+        merge_route, a_view(AUTHOR, an_approval(REVIEWER, tip=merge_route.tip),
+                            ci={"conclusion": "success",
+                                "runs": [{"commit": EARLIER, "conclusion": "success"}],
+                                "outdated": [{"commit": EARLIER,
+                                              "conclusion": "success"}]}))
+
+    assert refused.returncode == 9, refused.stdout + refused.stderr
+    assert "no workflow result for this tip" in refused.stdout

@@ -9,7 +9,8 @@
 #       4 a card workspace (not the operator's), 5 the live checkout moved,
 #       6 a commit does not say which card wrote it, 7 the card is not in review or done,
 #       8 merged, but the applied record (kind-1631) did not publish,
-#       9 no approved verdict from a permitted reviewer covering this tip,
+#       9 no approved verdict from a permitted reviewer covering this tip, or the tip's
+#         workflows are not green (red, cancelled, still running, or no result for it),
 #      10 merged and applied, but the resolved record (kind-1631) for an issue the card
 #         came from did not publish.
 #

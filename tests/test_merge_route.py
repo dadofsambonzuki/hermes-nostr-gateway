@@ -319,6 +319,7 @@ def make_repo(tmp_path: Path) -> SimpleNamespace:
         "author": "1" * 64,
         "comments": [{"id": "c" * 64, "author": "2" * 64,
                       "body": f"Verdict: approved\n\nTip: {tip}", "created_at": 1}],
+        "ci": {"runs": [{"commit": tip, "conclusion": "success"}]},
     }), encoding="utf-8")
 
     # The gate is not this test's subject: a ruff that passes, and a pytest that says so --
@@ -562,7 +563,8 @@ def test_a_rebased_proposal_names_the_successor_that_replaced_it(tmp_path: Path)
         "id": PR, "branch": "pr/duplicate(2207969b)", "status": "open",
         "subject": "the stale proposal",
         "comments": [{"id": "c" * 64, "author": "2" * 64,
-                      "body": f"Verdict: approved\n\nTip: {made.base}", "created_at": 1}],}), encoding="utf-8")
+                      "body": f"Verdict: approved\n\nTip: {made.base}", "created_at": 1}],
+        "ci": {"runs": [{"commit": made.base, "conclusion": "success"}]},}), encoding="utf-8")
     (jsondir / f"{successor}.json").write_text(json.dumps({
         "id": successor, "branch": "pr/duplicate(bbbbbbbb)", "status": "open",
         "subject": "the proposal that survived",
@@ -594,7 +596,8 @@ def test_a_rebased_proposal_with_no_sibling_still_asks_for_a_named_successor(
     (jsondir / f"{PR}.json").write_text(json.dumps({
         "id": PR, "branch": "pr/only(2207969b)", "status": "open",
         "comments": [{"id": "c" * 64, "author": "2" * 64,
-                      "body": f"Verdict: approved\n\nTip: {made.base}", "created_at": 1}]}), encoding="utf-8")
+                      "body": f"Verdict: approved\n\nTip: {made.base}", "created_at": 1}],
+        "ci": {"runs": [{"commit": made.base, "conclusion": "success"}]}}), encoding="utf-8")
     prlist = tmp_path / "pr-list.json"
     prlist.write_text(json.dumps([
         {"id": PR, "branch": "pr/only(2207969b)", "status": "open"},
@@ -793,6 +796,7 @@ def test_a_batch_of_five_appends_lands_with_no_person_needed(tmp_path: Path) -> 
             "author": "1" * 64,
             "comments": [{"id": "c" * 64, "author": "2" * 64,
                           "body": f"Verdict: approved\n\nTip: {tip}", "created_at": 1}],
+            "ci": {"runs": [{"commit": tip, "conclusion": "success"}]},
         }), encoding="utf-8")
     git(repo, "checkout", "-q", "master")
     (made.bindir / "ngit").write_text(BATCH_NGIT, encoding="utf-8")

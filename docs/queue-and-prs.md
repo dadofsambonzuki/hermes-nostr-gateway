@@ -285,6 +285,18 @@ that enforce `ngit pr label`'s author-or-maintainer rule to accept its label.
 word, the code does not — and `ngit pr list` shows the queue word and the reviewer's word, each
 on the event its own key signed.
 
+### An approval is only as good as the tip's workflows
+
+An approval is a reviewer's judgement about code; a workflow run is a fact about a commit, and
+the merge route requires both. `ngit pr view --json` carries `ci` for the PR's current
+revision: the route matches `ci.runs[].commit` against the tip `ngit pr apply` would land and
+refuses anything but a `success`. A green run on a commit in `ci.outdated` is not evidence
+about the head, the top-level aggregate `conclusion` is not read, and no result at all is a
+refusal -- *no workflow result for this tip*, distinct from red. Cancelled and still-running
+are named for the same reason. The check runs at merge time, so CI that turns red after the
+review still stops the landing; the verdict is not withdrawn, and re-running the workflows is
+the fix.
+
 ### A verdict is published, not just recorded
 
 A verdict written only into the card's comments is a review nobody outside the board can see.
