@@ -65,6 +65,9 @@ class Report:
         "approved": 0, "changes": 0, "applied": 0, "ignored": 0,
         "completed": 0, "unblocked": 0, "blocked": 0, "would_close": 0, "closed": 0,
         "verdicts": 0, "verdict_errors": 0, "would_verdict": 0,
+        #: A held review card freed because a trusted key vouched for the PR with a
+        #: `review-required` label -- the label-route twin of an `hng ngit answer --yes`.
+        "label_released": 0,
         #: Cards re-queued because the branch moved after the card was finished, under a
         #: version that recorded the tip without re-queuing it: the heal for that state.
         "healed": 0, "would_heal": 0,
@@ -134,6 +137,8 @@ class Report:
         out.append(f"prs:     {p['seen']} seen, {p['signalled']} signalled,"
                    f" {p['merged']} merged, {p['existing']} known"
                    + (f", {p['held']} held for an answer" if p["held"] else "")
+                   + (f", {p['label_released']} released by a review-required label"
+                      if p["label_released"] else "")
                    + (f", {p['ignored']} ignored from an unauthorised author"
                       if p["ignored"] else "")
                    + (f", {p['closed']} closed" if p["closed"] else "")

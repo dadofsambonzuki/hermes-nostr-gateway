@@ -6189,3 +6189,215 @@ def test_audit_trusts_a_merged_row_when_the_relay_has_aged_the_status_out(harnes
     report = ngit.audit(harness.store, lambda since: ngit.PrFeed(prs=[pr]), ADDRESS)
 
     assert report.entries == []
+
+
+# -- a label can vouch for an author -------------------------------------------
+#
+# The issue gate has always trusted a `ready` label's author over the issue's own; the
+# PR gate gains the same shape in its own vocabulary: a `review-required` label from a
+# key the gate itself trusts authorises the review an `hng ngit answer --yes` would.
+
+
+def gate_link_state(harness, pr_id: str) -> str:
+    """The state the link row carries: the gate's own record of what it asked."""
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr_id) or {}
+    return str(link.get("state") or "")
+
+
+def test_a_review_required_label_from_a_trusted_key_queues_the_review(harness):
+    """A stranger's PR carrying a trusted key's `review-required` label: queued, not asked."""
+    pr = make_pr("lc1", author=STRANGER_HEX, commit="a" * 40, branch="pr/widget")
+    harness.prs_data = ([pr], ())
+    harness.carried[pr.id] = (ngit_labels.Label(
+        value="review-required", event_id="c" * 64, author=TRUSTED_HEX),)
+
+    report = harness.sync()
+
+    task = review_tasks(harness)[0]
+    assert task["status"] == "ready"
+    assert task["idempotency_key"] == f"ngit:pr:{pr.id}"
+    assert report.prs["held"] == 0 and report.errors == []
+    text = harness.messages[0][1]
+    assert "review authorised by the review-required label" in text
+    assert npub(TRUSTED_HEX) in text
+    # The hold's machinery never ran: no blocked card, no question.
+    assert "Unrecognised author" not in text
+    # And the row says what the message said. `asked` is a PR held for an author answer,
+    # which the review walk skips on every later pass: the announcement would be the last
+    # thing this gate ever did with the PR.
+    assert gate_link_state(harness, pr.id) == "signalled"
+
+
+def test_a_review_required_label_from_a_stranger_does_not_queue(harness):
+    """The label's own author is judged: a stranger vouching for a stranger vouches nothing."""
+    pr = make_pr("lc2", author=STRANGER_HEX, commit="a" * 40, branch="pr/widget")
+    harness.prs_data = ([pr], ())
+    harness.carried[pr.id] = (ngit_labels.Label(
+        value="review-required", event_id="d" * 64, author=STRANGER_HEX),)
+
+    report = harness.sync()
+
+    task = review_tasks(harness)[0]
+    assert task["status"] == "blocked"
+    assert report.prs["held"] == 1
+    assert "Unrecognised author" in harness.messages[0][1]
+    # Nothing authorised it, so the question stands -- and the link may say so.
+    assert gate_link_state(harness, pr.id) == "asked"
+
+
+def test_a_vouched_pr_is_reviewed_after_the_announcement(harness):
+    """The vouch authorises the review, not only the announcement.
+
+    With the link delivered as `asked` the pass never read the PR again: an approval on the
+    root never reached the card and the public label stayed `review-required` for the PR's
+    whole life, however plain the verdict was.
+    """
+    pr = make_pr("lc5", author=STRANGER_HEX, commit="a" * 40, branch="pr/widget")
+    harness.prs_data = ([pr], ())
+    harness.carried[pr.id] = (ngit_labels.Label(
+        value="review-required", event_id="c" * 64, author=TRUSTED_HEX),)
+    harness.sync()
+    task_id = review_tasks(harness)[0]["id"]
+    assert gate_link_state(harness, pr.id) == "signalled"
+
+    # A reviewer took the card, and its approval lands on the PR root.
+    set_review_status(harness, task_id, "review")
+    review_verdict(harness, pr.id, ngit_labels.APPROVED, event_id="a" * 64, created_at=2000)
+
+    harness.prs_data = ([], [])
+    report = harness.sync()
+
+    assert report.prs["approved"] == 1
+    assert harness.task(task_id)["status"] == "done"
+    assert "Verdict: approved" in str(harness.task(task_id)["result"])
+    # The public word moved with the card: the queue's label is retracted (it is the
+    # bridge's own event) and the verdict's is on. The vouch itself is the maintainer's
+    # signature, and the bridge never retracts another key's label.
+    carried = {label.event_id: label.value for label in harness.carried[pr.id]}
+    assert ngit_labels.APPROVED in carried.values()
+    bridge_events = {event for _pr, _address, add, _retract in harness.label_calls
+                     for event in add}
+    assert not (bridge_events & set(carried))
+
+
+def test_a_held_card_is_released_when_the_label_arrives(harness):
+    """The label-route twin of `hng ngit answer --yes`, walked the way production walks it.
+
+    The first pass holds the card and the question is delivered, which is what puts the
+    link in `asked` -- the state the gate actually holds a card in. The label then arrives,
+    and the release has to free the card *and* leave the row where an answer leaves it, or
+    the review freeze the release exists to end comes back.
+    """
+    pr = make_pr("lc3", author=STRANGER_HEX, commit="a" * 40, branch="pr/widget")
+    harness.prs_data = ([pr], ())
+    harness.sync()
+    task_id = review_tasks(harness)[0]["id"]
+    assert harness.task(task_id)["status"] == "blocked"
+    assert gate_link_state(harness, pr.id) == "asked"
+
+    # The question was asked and answered on the relay, not at a terminal.
+    harness.prs_data = ngit_fold.PrFeed()
+    harness.carried[pr.id] = (ngit_labels.Label(
+        value="review-required", event_id="e" * 64, author=TRUSTED_HEX),)
+
+    report = harness.sync()
+
+    assert harness.task(task_id)["status"] == "ready"
+    assert report.prs["label_released"] == 1 and report.errors == []
+    body = harness.comments(task_id)[-1]["body"]
+    assert "review-required" in body and npub(TRUSTED_HEX) in body
+    # The question was answered, not asked again: no second channel message.
+    assert len(harness.messages) == 1
+    # And the row is where `answer --yes` leaves it, so the review state resumes: a row
+    # left in `asked` would keep the PR out of the review walk for ever.
+    assert gate_link_state(harness, pr.id) == "signalled"
+
+
+def test_the_regate_does_not_re_hold_a_label_authorised_card(harness):
+    """`_regate_ready_prs` re-holds cards a deployment queued without a gate, not vouched ones."""
+    pr = make_pr("lc4", author=STRANGER_HEX, commit="a" * 40, branch="pr/widget")
+    harness.prs_data = ([pr], ())
+    harness.carried[pr.id] = (ngit_labels.Label(
+        value="review-required", event_id="f" * 64, author=TRUSTED_HEX),)
+    harness.sync()
+    task_id = review_tasks(harness)[0]["id"]
+    assert harness.task(task_id)["status"] == "ready"
+    harness.prs_data = ngit_fold.PrFeed()
+
+    report = harness.sync()
+
+    assert harness.task(task_id)["status"] == "ready"
+    assert report.prs["held"] == 0
+
+
+def test_the_gate_reads_its_vouches_once_for_the_whole_pass(harness):
+    """One label read for every untrusted PR the pass looks at, not one read per PR.
+
+    A vouch read is a comment REQ and a label REQ per relay; asking per PR spent the pass's
+    relay budget on the same question twice, and a poll of twenty proposals spent it twenty
+    times.
+    """
+    first = make_pr("lc6", author=STRANGER_HEX, commit="a" * 40, branch="pr/one")
+    second = make_pr("lc7", author=STRANGER_HEX, commit="b" * 40, branch="pr/two")
+    harness.prs_data = ([first, second], ())
+
+    harness.sync()
+
+    ids = {first.id, second.id}
+    # The gate's own read carries both proposals, and it is the only read: neither is
+    # awaited by a review-state read (both cards are held, so there is no state to read).
+    assert len(harness.read_calls) == 1
+    assert set(harness.read_calls[0]) == ids
+    assert [task["status"] for task in review_tasks(harness)] == ["blocked", "blocked"]
+
+
+def test_the_bridges_own_queue_label_is_not_a_vouch(harness):
+    """A machine signing the queue's word about its own PR is not a person vouching.
+
+    This deployment's maintainer list names the gateway's own npub, so a bridge-published
+    `review-required` is a label by a key the author gate admits. Counting it would let the
+    gate authorise itself on every PR it has ever labelled.
+    """
+    harness.config = bridge_config(maintainers=(TRUSTED_HEX, SELF_HEX))
+    pr = make_pr("lc8", author=STRANGER_HEX, commit="a" * 40, branch="pr/widget")
+    harness.prs_data = ([pr], ())
+    harness.sync()
+    task_id = review_tasks(harness)[0]["id"]
+    assert harness.task(task_id)["status"] == "blocked"
+
+    # The PR carries the queue's own word, signed by the gateway's key.
+    harness.carried[pr.id] = (ngit_labels.Label(
+        value="review-required", event_id="h" * 64, author=SELF_HEX),)
+    harness.prs_data = ngit_fold.PrFeed()
+
+    report = harness.sync()
+
+    assert harness.task(task_id)["status"] == "blocked"
+    assert report.prs["label_released"] == 0
+    assert gate_link_state(harness, pr.id) == "asked"
+
+
+def test_a_persons_question_is_not_answered_by_a_label(harness):
+    """The label answers the author gate, never a review card's own blocked question.
+
+    `signalled` is where a release leaves the row -- and where a worker's blocked question
+    leaves it, once a person has answered the author gate at a terminal. Nothing on the row
+    tells the two apart, so nothing automatic may release it.
+    """
+    pr = make_pr("lc9", author=STRANGER_HEX, commit="a" * 40, branch="pr/widget")
+    harness.prs_data = ([pr], ())
+    harness.sync()
+    task_id = review_tasks(harness)[0]["id"]
+    # The author question is answered at a terminal; the review worker then parks its own.
+    assert harness.board.release(task_id, author="operator", comment="authorised by hand")
+    harness.store.ngit_link_state(ADDRESS, ngit_fold.KIND_PR, pr.id, "signalled")
+    harness.board.block(task_id, kind="needs_input", author="review",
+                        comment="Verdict: needs_input -- which of the two APIs?")
+    harness.prs_data = ngit_fold.PrFeed()
+    harness.carried[pr.id] = (ngit_labels.Label(
+        value="review-required", event_id="i" * 64, author=TRUSTED_HEX),)
+
+    report = harness.sync()
+
+    assert harness.task(task_id)["status"] == "blocked"
+    assert report.prs["label_released"] == 0
