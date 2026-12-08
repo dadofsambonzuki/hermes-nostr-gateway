@@ -116,6 +116,15 @@ Every refusal is a word, and the word decides what to do.
   already answered, and is recorded, not replayed); a role with no profile (the Deps Bot) gets
   a task carrying the run that answers it. An untrusted author's mention is recorded and
   ignored (`mentions: false` turns it off).
+- **public mentions**: a kind-1 note or a kind-1111 comment that names the identity is answered
+  in public, in the thread that asked — a NIP-10 reply to a note, a NIP-22 comment to a comment —
+  and only for a trusted npub (`control.trusted_npubs` unioned with the nip01 plane's list).
+  Reach decides whether a mention becomes a turn; trust decides whether the answer may be
+  published, so a stranger whose rule still digests publishes nothing, and neither does a bot
+  peer. A mention rule that names only kind 1 leaves every comment on `defaults` (drop):
+  `kinds: [1, 1111]` is what makes the comment path reachable. A comment whose root has an
+  `ngit_links` row belongs to the bridge — it answers on the card, and the daemon publishes
+  nothing.
 - **the heal**: a pass also re-queues a card whose PR link records a tip newer than the card's
   completion — a revision that was recorded without a re-open — reported as `healed`.
 

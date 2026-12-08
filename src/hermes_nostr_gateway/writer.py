@@ -187,7 +187,9 @@ class StoreWriter:
             return {"id": msg.id, "wrapper_id": msg.wrapper_id, "sender": msg.sender,
                     "content": msg.content, "created_at": msg.created_at,
                     "authority": msg.authority, "conversation": msg.conversation,
-                    "reply_to": msg.reply_to, "thread_root": msg.thread_root}
+                    "reply_to": msg.reply_to, "thread_root": msg.thread_root,
+                    "kind": msg.kind, "root_kind": msg.root_kind,
+                    "root_author": msg.root_author}
         return None
 
     def note_wrapper(self, wrapper_id: str, relay: str = "") -> bool:

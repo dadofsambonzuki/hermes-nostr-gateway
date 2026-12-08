@@ -57,6 +57,38 @@ class Thread:
     parent_kind: int = KIND_COMMENT
 
 
+def thread_tags(thread: Thread) -> list[list[str]]:
+    """The NIP-22 tag set for an answer inside `thread`, in the order a client reads it.
+
+    Uppercase `K`/`E`/`P` name the thread's root — the bucket one conversation is kept in —
+    and lowercase `k`/`e`/`p` name the message actually answered. Shared with every writer
+    that publishes a comment: a Concord room's thread and a public note's thread differ in
+    what they carry *besides* these tags, never in these.
+
+    A root whose kind nobody recorded gets no `K`. The alternative — inventing one — files
+    the answer under a root kind the client would draw wrong, and an `E` alone still puts
+    the answer in the right bucket.
+    """
+    tags: list[list[str]] = []
+    if thread.root_kind > 0:
+        tags.append(["K", str(thread.root_kind)])
+    if thread.root_author:
+        tags.append(["E", thread.root, "", thread.root_author])
+        tags.append(["P", thread.root_author])
+    else:
+        # A root this store never read still gives the client its bucket; only the
+        # author hint is missing, and an invented one would be worse than none.
+        tags.append(["E", thread.root])
+    parent = thread.parent or thread.root
+    tags.append(["k", str(thread.parent_kind)])
+    if thread.parent_author:
+        tags.append(["e", parent, "", thread.parent_author])
+        tags.append(["p", thread.parent_author])
+    else:
+        tags.append(["e", parent])
+    return tags
+
+
 def _compact(obj: Any) -> str:
     return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
 
@@ -97,21 +129,7 @@ def build_channel_message(keys: sdk.Keys, invite: c.Invite, channel_id: str, tex
     tags = [["channel", channel_id], ["epoch", str(ch_epoch)],
             ["ms", str(secrets.randbelow(1000))]]
     if thread:
-        tags.append(["K", str(thread.root_kind)])
-        if thread.root_author:
-            tags.append(["E", thread.root, "", thread.root_author])
-            tags.append(["P", thread.root_author])
-        else:
-            # A root this store never read still gives the client its bucket; only the
-            # author hint is missing, and an invented one would be worse than none.
-            tags.append(["E", thread.root])
-        parent = thread.parent or thread.root
-        tags.append(["k", str(thread.parent_kind)])
-        if thread.parent_author:
-            tags.append(["e", parent, "", thread.parent_author])
-            tags.append(["p", thread.parent_author])
-        else:
-            tags.append(["e", parent])
+        tags.extend(thread_tags(thread))
     elif quote:
         tags.append(["q", quote[0], "", quote[1]])
     rumor = {"kind": KIND_COMMENT if thread else KIND_MESSAGE, "pubkey": me,

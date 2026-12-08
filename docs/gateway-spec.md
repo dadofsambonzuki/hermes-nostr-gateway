@@ -599,8 +599,8 @@ deny:     [npub1blocked…]      # refused before any rule, on every plane
 policies:
   # first: `any` below would otherwise match a stranger too
   - match: {group: unknown}                           -> {reach: drop, authority: none}
-  - match: {group: family, kinds: [1], mention: true} -> {reach: immediate, authority: instructions}
-  - match: {group: any,    kinds: [1], mention: true} -> {reach: digest(15m), authority: none}
+  - match: {group: family, kinds: [1, 1111], mention: true} -> {reach: immediate, authority: instructions}
+  - match: {group: any,    kinds: [1, 1111], mention: true} -> {reach: digest(15m), authority: none}
   - match: {group: family, kinds: [9], plane: marmot} -> {reach: immediate, authority: instructions}
   - match: {group: peer,   kinds: [1]}                -> {reach: digest(60m), authority: instructions}
 defaults: {reach: drop, authority: none}
@@ -616,7 +616,14 @@ Rules:
   Concord channel message are both inner kind 9 and need different addressing: every line
   in a Marmot group is addressed to the group, while a Concord room only reaches the agent
   on a mention (or in a solo room). A kind-9 rule without `plane:` widens both.
-- `mention: true` means a `p` tag naming the identity (and, for `nip01`, replies via `e`).
+- `mention: true` means a `p` tag naming the identity (and, for `nip01`, replies via `e`). On
+  `nip01` it covers both answerable kinds: a kind-1 note, and the kind-1111 NIP-22 comment a
+  public reply arrives as. A rule that names only kind 1 leaves every comment on `defaults`.
+- **A public mention is answered in public, in the thread that asked.** A note is answered with
+  a NIP-10 kind-1 reply, a comment with a kind-1111 comment carrying its root and its parent;
+  never as a DM. Reach decides whether a mention becomes a turn, and `control.trusted_npubs`
+  (unioned with the plane's own list) decides whether the answer may be published: a stranger's
+  mention, a bot peer's comment and a root the ngit bridge already owns publish nothing.
 - **Digest** batches over the configured interval: one message carrying a count, the top N items
   (author, time, snippet) and the `why` for each, plus the count of items dropped by quota. A
   digest with nothing in it is not sent — silence is the "nothing happened" signal.

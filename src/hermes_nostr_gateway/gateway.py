@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import nostr_sdk as sdk
 import yaml
 
-from . import addressing, sdkloop
+from . import addressing, public_reply, sdkloop
 from .advertise import (
     MANIFEST_KIND,
     PROFILE_KIND,
@@ -27,7 +27,7 @@ from .advertise import (
 )
 from .bots import BotRegistry, kind0_fetcher
 from .control import ControlConfig, as_hex
-from .crypto import SdkCrypto, normalize_pubkey
+from .crypto import SdkCrypto, normalize_pubkey, sign_event
 from .health import (
     DEFAULT_PENDING_STALE_MINUTES,
     default_planes,
@@ -74,7 +74,7 @@ from .planes.marmot import (
     MarmotWorker,
     resolve_account_id,
 )
-from .planes.nip01 import Nip01Plane, feed_rules
+from .planes.nip01 import MENTION_KINDS, Nip01Plane, feed_rules
 from .planes.nip17 import Nip17Plane
 from .policy import Policy
 from .pool import PoolWorker, RelayPool
@@ -1212,9 +1212,12 @@ class Gateway:
                 feed = self._new_worker(relay, kinds=(1,), authors=authors, purpose="feed")
                 self.workers.append(feed)
                 self._tasks.append(asyncio.create_task(self._guarded(feed)))
-            # Mentions of us by strangers: a small #p filter, separate from follows.
+            # Mentions of us by strangers: a small #p filter, separate from follows. Both
+            # answerable kinds ride one REQ: a kind-1 note, and the NIP-22 comment (1111)
+            # a reply in a public thread arrives as.
             if not restricted:
-                mentions = self._new_worker(relay, kinds=(1,), p_tag=self.me, purpose="mentions")
+                mentions = self._new_worker(relay, kinds=tuple(sorted(MENTION_KINDS)),
+                                            p_tag=self.me, purpose="mentions")
                 self.workers.append(mentions)
                 self._tasks.append(asyncio.create_task(self._guarded(mentions)))
         self._tasks.append(asyncio.create_task(self._retry_loop()))
@@ -1791,6 +1794,10 @@ class Gateway:
             group = self.marmot_resolver.parse(target)
             if group is not None:
                 return await self._send_marmot(group, text, reply_to, cid)
+        if public_reply.is_public_conversation(target):
+            # A public mention is answered in public: the conversation names the thread, and
+            # the row named by `reply_to` is the note or comment that asked.
+            return await self._send_public(target, text, reply_to, cid, reported)
         peer = self._hex(to)
         loop = asyncio.get_running_loop()
         try:
@@ -1919,6 +1926,108 @@ class Gateway:
             "relays": {"channel": {relay: outcome == "ok" for relay, outcome in results.items()}},
             "errors": {relay: outcome for relay, outcome in results.items()
                        if outcome != "ok"},
+        }
+        if route:
+            delivery["route"] = route
+        return delivery
+
+    async def _send_public(self, conversation: str, text: str, reply_to: str | None,
+                           cid: str | None, route: dict[str, str] | None = None
+                           ) -> dict[str, Any]:
+        """Publish an answer to a public mention, in the thread that asked.
+
+        Two shapes, one rule: a kind-1 note is answered with a NIP-10 reply, a NIP-22
+        comment with a kind-1111 comment carrying the thread's root and the message it
+        answers. Never a DM — the mention was public, and so is the answer.
+
+        The gate is the control pane's trusted list (global, unioned with the nip01 plane's
+        own), the same authority an issue label resolves: reach decides whether a mention
+        becomes a turn, and this decides whether the answer may be published. A stranger, a
+        bot peer, or a root the ngit bridge already owns publishes nothing.
+        """
+        thread_root = public_reply.root_of(conversation)
+        parent = self.store.rumor(str(reply_to or "")) or {}
+        if not parent:
+            # The parent is the only thing that knows which shape the answer takes: Hermes
+            # hands back the triggering id, and an id this store never saw cannot be
+            # answered without inventing the event it replies to.
+            return {"type": "delivery", "id": cid, "ok": False, "conversation": conversation,
+                    "error": f"no stored message to answer for {conversation!r}"}
+        author = str(parent.get("sender") or "")
+        if str(parent.get("plane") or "") != "nip01":
+            # Only a row this plane stored is answered by this plane: a channel comment's
+            # root is a wrap id, and publishing it as a public `E` would name nothing.
+            return {"type": "delivery", "id": cid, "ok": False, "conversation": conversation,
+                    "error": f"a {parent.get('plane')} message is not a public mention"}
+        if not self.control.is_trusted(author, "nip01"):
+            return {"type": "delivery", "id": cid, "ok": False, "conversation": conversation,
+                    "error": "not a trusted npub: a public mention is answered only for "
+                             "control.trusted_npubs (or the nip01 plane's own list)"}
+        if self.policy.bot_rules.enabled and self.bots.is_bot(author):
+            # Reach already keeps a bot out of an immediate turn; this is the same rule at
+            # the publish end, so no configuration can turn a bot's words into a loop.
+            # Read through the same switch the policy reads, so `bots.enabled: false` stays
+            # one decision rather than two.
+            return {"type": "delivery", "id": cid, "ok": False, "conversation": conversation,
+                    "error": "a bot peer's mention is not answered"}
+        shape = public_reply.reply_shape(parent)
+        if shape is None:
+            return {"type": "delivery", "id": cid, "ok": False, "conversation": conversation,
+                    "error": f"a kind-{parent.get('kind')} message is not answerable in public"}
+        kind, tags = shape
+        thread = public_reply.thread(parent)
+        assert thread is not None  # `reply_shape` just built it from the same row
+        if thread_root and thread_root != thread.root:
+            # The conversation names the thread the turn ran in; a row that belongs to a
+            # different one means the two disagree, and publishing would put the answer in
+            # a conversation the question never came from.
+            return {"type": "delivery", "id": cid, "ok": False, "conversation": conversation,
+                    "error": f"the answer belongs in {thread.root}, not {thread_root}"}
+        if kind == public_reply.COMMENT_KIND and self.nip01.bridge_owns(thread.root):
+            # The plane drops these before they are stored; this is the same rule at the
+            # publish end, so a verdict the bridge owns can never be answered twice.
+            return {"type": "delivery", "id": cid, "ok": False, "conversation": conversation,
+                    "error": "the ngit bridge owns this thread's root: it answers there"}
+
+        event = {"kind": kind, "content": text, "tags": tags,
+                 "created_at": int(time.time())}
+        try:
+            # Signing is a Rust call: keep it off the loop, like every other build here.
+            signed = await asyncio.to_thread(sign_event, event, self.crypto.keys)
+        except Exception as exc:  # noqa: BLE001 - report, do not kill the socket
+            return {"type": "delivery", "id": cid, "ok": False, "conversation": conversation,
+                    "error": f"cannot build a public reply: {exc}"[:300]}
+        results = await self.publisher.publish(signed, self.relays_publish)
+        ok = any(taken for taken, _ in results.values())
+        event_id = str(signed.get("id") or "")
+        if ok:
+            # The row is what a later answer — ours or another daemon's — resolves the
+            # thread from, so a comment answer stores its root, the invariant a stored
+            # kind-1111 row always keeps. No wrap exists for a public event: its own id is
+            # the one identity it has.
+            from .store import Inbound as _Inbound
+            self.store.add(_Inbound(
+                id=event_id, wrapper_id=event_id, sender=self.me,
+                kind=kind, created_at=int(signed.get("created_at") or time.time()),
+                content=text, conversation=conversation, reply_to=thread.root,
+                plane="nip01", reach="sent", authority="self", rule="outbound",
+                why="sent by us", route=route or None,
+                root_kind=thread.root_kind if kind == public_reply.COMMENT_KIND else None,
+                root_author=thread.root_author if kind == public_reply.COMMENT_KIND else "",
+            ))
+            # Queued through the writer, so flush before marking it delivered or our own
+            # reply sits in `pending` as if it never went out.
+            try:
+                await asyncio.wait_for(self.store.flush(), timeout=10.0)
+            except asyncio.TimeoutError:
+                log.warning("public reply: store flush timed out after a published send; "
+                            "the message is published but its row may land late")
+            self.store.mark_delivered([event_id])
+        delivery = {
+            "type": "delivery", "id": cid, "ok": ok, "conversation": conversation,
+            "message_id": event_id,
+            "relays": {relay: taken for relay, (taken, _) in results.items()},
+            "errors": {relay: error for relay, (taken, error) in results.items() if not taken},
         }
         if route:
             delivery["route"] = route

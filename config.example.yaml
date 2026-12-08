@@ -240,7 +240,10 @@ policies:
     reach: immediate
     authority: instructions
   - name: operator-mentions
-    match: {group: operator, kinds: [1], mention: true}
+    # A note naming the identity, and the NIP-22 comment (kind 1111) that answers one in a
+    # public thread. A comment is answered in kind too, so a rule that names only kind 1
+    # leaves every comment on `defaults` -- a public reply path nothing can reach.
+    match: {group: operator, kinds: [1, 1111], mention: true}
     reach: immediate
     authority: instructions
   - name: peer-dms
@@ -266,7 +269,7 @@ policies:
   # `strangers` above has already refused everyone else: this rule can digest a colleague,
   # never a stranger.
   - name: members-mentions
-    match: {group: any, kinds: [1], mention: true}
+    match: {group: any, kinds: [1, 1111], mention: true}
     reach: digest(15m)
     authority: none
 
@@ -446,7 +449,8 @@ defaults:
 #   nip17: npub1...                          # a DM peer that answers confirmations
 #   marmot: <group id>                       # a White Noise group
 #   trusted_npubs:                           # trusted in every plane
-#     - npub1...
+#     - npub1...                             # a public mention from one is answered in
+#                                            # public; anyone else's publishes nothing
 #   planes:
 #     concord:
 #       trusted_npubs:                       # trusted here as well, not instead

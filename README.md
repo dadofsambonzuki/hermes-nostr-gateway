@@ -46,7 +46,7 @@ fields.
 |---|---|
 | `nip17` | DMs: 1059 giftwrap → 13 seal → 14 rumor, with reactions and NIP-92 media |
 | `nip04` | legacy DMs (kind 4) |
-| `nip01` | kind-1 mentions, and the authors and keywords in `feeds` |
+| `nip01` | kind-1 mentions and NIP-22 (1111) comments on our threads, answered in public; the authors and keywords in `feeds` |
 | `concord` | serverless end-to-end encrypted communities: invites, channels, reactions |
 | `marmot` | MLS groups, proxied to `wn-agent`'s control socket |
 
