@@ -6189,3 +6189,87 @@ def test_audit_trusts_a_merged_row_when_the_relay_has_aged_the_status_out(harnes
     report = ngit.audit(harness.store, lambda since: ngit.PrFeed(prs=[pr]), ADDRESS)
 
     assert report.entries == []
+
+
+# -- a label can vouch for an author -------------------------------------------
+#
+# The issue gate has always trusted a `ready` label's author over the issue's own; the
+# PR gate gains the same shape in its own vocabulary: a `review-required` label from a
+# key the gate itself trusts authorises the review an `hng ngit answer --yes` would.
+
+
+def test_a_review_required_label_from_a_trusted_key_queues_the_review(harness):
+    """A stranger's PR carrying a trusted key's `review-required` label: queued, not asked."""
+    pr = make_pr("lc1", author=STRANGER_HEX, commit="a" * 40, branch="pr/widget")
+    harness.prs_data = ([pr], ())
+    harness.carried[pr.id] = (ngit_labels.Label(
+        value="review-required", event_id="c" * 64, author=TRUSTED_HEX),)
+
+    report = harness.sync()
+
+    task = review_tasks(harness)[0]
+    assert task["status"] == "ready"
+    assert task["idempotency_key"] == f"ngit:pr:{pr.id}"
+    assert report.prs["held"] == 0 and report.errors == []
+    text = harness.messages[0][1]
+    assert "review authorised by the review-required label" in text
+    assert npub(TRUSTED_HEX) in text
+    # The hold's machinery never ran: no blocked card, no question.
+    assert "Unrecognised author" not in text
+
+
+def test_a_review_required_label_from_a_stranger_does_not_queue(harness):
+    """The label's own author is judged: a stranger vouching for a stranger vouches nothing."""
+    pr = make_pr("lc2", author=STRANGER_HEX, commit="a" * 40, branch="pr/widget")
+    harness.prs_data = ([pr], ())
+    harness.carried[pr.id] = (ngit_labels.Label(
+        value="review-required", event_id="d" * 64, author=STRANGER_HEX),)
+
+    report = harness.sync()
+
+    task = review_tasks(harness)[0]
+    assert task["status"] == "blocked"
+    assert report.prs["held"] == 1
+    assert "Unrecognised author" in harness.messages[0][1]
+
+
+def test_a_held_card_is_released_when_the_label_arrives(harness):
+    """The label-route twin of `hng ngit answer --yes`: the release names the vouching key."""
+    pr = make_pr("lc3", author=STRANGER_HEX, commit="a" * 40, branch="pr/widget")
+    harness.prs_data = ([pr], ())
+    harness.sync()
+    task_id = review_tasks(harness)[0]["id"]
+    assert harness.task(task_id)["status"] == "blocked"
+
+    # The question was asked and answered on the relay, not at a terminal.
+    harness.store.ngit_link_state(ADDRESS, ngit_fold.KIND_PR, pr.id, "signalled")
+    harness.prs_data = ngit_fold.PrFeed()
+    harness.carried[pr.id] = (ngit_labels.Label(
+        value="review-required", event_id="e" * 64, author=TRUSTED_HEX),)
+
+    report = harness.sync()
+
+    assert harness.task(task_id)["status"] == "ready"
+    assert report.prs["label_released"] == 1 and report.errors == []
+    body = harness.comments(task_id)[-1]["body"]
+    assert "review-required" in body and npub(TRUSTED_HEX) in body
+    # The question was answered, not asked again: no second channel message.
+    assert len(harness.messages) == 1
+
+
+def test_the_regate_does_not_re_hold_a_label_authorised_card(harness):
+    """`_regate_ready_prs` re-holds cards a deployment queued without a gate, not vouched ones."""
+    pr = make_pr("lc4", author=STRANGER_HEX, commit="a" * 40, branch="pr/widget")
+    harness.prs_data = ([pr], ())
+    harness.carried[pr.id] = (ngit_labels.Label(
+        value="review-required", event_id="f" * 64, author=TRUSTED_HEX),)
+    harness.sync()
+    task_id = review_tasks(harness)[0]["id"]
+    assert harness.task(task_id)["status"] == "ready"
+    harness.store.ngit_link_state(ADDRESS, ngit_fold.KIND_PR, pr.id, "signalled")
+    harness.prs_data = ngit_fold.PrFeed()
+
+    report = harness.sync()
+
+    assert harness.task(task_id)["status"] == "ready"
+    assert report.prs["held"] == 0

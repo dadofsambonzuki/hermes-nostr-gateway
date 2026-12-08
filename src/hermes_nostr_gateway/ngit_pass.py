@@ -95,6 +95,7 @@ from .ngit_labels import (
     APPROVED,
     CHANGES_REQUESTED,
     QUEUE_LABELS,
+    REVIEW_REQUIRED,
     VERDICT_LABELS,
     Labeler,
     Verdict,
@@ -1031,6 +1032,40 @@ class Sync:
             return False
         return who in self.maintainers or self.control.is_trusted(author, TRUSTED_PLANE)
 
+    def _review_authorised(self, pr_id: str, report: Report) -> str:
+        """The trusted key whose `review-required` label vouches for this PR, or "".
+
+        The PR-side twin of the issue gate's `ready` label: a maintainer who cannot answer
+        a held card at a terminal vouches on the relay instead, with a key the author gate
+        itself already admits -- the repository's maintainers, and the control pane's
+        trusted set. `ngit pr label <id> review-required` is the write side, and it lands
+        in the `#t` namespace the PR read folds, so no second reader exists.
+
+        Presence is the authorisation. A label is append-only and a vouch is not a verdict:
+        withdrawing one is `hng ngit answer --no` or closing the PR, never a newer label.
+        The read follows the `_ready` rule -- a relay that could not be read is a refusal
+        with an error line, because queueing a review on a read that did not happen is the
+        one failure this gate cannot recover from.
+        """
+        if self.state is None:
+            report.errors.append(
+                "review-required label: no relays to read labels from (ngit.relays or"
+                " relays.read)")
+            return ""
+        try:
+            read = self.state([pr_id])
+        except Exception as exc:  # noqa: BLE001 - a read failure is a report line
+            report.errors.append(f"PR {pr_id[:12]}: labels unreadable ({exc})"[:200])
+            return ""
+        for error in read.errors:
+            report.errors.append(f"PR {pr_id[:12]}: {error}")
+        for label in (read.prs.get(pr_id) or PrRead()).labels:
+            if label.value != REVIEW_REQUIRED:
+                continue
+            if self._pr_author_trusted(label.author):
+                return as_hex(label.author) or ""
+        return ""
+
     def _read_prs(self, report: Report, *, since: int | None, dry_run: bool) -> None:
         """Decide what the channel should hear about, and queue it.
 
@@ -1097,6 +1132,7 @@ class Sync:
         budget = max(1, int(self.config.max_prs or 1))
         if not dry_run:
             self._regate_ready_prs(report)
+            self._release_labelled_holds(report)
             self._requeue_stranded(report)
         report.prs["seen"] += len(feed.prs) + len(repeats)
         #: Events this poll dealt with (reported, queued, or deliberately passed over), and
@@ -1131,19 +1167,28 @@ class Sync:
                 report.prs["would_post"] += 1
                 continue
             trusted = self._pr_author_trusted(pr.author)
+            # A vouch by label is the authorisation an answer at a terminal would give,
+            # read off the relay: the label's own author is judged, never the PR's.
+            vouched = ""
+            if not trusted and merge is None and stopped is None:
+                vouched = self._review_authorised(pr.id, report)
+            authorised = trusted or bool(vouched)
             # The task first, the message second: the message names it. A board that cannot
             # be written must not cost the channel its notice, so the failure comes back as
             # a line in the notice and is retried -- without a second message -- later.
             task_id, problem = ("", "")
             if merge is None and stopped is None and self.config.reviews:
                 task_id, problem = self._review_task(pr, report, dry_run=dry_run,
-                                                     trusted=trusted)
+                                                     trusted=authorised)
             if merge is not None:
                 text = merged_message(pr, merge)
             elif stopped is not None:
                 text = closed_message(pr, stopped)
-            elif trusted:
+            elif authorised:
                 text = ready_message(pr, review_task=task_id, problem=problem)
+                if vouched:
+                    text += (f"\nreview authorised by the review-required label from"
+                             f" {npub_of(vouched)}")
             else:
                 report.prs["held"] += 1
                 text = pr_question_message(pr, task_id, self.target, self.config.assignee)
@@ -1464,6 +1509,11 @@ class Sync:
             author = str(note.get("author") or "")
             if not pr_id or not author or self._pr_author_trusted(author):
                 continue
+            # A label that vouched for the PR is as good as the author's own key: the
+            # migration below exists for cards queued without any gate at all, not for
+            # ones a trusted key has since vouched for on the relay.
+            if self._review_authorised(pr_id, report):
+                continue
             task_id = self._review_anchor(link)
             task = self.board.task(task_id) if task_id else None
             if task is None or str(task.get("status") or "") != "ready":
@@ -1493,6 +1543,53 @@ class Sync:
             report.prs["held"] += 1
             log.info("ngit: held existing review task %s for PR %s (author not trusted)",
                      task_id, pr_id[:8])
+
+    def _release_labelled_holds(self, report: Report) -> None:
+        """Free a held review card whose PR a trusted key has vouched for by label.
+
+        The mirror of `_regate_ready_prs`: that pass re-holds cards a deployment queued
+        without a gate, this one frees cards the gate held once the authorisation arrives
+        as a `review-required` label instead of an `hng ngit answer`. The release is the
+        answer command's own write -- `board.release`, with the vouching key named -- so
+        the card's audit line says the same thing whichever route authorised it, and the
+        link keeps the `signalled` state it already carries: the question was answered,
+        not unasked. The bridge's own label walk then publishes `review-required` as the
+        queue's statement, which is the public artefact a relay reader sees.
+        """
+        if not self.config.reviews:
+            return
+        for link in self.store.ngit_links(self.target.key, KIND_PR):
+            if str(link.get("state") or "") != "signalled":
+                continue
+            note = _detail(link)
+            author = str(note.get("author") or "")
+            pr_id = str(link.get("source_id") or "")
+            if not pr_id or not author or self._pr_author_trusted(author):
+                continue
+            task_id = self._review_anchor(link)
+            task = self.board.task(task_id) if task_id else None
+            if task is None or str(task.get("status") or "") != "blocked":
+                continue
+            who = self._review_authorised(pr_id, report)
+            if not who:
+                continue
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            try:
+                if not self.board.release(
+                        task_id, author="ngit",
+                        comment=f"Authorised by {npub_of(who)} at {stamp}: review-required"
+                                f" label on the PR -> ready"):
+                    report.prs["review_errors"] += 1
+                    report.errors.append(
+                        f"release of {task_id}: the card changed state; not released"[:200])
+                    continue
+            except (BoardError, sqlite3.Error) as exc:
+                report.prs["review_errors"] += 1
+                report.errors.append(f"release of {task_id}: {exc}"[:200])
+                continue
+            report.prs["label_released"] = report.prs.get("label_released", 0) + 1
+            log.info("ngit: review task %s released by the review-required label of %s",
+                     task_id, npub_of(who))
 
 
     def _note_folds(self, repeats: Sequence[Revision], carried: Sequence[PullRequest],
@@ -1838,7 +1935,8 @@ class Sync:
             return
         if not self.config.reviews or not _detail(link).get("task_error"):
             return
-        trusted = self._pr_author_trusted(pr.author)
+        trusted = (self._pr_author_trusted(pr.author)
+                   or bool(self._review_authorised(pr.id, report)))
         task_id, problem = self._review_task(pr, report, dry_run=dry_run, trusted=trusted)
         if dry_run:
             return
