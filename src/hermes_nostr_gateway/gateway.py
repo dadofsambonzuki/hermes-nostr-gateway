@@ -885,7 +885,7 @@ class Gateway:
         watcher = NgitWatcher(plan, runner=SubprocessPass(
             config_path=self.config_path, socket_path=self.socket_path))
         self.ngit_watch = watcher
-        log.info("ngit watch: %d channel(s), debounce %.0fs, relays %s",
+        log.info("ngit watch: %d target(s), debounce %.0fs, relays %s",
                  len(plan.targets), plan.debounce_s, ", ".join(plan.relays))
         try:
             await watcher.run(self._attach_ngit_watch)

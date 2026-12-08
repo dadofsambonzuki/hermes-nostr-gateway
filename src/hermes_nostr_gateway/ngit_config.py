@@ -38,6 +38,77 @@ DEFAULT_SWEEP_HOURS = 24
 #: "within a minute" holds. See docs/ngit-bridge.md, "Waking the pass".
 DEFAULT_WATCH_DEBOUNCE_S = 30.0
 
+#: What a repository watched without a channel is called by a wake and a scheduled pass:
+#: `repo:<name>`. A Concord channel is named by its id and a repository entry is not a
+#: conversation, so the token is the one string both the watcher and `hng ngit sync` take.
+REPO_TOKEN_PREFIX = "repo:"
+
+
+@dataclass(frozen=True)
+class RepositoryEntry:
+    """A checkout the bridge watches without a channel: a deps repo, and the like.
+
+    `concord.projects` maps a channel to a checkout because a notice has somewhere to go.
+    A repository this bot only writes to -- the dependency bot's checkouts, filed on a board
+    and never announced in a channel -- has no conversation, so it is configured directly:
+    a name (the token a wake and a pass use), the checkout, and the board its cards queue on.
+    """
+
+    name: str
+    path: Path
+    board: str
+    #: Per-entry overrides of the global `issues`/`prs`/`reviews` switches; `None` inherits.
+    #: The deps bot's repositories need `reviews: false`: their review card is the pipeline's
+    #: (`deps:pr:<id>`), and a second card for the same PR root breaks the queue's one card
+    #: per root. `issues: false` keeps the checkout's own issues out of the queue.
+    issues: bool | None = None
+    prs: bool | None = None
+    reviews: bool | None = None
+
+    @property
+    def token(self) -> str:
+        """What a wake and the scheduler call this target: `repo:<name>`."""
+        return f"{REPO_TOKEN_PREFIX}{self.name}"
+
+
+def repositories_from(raw: Any) -> tuple[RepositoryEntry, ...]:
+    """The `ngit.repositories` list: extra checkouts watched without a channel.
+
+    A misspelled or incomplete entry is reported rather than half-used: a repository whose
+    cards have nowhere to queue would link PRs and mention nobody.
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        log.warning("ngit.repositories: expected a list, got %r", type(raw).__name__)
+        return ()
+    out: list[RepositoryEntry] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            log.warning("ngit.repositories: ignoring an entry that is not a mapping")
+            continue
+        text = str(entry.get("path") or "").strip()
+        path = Path(text).expanduser()
+        name = str(entry.get("name") or "").strip() or path.name
+        board = str(entry.get("board") or "").strip()
+        if not text:
+            log.warning("ngit.repositories: ignoring an entry with no path")
+            continue
+        if not board:
+            log.warning("ngit.repositories: %s names no board; its cards have nowhere to "
+                        "queue, so it is not watched", name)
+            continue
+        if name in seen:
+            log.warning("ngit.repositories: %s is named twice; keeping the first", name)
+            continue
+        seen.add(name)
+        flags = {key: (None if entry.get(key) is None else bool(entry.get(key)))
+                 for key in ("issues", "prs", "reviews")}
+        out.append(RepositoryEntry(name=name, path=path, board=board, **flags))
+    return tuple(out)
+
+
 
 @dataclass(frozen=True)
 class Target:
@@ -52,6 +123,12 @@ class Target:
     #: The branch a PR targets: the checkout's own. A kind-1618 event names its source
     #: branch and no target, so this is what a review task says the diff is against.
     default_branch: str = ""
+    #: Per-target overrides of the global `issues`/`prs`/`reviews` switches (`None` inherits),
+    #: set from an `ngit.repositories` entry. A deps repo needs `reviews: false` so its
+    #: pipeline's review card is not doubled by the bridge.
+    issues: bool | None = None
+    prs: bool | None = None
+    reviews: bool | None = None
 
     @property
     def key(self) -> str:
@@ -142,6 +219,11 @@ class BridgeConfig:
     #: `assignee`: the work a verdict asks for belongs to whoever a new issue would go to
     #: unless an operator says otherwise.
     review_fix_assignee: str = ""
+    #: Checkouts watched without a channel (`ngit.repositories`): the deps bot's repositories.
+    #: A channel mapping needs a conversation because a notice is posted there; these are
+    #: linked and carded on their board only, which is what makes their PR comments, verdicts
+    #: and merge status visible to the pass at all.
+    repositories: tuple[RepositoryEntry, ...] = ()
 
     @classmethod
     def from_config(cls, raw: Any) -> "BridgeConfig":
@@ -216,6 +298,7 @@ class BridgeConfig:
             reply_secret_file=str(block.get("reply_secret_file") or "").strip(),
             owns=keys("owns"),
             review_fix_assignee=str(block.get("review_fix_assignee") or "").strip(),
+            repositories=repositories_from(block.get("repositories")),
         )
 
 

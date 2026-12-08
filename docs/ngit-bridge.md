@@ -53,6 +53,12 @@ ngit:
   watch: true              # the daemon wakes a pass on a mapped repo's event (see below);
                            # default on once `assignee` is set, `false` is the timer alone
   watch_debounce_s: 30     # coalesce a channel's events this long before the pass
+  # repositories:          # checkouts watched without a channel (the deps bot's): their PRs
+  #   - name: attestr      # are linked, their comments read, their cards filed on `board`.
+  #     path: ~/Projects/attestr   # Nothing is announced -- there is no conversation -- so
+  #     board: gateway     # the card is the record. `name` is the wake/scheduler token.
+  #     reviews: false     # their review card is the deps pipeline's: no second one
+  #     issues: false      # and the checkout's own issues are not this queue's work
 ```
 
 Trusted authors are the control pane's (`control.trusted_npubs` unioned with
@@ -71,6 +77,19 @@ from the PR's own author.
 
 The repository address is read from the checkout itself (`ngit repo --json`, the kind-30617
 coordinate). Nothing about a particular box is compiled in.
+
+### Repositories with no channel
+
+A repository this bot writes to but never announces — the dependency bot's checkouts, filed on
+a board and posted nowhere — is configured under `ngit.repositories` instead of
+`concord.projects`: a `name`, the checkout's `path`, and the `board` its cards queue on. It is
+the same pass, with `Target.conversation` empty: PRs are linked, review cards filed, verdicts
+applied, merges closed and a comment that names a role becomes a reply task — but no notice is
+queued (there is nowhere to deliver one), so the link is written `signalled` rather than
+`pending` and the card is the whole record. `hng ngit sync --repository <name>` runs one, and
+the daemon's watcher names the entry `repo:<name>` when an event arrives for it. Without this,
+a comment on such a repository's PR is published and read by nobody: the mention subscription
+is kind-1, and the bridge's comment pass only reads roots it has linked.
 
 ## Running it
 

@@ -618,7 +618,7 @@ def cmd_status(args) -> int:
         watch = frame.get("ngit_watch") or {}
         if watch.get("enabled"):
             due = [c for c in watch.get("channels") or [] if c.get("due_in_s") is not None]
-            print(f"ngit:     watching {len(watch.get('targets') or [])} channel repo(s) on "
+            print(f"ngit:     watching {len(watch.get('targets') or [])} repo target(s) on "
                   f"{len(watch.get('relays') or [])} relay(s); "
                   f"{watch.get('passes', 0)} pass(es) woken"
                   # A comment carries no repository address: it is matched by its root, so
@@ -1477,8 +1477,12 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
         raise _PassRefused("set ngit.assignee (the profile a ready task is dispatched to) "
                            "or pass --assignee")
     try:
-        target = bridge.resolve_target(cfg, channel=args.channel, repo=args.repo,
-                                       board=args.board)
+        repository_name = str(getattr(args, "repository", "") or "").strip()
+        if repository_name:
+            target = bridge.resolve_repository(cfg, name=repository_name)
+        else:
+            target = bridge.resolve_target(cfg, channel=args.channel, repo=args.repo,
+                                           board=args.board)
     except bridge.NgitError as exc:
         raise _PassRefused(str(exc)) from exc
     home = hermes_home()
@@ -1678,25 +1682,34 @@ def cmd_ngit_audit(cfg: dict[str, Any], args) -> int:
     `--all` audits every channel `concord.projects` maps, one report per channel.
     """
     from . import ngit as bridge
+    from . import ngit_config
     from .projects import ProjectMap
 
+    entries: list[tuple[str, dict[str, Any]]] = []
     if args.all:
         channels = [project.channel
                     for project in ProjectMap.from_config(cfg.get("concord")).all()
                     if project.ok and project.board]
-        if not channels:
-            print("ngit: no concord.projects entry maps a channel to a checkout",
-                  file=sys.stderr)
+        repositories = [item.name for item in
+                        ngit_config.BridgeConfig.from_config(cfg.get("ngit")).repositories]
+        if not channels and not repositories:
+            print("ngit: no concord.projects entry maps a channel to a checkout, and no"
+                  " ngit.repositories entry names one", file=sys.stderr)
             return 2
+        entries = [(channel, {"channel": channel}) for channel in channels]
+        entries += [(f"repo:{name}", {"repository": name}) for name in repositories]
+    elif args.repository:
+        entries = [(f"repo:{args.repository}", {"repository": args.repository})]
     elif args.channel:
-        channels = [args.channel]
+        entries = [(args.channel, {"channel": args.channel})]
     else:
-        print("ngit: --channel is required (or --all)", file=sys.stderr)
+        print("ngit: --channel, --repository or --all is required", file=sys.stderr)
         return 2
     code = 0
     reports: list[bridge.AuditReport] = []
-    for channel in channels:
-        run_args = argparse.Namespace(**{**vars(args), "channel": channel})
+    for label, ref in entries:
+        run_args = argparse.Namespace(**{**vars(args), "channel": None, "repository": None,
+                                         **ref})
         try:
             board, sync, note = _ngit_pass(cfg, run_args)
         except _PassRefused as exc:
@@ -1704,19 +1717,19 @@ def cmd_ngit_audit(cfg: dict[str, Any], args) -> int:
             code = max(code, exc.code)
             continue
         except bridge.NgitError as exc:
-            print(f"ngit: {channel}: {exc}", file=sys.stderr)
+            print(f"ngit: {label}: {exc}", file=sys.stderr)
             code = max(code, 2)
             continue
         try:
             if sync.prs is None:
-                print(f"ngit: {channel}: "
+                print(f"ngit: {label}: "
                       + (note or "no PR source configured, so there is nothing to audit"),
                       file=sys.stderr)
                 code = max(code, 2)
                 continue
             report = sync.audit(since=args.since)
         except bridge.NgitError as exc:
-            print(f"ngit: {channel}: {exc}", file=sys.stderr)
+            print(f"ngit: {label}: {exc}", file=sys.stderr)
             code = max(code, 2)
             continue
         finally:
@@ -2670,8 +2683,11 @@ def main(argv: list[str] | None = None) -> int:
     ngit_sub = p_ngit.add_subparsers(dest="ngit_cmd", required=True)
 
     p_ngit_sync = ngit_sub.add_parser("sync", help="one pass: issues in, PR news out")
-    p_ngit_sync.add_argument("--channel", required=True,
+    p_ngit_sync.add_argument("--channel", default=None,
                              help="the channel's conversation, concord:<community>:<channel>")
+    p_ngit_sync.add_argument("--repository", default=None,
+                             help="an `ngit.repositories` entry, for a checkout watched"
+                                  " without a channel (alternatives: --channel)")
     p_ngit_sync.add_argument("--repo", default=None,
                              help="checkout override (default: the mapping's path)")
     p_ngit_sync.add_argument("--board", default=None,
@@ -2691,8 +2707,10 @@ def main(argv: list[str] | None = None) -> int:
     p_ngit_reconcile = ngit_sub.add_parser(
         "reconcile",
         help="apply a verdict the pass's cursor has gone past to the card parked on it")
-    p_ngit_reconcile.add_argument("--channel", required=True,
+    p_ngit_reconcile.add_argument("--channel", default=None,
                                   help="the channel's conversation, concord:<community>:<channel>")
+    p_ngit_reconcile.add_argument("--repository", default=None,
+                                  help="an `ngit.repositories` entry instead of a channel")
     p_ngit_reconcile.add_argument("--repo", default=None,
                                   help="checkout override (default: the mapping's path)")
     p_ngit_reconcile.add_argument("--board", default=None,
@@ -2710,8 +2728,12 @@ def main(argv: list[str] | None = None) -> int:
         "audit", help="every open PR root on a channel's relays, linked or unlinked")
     p_ngit_audit.add_argument("--channel", default=None,
                               help="the channel's conversation, concord:<community>:<channel>")
+    p_ngit_audit.add_argument("--repository", default=None,
+                              help="an `ngit.repositories` entry, for a checkout watched"
+                                   " without a channel")
     p_ngit_audit.add_argument("--all", action="store_true",
-                              help="audit every channel `concord.projects` maps")
+                              help="audit every channel `concord.projects` maps, and every"
+                                   " `ngit.repositories` entry")
     p_ngit_audit.add_argument("--repo", default=None,
                               help="checkout override (default: the mapping's path)")
     p_ngit_audit.add_argument("--board", default=None,
