@@ -1494,7 +1494,9 @@ class Sync:
 
         * an applied status (1631) is a maintainer's;
         * a closed status (1632) is a maintainer's or the PR author's;
-        * a revision (1619) is the PR author's alone.
+        * a revision (1619) is the PR author's, or any maintainer's when
+          `ngit.maintainer_revisions` is on (the default): the root names who
+          opened the proposal, not who may keep it honest.
 
         Refused events are returned as timestamps so the cursor may move past them: they
         are dealt with (as refusals), not unseen. A note names each refusal once.
@@ -1544,7 +1546,9 @@ class Sync:
         for revision in feed.revisions:
             author = as_hex(revision.author)
             owner = author_of(revision.pr_id)
-            if author and owner and author == owner:
+            allowed = (author and owner and author == owner) or (
+                bool(self.config.maintainer_revisions) and author in self.maintainers)
+            if allowed:
                 revisions.append(revision)
             else:
                 refuse("revision", revision.pr_id, revision.author, revision.created_at)

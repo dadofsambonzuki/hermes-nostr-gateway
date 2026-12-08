@@ -155,6 +155,13 @@ class BridgeConfig:
     #: entry is unioned with the repository announcement's own maintainers, which is where
     #: the bridge normally gets them.
     maintainers: tuple[str, ...] = ()
+    #: Whether a kind-1619 revision from any confirmed maintainer re-opens the review, or
+    #: only the PR root author's does. The default accepts a maintainer's: a proposal's
+    #: root names who opened it, not who may keep it honest, and on a fork a migration or
+    #: a co-maintainer's rebase is exactly the act the queue exists to re-review. False
+    #: restores the strict root-author-only rule, which is the harder line a deployment
+    #: whose maintainers' keys are less carefully held may prefer.
+    maintainer_revisions: bool = True
     #: Keys whose kind-1111 comment can state a verdict, *in addition* to the repository's
     #: maintainers. `cli.review_allowlist` inherits the allowlist from whoever owns the
     #: repository and adds this list, so it names the reviewers who are not maintainers;
@@ -286,6 +293,7 @@ class BridgeConfig:
             max_new=max(1, int(block.get("max_new", 20) or 1)),
             max_prs=max(1, int(block.get("max_prs", 10) or 1)),
             maintainers=keys("maintainers"),
+            maintainer_revisions=bool(block.get("maintainer_revisions", True)),
             reviewers=keys("reviewers"),
             review_secret_file=str(block.get("review_secret_file") or "").strip(),
             verdicts=bool(block.get("verdicts", True)),

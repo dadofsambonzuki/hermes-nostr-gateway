@@ -367,7 +367,9 @@ class Harness:
         The fixtures are about the *consequence* of an event, not its signature; a test
         about a forged author sets one explicitly. Blank would otherwise mean "from
         nobody", which the production rule rightly refuses. A revision/close defaults to
-        the PR's own author, because that is the only key allowed to move or withdraw it.
+        the PR's own author: the root's key is always allowed to move or withdraw it,
+        and with `maintainer_revisions` on (the default) a maintainer's revision counts
+        as well -- a test about that rule sets the author itself.
         """
         if isinstance(item, ngit_fold.Merge) and not item.author:
             return replace(item, author=TRUSTED_HEX)
@@ -3212,6 +3214,50 @@ def test_a_revision_naming_the_same_tip_again_changes_nothing(harness):
     assert report.prs["revisions"] == 0 and report.prs["reopened"] == 0
     assert harness.task(task_id)["status"] == "ready"
     assert len(harness.comments(task_id)) == comments
+
+
+def test_a_co_maintainers_revision_reopens_the_review_by_default(home, store):
+    """`ngit.maintainer_revisions` (on by default): the root names who opened the PR,
+    not who may keep it honest, and a co-maintainer's rebase is what the queue re-reviews."""
+    pr = make_pr("ra1", commit="a" * 40)
+    made = Harness(home, store, prs=([pr], []))
+    made.config = bridge_config(maintainers=(TRUSTED_HEX, OTHER_HEX))
+    try:
+        made.sync()
+        task_id = review_tasks(made)[0]["id"]
+        set_review_status(made, task_id, "review")
+        made.prs_data = ngit_fold.PrFeed(revisions=[
+            replace(revision_of(pr, "b" * 40, created_at=2000), author=OTHER_HEX)])
+
+        report = made.sync()
+
+        assert report.prs["revisions"] == 1 and report.prs["ignored"] == 0
+        assert made.task(task_id)["status"] == "ready"
+        assert "b" * 40 in made.comments(task_id)[-1]["body"]
+    finally:
+        made.close()
+
+
+def test_the_strict_rule_refuses_a_co_maintainers_revision(home, store):
+    """`maintainer_revisions=false` restores the root-author-only line the default widens."""
+    pr = make_pr("ra2", commit="a" * 40)
+    made = Harness(home, store, prs=([pr], []))
+    made.config = bridge_config(maintainers=(TRUSTED_HEX, OTHER_HEX),
+                                maintainer_revisions=False)
+    try:
+        made.sync()
+        task_id = review_tasks(made)[0]["id"]
+        set_review_status(made, task_id, "review")
+        made.prs_data = ngit_fold.PrFeed(revisions=[
+            replace(revision_of(pr, "b" * 40, created_at=2000), author=OTHER_HEX)])
+
+        report = made.sync()
+
+        assert report.prs["revisions"] == 0 and report.prs["ignored"] == 1
+        assert made.task(task_id)["status"] == "review"
+        assert any("not allowed to publish it" in note for note in report.notes)
+    finally:
+        made.close()
 
 
 def test_a_second_1618_that_names_its_root_is_read_as_a_revision():
