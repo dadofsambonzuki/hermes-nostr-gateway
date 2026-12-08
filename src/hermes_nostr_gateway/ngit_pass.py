@@ -164,6 +164,16 @@ StatusSource = Callable[[Sequence[str]], PrFeed]
 #: repeated `key` with the message it already published instead of posting it twice.
 Notifier = Callable[[str, str, str], None]
 
+#: The link states the author gate itself puts a PR's card in: `asked` once the question has
+#: been delivered, `held` while it is still queued. A blocked card in one of these is the
+#: gate's question by construction, which is what makes a label release safe.
+#:
+#: `signalled` is deliberately not one of them. It is where a release leaves the row, and it
+#: is also the state of a review card a worker blocked with a question of its own: nothing
+#: on the row says which, and a card blocked on a person's question is never answered by a
+#: label -- the rule the verdict path follows too.
+GATE_HOLD_STATES = ("asked", "held")
+
 
 class AppliedSource(Protocol):
     """What the sync asks the checkout: is this proposal's content already on the base?
@@ -225,6 +235,11 @@ class Sync:
         self.anchor = anchor or Anchor()
         self.labels = labels
         self.state = state
+        #: This pass's answer to "who vouched for this PR with a `review-required` label?".
+        #: A label read costs a comment REQ and a label REQ per relay, and the gate asks
+        #: about the same PR from three places in one pass, so the answer is kept for the
+        #: pass that asked: a label published mid-pass is the next pass's to see.
+        self._vouched: dict[str, str] = {}
         # The checkout is asked only when the record is silent about a PR, and only about a
         # PR the bridge links: `applied.py` has the reason the record can be silent (an
         # `ngit pr apply` merge publishes no status of its own) and what it compares instead.
@@ -1043,27 +1058,55 @@ class Sync:
 
         Presence is the authorisation. A label is append-only and a vouch is not a verdict:
         withdrawing one is `hng ngit answer --no` or closing the PR, never a newer label.
-        The read follows the `_ready` rule -- a relay that could not be read is a refusal
+        """
+        return self._vouches([pr_id], report).get(pr_id, "")
+
+    def _vouches(self, pr_ids: Sequence[str], report: Report) -> dict[str, str]:
+        """Who vouched for each PR, in one relay read for the whole pass.
+
+        A vouch is a label the PR carries, so reading it is the same read the label walk
+        makes: one comment REQ and one label REQ per relay. Asking per PR -- as the first
+        cut of this gate did -- spent that read again for every untrusted PR the pass
+        looked at, three times over (`_regate_ready_prs`, `_release_labelled_holds`, the
+        poll's own loop). The pass's cache is what makes it one read, and a call with no
+        ids costs nothing.
+
+        The read follows the `_ready` rule: a relay that could not be read is a refusal
         with an error line, because queueing a review on a read that did not happen is the
         one failure this gate cannot recover from.
         """
-        if self.state is None:
-            report.errors.append(
-                "review-required label: no relays to read labels from (ngit.relays or"
-                " relays.read)")
-            return ""
-        try:
-            read = self.state([pr_id])
-        except Exception as exc:  # noqa: BLE001 - a read failure is a report line
-            report.errors.append(f"PR {pr_id[:12]}: labels unreadable ({exc})"[:200])
-            return ""
-        for error in read.errors:
-            report.errors.append(f"PR {pr_id[:12]}: {error}")
-        for label in (read.prs.get(pr_id) or PrRead()).labels:
+        todo = [pr_id for pr_id in dict.fromkeys(str(pr_id or "") for pr_id in pr_ids)
+                if pr_id and pr_id not in self._vouched]
+        if todo:
+            if self.state is None:
+                report.errors.append(
+                    "review-required label: no relays to read labels from (ngit.relays or"
+                    " relays.read)")
+                self._vouched.update({pr_id: "" for pr_id in todo})
+            else:
+                reads = self._read_labels(todo, report)
+                for pr_id in todo:
+                    self._vouched[pr_id] = self._vouch_in(reads.prs.get(pr_id))
+        return {str(pr_id): self._vouched.get(str(pr_id), "") for pr_id in pr_ids}
+
+    def _vouch_in(self, read: Optional[PrRead]) -> str:
+        """The trusted key that vouched among one PR's labels, or "".
+
+        The label's own author is judged, never the PR's: a stranger vouching for a
+        stranger's proposal vouches nothing. The bridge's own key is not a person either --
+        it publishes `review-required` on every PR it has a card for, and this deployment's
+        maintainer list names the gateway's npub, so counting its word would let the gate
+        authorise itself on every PR it has ever labelled.
+        """
+        mine = as_hex(self.self_npub)
+        for label in (read or PrRead()).labels:
             if label.value != REVIEW_REQUIRED:
                 continue
+            author = as_hex(label.author)
+            if mine and author == mine:
+                continue
             if self._pr_author_trusted(label.author):
-                return as_hex(label.author) or ""
+                return author or ""
         return ""
 
     def _read_prs(self, report: Report, *, since: int | None, dry_run: bool) -> None:
@@ -1134,6 +1177,15 @@ class Sync:
             self._regate_ready_prs(report)
             self._release_labelled_holds(report)
             self._requeue_stranded(report)
+        # The gate's vouches, in one read: a PR whose author is not trusted is authorised
+        # by a trusted key's `review-required` label, and the poll asks about every such
+        # PR in it. Nothing is read while reviews are off -- a vouch authorises a review
+        # this deployment does not make, so the read could only cost relay budget.
+        vouches = self._vouches(
+            [pr.id for pr in feed.prs
+             if not self._pr_author_trusted(pr.author)
+             and pr.id not in applied and pr.id not in closed], report,
+        ) if self.config.reviews else {}
         report.prs["seen"] += len(feed.prs) + len(repeats)
         #: Events this poll dealt with (reported, queued, or deliberately passed over), and
         #: ones it only saw. The cursor may move past the first set and never the second.
@@ -1169,9 +1221,7 @@ class Sync:
             trusted = self._pr_author_trusted(pr.author)
             # A vouch by label is the authorisation an answer at a terminal would give,
             # read off the relay: the label's own author is judged, never the PR's.
-            vouched = ""
-            if not trusted and merge is None and stopped is None:
-                vouched = self._review_authorised(pr.id, report)
+            vouched = "" if merge is not None or stopped is not None else vouches.get(pr.id, "")
             authorised = trusted or bool(vouched)
             # The task first, the message second: the message names it. A board that cannot
             # be written must not cost the channel its notice, so the failure comes back as
@@ -1201,7 +1251,11 @@ class Sync:
                 task_id=task_id or None, detail=pr_detail(pr, task_error=problem))
             notice = ("merged" if merge is not None else
                       "closed" if stopped is not None else
-                      "ready" if trusted else "question")
+                      # `ready` is what the message says -- a vouch is an authorisation, not
+                      # a question. `question` would deliver the link as `asked`, and the
+                      # review walk skips an `asked` PR: an approval could never finish the
+                      # card and no label would ever move off `review-required`.
+                      "ready" if authorised else "question")
             self._enqueue(KIND_PR, pr.id, notice, text)
 
         # Every root the fold turned into a revision is still a proposal on the relay, and
@@ -1501,6 +1555,7 @@ class Sync:
         """
         if not self.config.reviews:
             return
+        candidates: list[tuple[dict[str, Any], dict[str, Any], str, str]] = []
         for link in self.store.ngit_links(self.target.key, KIND_PR):
             if str(link.get("state") or "") != "signalled":
                 continue
@@ -1509,10 +1564,17 @@ class Sync:
             author = str(note.get("author") or "")
             if not pr_id or not author or self._pr_author_trusted(author):
                 continue
+            candidates.append((link, note, pr_id, author))
+        if not candidates:
+            return
+        # One read for the whole migration, not one per link: the vouch is a label, and
+        # every candidate asks the same question of the same relays.
+        vouches = self._vouches([pr_id for _link, _note, pr_id, _author in candidates], report)
+        for link, note, pr_id, author in candidates:
             # A label that vouched for the PR is as good as the author's own key: the
             # migration below exists for cards queued without any gate at all, not for
             # ones a trusted key has since vouched for on the relay.
-            if self._review_authorised(pr_id, report):
+            if vouches.get(pr_id):
                 continue
             task_id = self._review_anchor(link)
             task = self.board.task(task_id) if task_id else None
@@ -1545,21 +1607,30 @@ class Sync:
                      task_id, pr_id[:8])
 
     def _release_labelled_holds(self, report: Report) -> None:
-        """Free a held review card whose PR a trusted key has vouched for by label.
+        """Free a card the author gate held, once a trusted key vouches by label.
 
         The mirror of `_regate_ready_prs`: that pass re-holds cards a deployment queued
         without a gate, this one frees cards the gate held once the authorisation arrives
-        as a `review-required` label instead of an `hng ngit answer`. The release is the
-        answer command's own write -- `board.release`, with the vouching key named -- so
-        the card's audit line says the same thing whichever route authorised it, and the
-        link keeps the `signalled` state it already carries: the question was answered,
-        not unasked. The bridge's own label walk then publishes `review-required` as the
-        queue's statement, which is the public artefact a relay reader sees.
+        as a `review-required` label instead of an `hng ngit answer`. The states scanned
+        are the two the gate itself holds a card in -- `asked` for a question the channel has
+        delivered and `held` for one still queued -- because a blocked card in either is the
+        gate's question by construction. `signalled` is not one of them: it is where a
+        release leaves the row, and also where a review worker's own blocked question leaves
+        it, and nothing on the row tells the two apart.
+
+        The release is the answer command's own write: `board.release` with the vouching key
+        named, and the link moved to `signalled` exactly as `hng ngit answer --yes` moves
+        it. A row left in a hold state would keep the PR out of the review walk for the rest
+        of its life -- its verdict would never reach the card, and its label would stay
+        `review-required` long after the review was given -- which is the freeze this pass
+        exists to end, not to reproduce. The bridge's own label walk then publishes
+        `review-required` as the queue's statement, the public artefact a relay reader sees.
         """
         if not self.config.reviews:
             return
+        candidates: list[tuple[str, str, str]] = []
         for link in self.store.ngit_links(self.target.key, KIND_PR):
-            if str(link.get("state") or "") != "signalled":
+            if str(link.get("state") or "") not in GATE_HOLD_STATES:
                 continue
             note = _detail(link)
             author = str(note.get("author") or "")
@@ -1568,28 +1639,40 @@ class Sync:
                 continue
             task_id = self._review_anchor(link)
             task = self.board.task(task_id) if task_id else None
-            if task is None or str(task.get("status") or "") != "blocked":
+            # A card that is done or archived is a person's history, not a question: the
+            # row is left where they put it.
+            if task is None or str(task.get("status") or "") in (DONE, "archived"):
                 continue
-            who = self._review_authorised(pr_id, report)
+            candidates.append((pr_id, task_id, str(task.get("status") or "")))
+        if not candidates:
+            return
+        # One read for every held card the pass could free, not one per card.
+        vouches = self._vouches([pr_id for pr_id, _task, _status in candidates], report)
+        for pr_id, task_id, status in candidates:
+            who = vouches.get(pr_id, "")
             if not who:
                 continue
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             try:
-                if not self.board.release(
-                        task_id, author="ngit",
-                        comment=f"Authorised by {npub_of(who)} at {stamp}: review-required"
-                                f" label on the PR -> ready"):
-                    report.prs["review_errors"] += 1
-                    report.errors.append(
-                        f"release of {task_id}: the card changed state; not released"[:200])
-                    continue
+                if status == BLOCKED:
+                    if not self.board.release(
+                            task_id, author="ngit",
+                            comment=f"Authorised by {npub_of(who)} at {stamp}: review-required"
+                                    f" label on the PR -> ready"):
+                        report.prs["review_errors"] += 1
+                        report.errors.append(
+                            f"release of {task_id}: the card changed state; not released"[:200])
+                        continue
+                    report.prs["label_released"] += 1
+                    log.info("ngit: review task %s released by the review-required label of"
+                             " %s", task_id, npub_of(who))
+                # The question is answered either way. A card already free is the same
+                # transition a pass was cut off before recording, so the row is moved too:
+                # nothing else can take a held link back into the review walk.
+                self.store.ngit_link_state(self.target.key, KIND_PR, pr_id, "signalled")
             except (BoardError, sqlite3.Error) as exc:
                 report.prs["review_errors"] += 1
                 report.errors.append(f"release of {task_id}: {exc}"[:200])
-                continue
-            report.prs["label_released"] = report.prs.get("label_released", 0) + 1
-            log.info("ngit: review task %s released by the review-required label of %s",
-                     task_id, npub_of(who))
 
 
     def _note_folds(self, repeats: Sequence[Revision], carried: Sequence[PullRequest],
