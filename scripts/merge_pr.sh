@@ -12,7 +12,7 @@
 #       9 no approved verdict from a permitted reviewer covering this tip, or the tip's
 #         workflows are not green (red, cancelled, still running, or no result for it),
 #      10 merged and applied, but the resolved record (kind-1631) for an issue the card
-#         came from did not publish.
+#         came from did not publish, or the comment on that issue did not.
 #
 # Exit 1 is a conflict *after* the three-way retry below: a proposal whose patches apply
 # textually is applied as it is, and one whose hunks no longer apply is replayed with
@@ -321,7 +321,8 @@ for value in $cards; do
       --repo "$REPO" "${nsec[@]}" 2>&1); then
     echo "FAIL resolved $pr: content and the applied record are in; an issue's resolution is not"
     printf '%s\n' "$resolved" | sed 's/^/     /' | head -3
-    echo "     card $value is linked to an issue that still reads unresolved. Retry:"
+    echo "     card $value is linked to an issue that still reads unresolved (or carries no"
+    echo "     comment saying how it landed). Retry:"
     printf '     '; printf '%q ' "${resolved_cmd[@]}" --card "$value" --pr "$pr" \
       --commit "$commit" --repo "$REPO" "${nsec[@]}"; echo
     exit 10

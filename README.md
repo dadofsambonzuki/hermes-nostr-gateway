@@ -192,6 +192,13 @@ revision, and it leaves a row saying so (`skipped: folded onto <root>`); `hng ng
 `skipped` or `UNLINKED`, and exits 1 on the last — the check that turned "wrong by eye" into a
 command.
 
+The join outwards is published too. A card that came from an issue produces a comment on the
+issue naming the proposal, and one on the proposal naming the issue, as soon as the proposal is
+published (`scripts/open_pr.sh push`; `hng ngit link --pr <id> --card <t_xxx>` is the same two by
+hand), and the merge that resolves the issue leaves a comment there naming the proposal and the
+commit. The kind-1631 is the status a client folds; the comment is the line a person reads. Both
+threads are read before anything is signed, so a retry publishes only the half that is missing.
+
 A changes-requested verdict opens a **fix card** for the implementer — the reviewer's findings
 verbatim, the PR, the tip the verdict covered and the push recipe — keyed on the verdict event, so
 a second round of findings is a second card and a re-read of one verdict opens none. The PR's

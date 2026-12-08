@@ -452,6 +452,19 @@ same branch and a revision all land on that one card; none of them makes a secon
   `git fetch origin`, is an error line), skips `Card: operator`, and does nothing for a card
   with no issue link. This is the one case where the bridge is a writer of a repository record;
   why is [`decisions.md`](decisions.md), "A merge made elsewhere is resolved by the bridge".
+- **The issue and its proposal name each other on their own threads.** A card that came from an
+  issue produces a comment on the issue naming the proposal, and one on the proposal naming the
+  issue, as soon as the proposal is published: `scripts/open_pr.sh push` runs `hng ngit link`
+  with the cards its commits name, and `ngit_thread` reads both threads first, so a retry
+  publishes only the half that is missing. A merge then publishes, beside the kind-1631, one
+  comment on the issue naming the proposal and the commit `master` points at — the status is what
+  a client folds, the comment is what a person reads. Both are NIP-22 kind 1111, the kind ngit
+  itself publishes (1622 is a kind no ngit release wrote); neither is a close, because NIP-34
+  spells 1631 *resolved* for an issue and 1632 *closed*, and a close after a merge would say the
+  work will not be done. Two writers, one comment: `scripts/merge_pr.sh` and the pass's off-box
+  resolver call the same `ngit_thread.publish_resolution`, and a merge whose comment did not
+  publish heals on a retry. Why is [`decisions.md`](decisions.md), "The issue and its proposal
+  reference each other, on both threads".
 - **`applied` has two witnesses: the record and the content.** The record is the kind-1631
   above. The other is the checkout, because `ngit pr apply` replays a proposal's patches as
   **new** commits — the tip the PR event names never becomes an ancestor of the branch it

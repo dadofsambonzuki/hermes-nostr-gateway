@@ -44,6 +44,7 @@ The daemon's watcher only wakes a pass early; it never decides anything.
 | What would a bridge pass do, without writing anything? | `hng ngit sync --channel concord:<community-id>:<channel-id> --dry-run --json` | `channel`, `repo`, `repo_address`, `board`, `assignee`, `issues{seen,created,ready,held,existing,comments,deleted,deferred,waiting,would_create,would_wait,resolved,would_resolve,published,would_publish}`, `mentions{seen,created,existing,ignored,deferred,would_create,requested,would_request}`, `prs{seen,signalled,merged,closed,existing,pending,tasks,review_errors,deferred,would_post,revisions,reopened,healed,would_heal,approved,changes,applied,completed,unblocked,blocked,would_close,folded,stale_pending,stale_orphaned,stale_oldest_s}`, `posted`, `failed`, `errors`, `notes`. `folded` counts re-pushes folded onto an earlier root (each leaves a `skipped: folded onto <root>` row); `stale_pending` counts links that were already `pending` when the pass began and still are, `stale_orphaned` those with no notice queued at all. |
 | Which cards are parked on a verdict no pass will read again? | `hng ngit reconcile --channel concord:<community-id>:<channel-id> --dry-run --json` | `channel`, `repo`, `repo_address`, `board`, `dry_run`, `cards[]{card,pr,from,to,assignee,verdict,verdict_event,why}`, `errors`, `notes`. Drop `--dry-run` to apply them; a second run moves nothing. |
 | Is every open PR root on a channel's relays accounted for? | `hng ngit audit --channel concord:<community-id>:<channel-id> [--json]`, or `--all` for every mapping | `channel`, `repo`, `repo_address`, `open`, `linked`, `folded`, `skipped`, `unlinked`, `prs[]{pr,subject,author,branch,created_at,verdict,state,task,why}`, `errors`, `notes`. Read-only; exit 1 when anything is `unlinked` (a PR a client shows open with no `ngit_links` row) or a read failed, 2 when a mapped channel cannot be audited (no NIP-34 address). `--since` (default 0) narrows the relay read. |
+| Do the issue and its proposal reference each other on their own threads? | `hng ngit link --pr <id\|nevent> --card <t_xxx> [--card …] [--dry-run]` | one `link-record <pr8> <-> <issue8> \| <thread>: event <id> on n/m relays` line per thread, or `already stated by event <id>`. Both threads are read first, so a retry publishes only the half that is missing; `scripts/open_pr.sh push` runs it for the cards its commits name, and a push that landed and failed there prints this command rather than failing. |
 | What does this identity advertise to clients? | `hng profile --json`, or `hng profile publish` to publish what differs | `advertise{enabled, targets, profile, catalogue, relays}` and `published[]` (`kind`, `event_id`, `content_hash`, `published_at`, `refused`, `retrying`). `publish` reports the event id per kind and the per-relay read-back (`retained`, `absent`, `superseded`). |
 | Does the live Nostr plugin match this checkout's adapter? | `hng adapter status --json`; `hng adapter install` writes it | `repo`/`live` (both paths), `repo_hash`/`live_hash`, both mtimes, `equal`, `unit`, `unit_started`, `stale_import`, `problems`, `detail`; exit 1 when the copies differ or one cannot be read. |
 | One preflight of all of the above | `hng doctor --json` | `ok` and `checks[]` of `{name, ok, detail, fix, advisory}`; an `advisory: true` entry (an unread config key) renders as `note` and never decides the exit code; exit 1 when any check fails. |
@@ -292,8 +293,16 @@ manual — run `ngit skill install` for the rest.
   card; the issue is read from the store's `ngit_links` row, never from an `Issue:` line in the
   card body. No issue link is a quiet no-op, an already-resolved issue prints its event id and
   publishes nothing, and the bridge reads the record back to set the link `resolved`, post one
-  channel line and complete a card still open. A `Closes #…` keyword is not the mechanism —
+  channel line and complete a card still open. The same command also writes the comment on the
+  issue naming the proposal and the commit (`Resolved: <commit>`) — the record is what a client
+  folds, the comment is what a person reads — and it is idempotent on its own marker, so a retry
+  heals a merge that published one and not the other. A `Closes #…` keyword is not the mechanism —
   `ngit pr apply` replays patches, so the line never reaches `master`.
+- **The issue and its proposal reference each other while the work is open.** `scripts/open_pr.sh
+  push` runs `hng ngit link --pr <id> --card <t_xxx>` once it has read the proposal back: a NIP-22
+  comment on the issue naming the proposal, and one on the proposal naming the issue. Both threads
+  are read first, so a retry publishes only the missing half; a push that landed and failed there
+  is not a failed proposal (re-pushing would publish a revision) — run the printed `hng ngit link`.
 - Read **`ngit pr view <id> --json`** for state, and judge a push by it — a self-hosted GRASP
   can fail its ref update while the ngit relay took the change.
 

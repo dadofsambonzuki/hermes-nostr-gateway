@@ -10,6 +10,7 @@ happen -- before anything is pushed.
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -248,3 +249,72 @@ def test_without_the_checker_the_push_says_it_could_not_read_back(tmp_path):
     assert pushed.returncode == 0, pushed.stdout + pushed.stderr
     assert "read back: skipped" in pushed.stdout
     assert "pr/nocheck" in heads(origin)
+
+
+# -- the join ------------------------------------------------------------------
+
+def plant_hng(repo: Path, log: Path, *, fail: bool = False) -> None:
+    """A stand-in for `$VENV/bin/hng`, at the path the script's default resolves to."""
+    target = repo / ".venv" / "bin" / "hng"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    record = f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+    if fail:
+        answer = ("echo 'ngit link: the thread on 1234abcd could not be read' >&2\n"
+                  "exit 1\n")
+    else:
+        answer = ("echo 'link-record nevent1aaa <-> 1234abcd | issue thread: event e on 2/2 relays'\n")
+    target.write_text("#!/bin/sh\n" + record + answer, encoding="utf-8")
+    target.chmod(0o755)
+
+
+def _listed(tmp_path: Path, branch: str, ident: str = "nevent1aaa") -> str:
+    listing = tmp_path / "listing.json"
+    listing.write_text(f'[{{"id": "{ident}", "branch": "{branch}(deadbeef)", '
+                       '"status": "open"}]', encoding="utf-8")
+    return str(listing)
+
+
+def test_a_push_publishes_the_join_after_the_read_back(tmp_path):
+    """The join: the cards the commits name are what says which issue the proposal answers."""
+    repo, bindir, origin = make(tmp_path)
+    proposal(repo, "linked", trailer="Card: t_1234abcd")
+    log = tmp_path / "hng.log"
+    plant_hng(repo, log)
+
+    pushed = open_pr(repo, bindir, "push", "linked", FAKE_NGIT_LIST=_listed(tmp_path, "pr/linked"))
+
+    assert pushed.returncode == 0, pushed.stdout + pushed.stderr
+    call = log.read_text(encoding="utf-8").strip()
+    assert "ngit link --pr nevent1aaa" in call
+    assert "--card t_1234abcd" in call
+    assert "issue thread: event e" in pushed.stdout
+
+
+def test_an_operator_commit_names_no_card_and_linking_is_skipped(tmp_path):
+    """`Card: operator` is not a card: there is no issue to join the proposal to."""
+    repo, bindir, _ = make(tmp_path)
+    proposal(repo, "mine")
+    log = tmp_path / "hng.log"
+    plant_hng(repo, log)
+
+    pushed = open_pr(repo, bindir, "push", "mine", FAKE_NGIT_LIST=_listed(tmp_path, "pr/mine"))
+
+    assert pushed.returncode == 0, pushed.stdout + pushed.stderr
+    assert not log.exists(), "an operator's proposal was linked to a card's issue"
+
+
+def test_a_join_that_did_not_publish_is_a_note_not_a_failed_push(tmp_path):
+    """The proposal is published; a re-push would be a revision and stale the verdict."""
+    repo, bindir, origin = make(tmp_path)
+    proposal(repo, "unjoined", trailer="Card: t_1234abcd")
+    log = tmp_path / "hng.log"
+    plant_hng(repo, log, fail=True)
+
+    pushed = open_pr(repo, bindir, "push", "unjoined",
+                     FAKE_NGIT_LIST=_listed(tmp_path, "pr/unjoined"))
+
+    assert pushed.returncode == 0, pushed.stdout + pushed.stderr
+    assert "pr/unjoined" in heads(origin)
+    assert "the proposal is published; the issue link did not" in pushed.stderr
+    assert "could not be read" in pushed.stderr
+    assert "retry: hng ngit link --pr nevent1aaa --card t_1234abcd" in pushed.stderr

@@ -36,7 +36,7 @@ from hermes_nostr_gateway import (
 )
 from hermes_nostr_gateway import roles as roles_mod
 from hermes_nostr_gateway.applied import Evidence
-from hermes_nostr_gateway.control import ControlConfig
+from hermes_nostr_gateway.control import ControlConfig, as_hex
 from hermes_nostr_gateway.kanban import Anchor, Board
 from hermes_nostr_gateway.roles import Role
 from hermes_nostr_gateway.store import Store
@@ -5930,22 +5930,28 @@ class FakeResolver:
 
     `existing` is what the publisher says when the issue already carries a record -- the
     state `scripts/merge_pr.sh` leaves behind -- and `error` is a publish that did not land.
+
+    A call is recorded as `(issue_id, commit, pr_id, authors, issue_author)`: the last one is
+    who the comment beside the record is about, and it is the issue's own author rather than
+    whoever signed the record.
     """
 
-    def __init__(self, *, existing: str = "", error: str = ""):
-        self.calls: list[tuple[str, str, str, tuple[str, ...]]] = []
+    def __init__(self, *, existing: str = "", error: str = "", note: str = ""):
+        self.calls: list[tuple[str, str, str, tuple[str, ...], str]] = []
         self.existing = existing
         self.error = error
+        self.note = note
 
     def __call__(self, issue_id: str, *, commit: str, pr_id: str = "",
-                 authors=()) -> ngit_fold.Resolution:
-        self.calls.append((issue_id, commit, pr_id, tuple(authors)))
+                 authors=(), issue_author: str = "") -> ngit_fold.Resolution:
+        self.calls.append((issue_id, commit, pr_id, tuple(authors), issue_author))
         if self.error:
             return ngit_fold.Resolution(error=self.error)
         if self.existing:
-            return ngit_fold.Resolution(ok=True, event_id=self.existing, existing=True)
+            return ngit_fold.Resolution(ok=True, event_id=self.existing, existing=True,
+                                        note=self.note)
         return ngit_fold.Resolution(ok=True, event_id=f"r{len(self.calls):03d}".ljust(64, "0"),
-                               relays=2)
+                               relays=2, note=self.note)
 
 
 def _repo(harness) -> Path:
@@ -6017,6 +6023,8 @@ def test_a_merge_made_off_box_resolves_the_issue_its_card_answered(harness):
 
     assert [call[:3] for call in resolver.calls] == [(issue.hex, merge, pr.id)]
     assert TRUSTED_HEX in resolver.calls[0][3]
+    # The comment beside the record is about the issue's author, not whoever signed the record.
+    assert resolver.calls[0][4] == as_hex(issue.author)
     assert report.issues["published"] == 1
     assert report.issues["resolved"] == 1
     link = harness.store.ngit_link(harness.target.key, ngit_fold.KIND_ISSUE, issue.hex)
@@ -6030,6 +6038,24 @@ def test_a_merge_made_off_box_resolves_the_issue_its_card_answered(harness):
                for comment in harness.comments(card))
     # One channel line for the resolution, naming the commit that landed.
     assert sum(1 for _who, text in harness.messages if "resolved as " + merge in text) == 1
+
+
+def test_a_comment_that_did_not_publish_is_reported_without_losing_the_record(harness):
+    """The record is the board's fact; the comment beside it is a line to retry."""
+    _issue, card, pr = issue_and_pr(harness)
+    merge = off_box_merge(harness, card)
+    resolver = FakeResolver(
+        note="the issue's comment did not publish: no relay took the comment")
+    harness.resolver = resolver
+    harness.statuses = lambda ids: ngit_fold.PrFeed(merges=[remote_status(pr, merge)])
+
+    report = harness.sync()
+
+    # The link still moves and the card still finishes: a sentence that did not publish must
+    # not put the issue back to open.
+    assert report.issues["resolved"] == 1
+    assert report.errors == []
+    assert any("comment did not publish" in note for note in report.notes)
 
 
 def test_a_second_pass_publishes_nothing(harness):

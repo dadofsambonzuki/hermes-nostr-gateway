@@ -132,6 +132,24 @@ still open. A merge with no resolution is a record to republish by hand — `hng
 --card <t_xxx> …` — not a completion the board refuses: the merge gate's `review`/`done` rule is
 already the "work is done" signal.
 
+The same command writes the comment beside the record: the issue gets one naming the proposal and
+the commit `master` now points at (`Resolved: <commit>`), so a person reading the thread sees how
+it landed, not only a client folding a status. It is idempotent on its own marker, which is what
+makes a merge that published the record and not the comment heal on the retry above.
+
+**The proposal and the issue reference each other while the work is open.** `scripts/open_pr.sh
+push` publishes both comments once it has read the proposal back, and the same two by hand:
+
+```sh
+hng ngit link --pr <id|nevent> --card <t_xxx> [--card …] [--dry-run]
+```
+
+The issue comes from the store's link for each `Card:` trailer card; a card with no issue link is a
+quiet no-op. Both threads are read first — a half already stated prints the event that says so and
+publishes nothing — so a retry fills in only what is missing. A push that landed and failed here is
+not a failed proposal: the script says so and prints this command, because re-pushing would publish
+a revision and stale the verdict.
+
 **Closing a proposal** is `hng ngit closed <id|nevent> --reason "<why>"`, not `ngit pr close`.
 `ngit pr close` writes a 1632 with `e`/`alt`/`p` and no `a` tag; a repository's feed is filtered
 by that coordinate, so the bridge and every other repository reader never see the close. A close

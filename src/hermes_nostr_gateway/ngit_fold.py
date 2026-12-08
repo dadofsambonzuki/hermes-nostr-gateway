@@ -152,6 +152,11 @@ class Resolution:
     existing: bool = False
     relays: int = 0
     error: str = ""
+    #: What the issue's own thread said afterwards: "" when the comment published (or was
+    #: already there), else the sentence to print. The status is the record a client folds and
+    #: the comment is the sentence beside it -- a comment that did not publish must not make
+    #: the pass forget a record that did.
+    note: str = ""
 
     def line(self) -> str:
         if self.error:
@@ -163,8 +168,10 @@ class Resolution:
         return f"event {self.event_id} on {self.relays} relays"
 
 
-#: `resolver(issue_id, commit=…, pr_id=…, authors=…) -> Resolution`. Injected because the one
-#: thing the bridge must not own is a key: the gateway identity signs it, in `cli`.
+#: `resolver(issue_id, commit=…, pr_id=…, authors=…, issue_author=…) -> Resolution`. Injected
+#: because the one thing the bridge must not own is a key: the gateway identity signs it, in
+#: `cli`. `issue_author` is who the comment beside the record is about, so a client can notify
+#: them; it is the same person `authors` starts with on the pass's own path.
 ResolveFn = Callable[..., Resolution]
 
 

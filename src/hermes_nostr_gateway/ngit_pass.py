@@ -824,7 +824,8 @@ class Sync:
                                      created_at=merge.created_at))
                     continue
                 answer = self.resolver(issue_id, commit=merge.commit, pr_id=pr_id,
-                                       authors=authors)
+                                       authors=authors,
+                                       issue_author=as_hex(str(detail.get("author") or "")))
                 if answer.error or not answer.ok:
                     report.errors.append(
                         f"resolved record for issue {issue_id[:8]} (card {card}):"
@@ -834,6 +835,10 @@ class Sync:
                     report.notes.append(f"issue {issue_id[:8]}: {answer.line()}")
                 else:
                     report.issues["published"] += 1
+                if answer.note:
+                    # The record landed and the sentence beside it did not: one line, and the
+                    # next pass (or a retry of the merge route) publishes the comment alone.
+                    report.notes.append(f"issue {issue_id[:8]}: {answer.note}")
                 out.append(Merge(pr_id=issue_id, commit=merge.commit,
                                  created_at=merge.created_at, event_id=answer.event_id,
                                  author=as_hex(self.self_npub)))

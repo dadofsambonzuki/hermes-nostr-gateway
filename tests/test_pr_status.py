@@ -272,6 +272,8 @@ def test_a_short_commit_is_refused_on_a_resolution_too():
 
 def _linked_issue(tmp_path, monkeypatch) -> tuple[object, dict]:
     """A config, a store holding the card's issue link, and a capture for the event."""
+    from hermes_nostr_gateway import ngit_thread
+
     key_file = tmp_path / "key.txt"
     key_file.write_text(SECRET + "\n", encoding="utf-8")
     config = tmp_path / "config.yaml"
@@ -288,11 +290,24 @@ def _linked_issue(tmp_path, monkeypatch) -> tuple[object, dict]:
     monkeypatch.setattr(ngit.Ngit, "repository", lambda self: ngit.RepoRef(
         address=ADDRESS, relays=RELAYS, maintainers=(pr_status.signer_pubkey(SECRET),)))
     monkeypatch.setattr(pr_status, "root_commit", lambda repo: ROOT)
-    captured: dict = {"published": []}
+    captured: dict = {"published": [], "comments": []}
     monkeypatch.setattr(pr_status, "publish_status",
                         lambda event, relays, secret, publish=None: _keep(
                             captured, event, relays, secret))
+    # The comment beside the record: its own read and its own publish, stubbed here so a unit
+    # test does not need a relay. `_comment` keeps the events for the assertions below.
+    monkeypatch.setattr(ngit_thread, "thread_reader", lambda *args, **kwargs: lambda ids: {})
+    monkeypatch.setattr(ngit_thread, "publish_events",
+                        lambda event, relays, secret=None: _comment(captured, event, relays))
+    monkeypatch.setattr(pr_status, "pr_detail", lambda repo, ref: {
+        "id": PR_ID, "author": ngit_fold.npub_of(AUTHOR), "subject": "Link the parser"})
     return config, captured
+
+
+def _comment(captured: dict, event: dict, relays) -> dict:
+    """Stand-in for `publish_events`: keep the comment, report every relay as delivered."""
+    captured["comments"].append(event)
+    return {relay: (True, None) for relay in relays}
 
 
 def _keep(captured: dict, event: dict, relays, secret: str) -> pr_status.Published:
@@ -345,6 +360,52 @@ def test_the_hng_resolved_command_publishes_the_record_for_a_linked_issue(
     assert ["p", pr_status.signer_pubkey(SECRET)] in event["tags"]
     assert ["merge-commit-id", COMMIT] in event["tags"]
     assert relays == RELAYS
+
+
+def test_the_resolved_command_writes_the_comment_beside_the_record(tmp_path, monkeypatch,
+                                                                  capsys):
+    """Two artefacts, two jobs: the status a client folds, and the sentence a person reads."""
+    from hermes_nostr_gateway import cli, ngit_thread
+
+    config, captured = _linked_issue(tmp_path, monkeypatch)
+    monkeypatch.setattr(ngit, "RelayPrs", _FixedStatuses(ngit_fold.PrFeed()))
+
+    code = cli.main(["--config", str(config), "ngit", "resolved", "--card", CARD,
+                     "--pr", PR_ID, "--commit", COMMIT, "--repo", str(tmp_path),
+                     "--nsec-file", str(tmp_path / "key.txt")])
+
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert len(captured["published"]) == 1                  # the record
+    assert len(captured["comments"]) == 1                   # and the comment beside it
+    comment = captured["comments"][0]
+    assert comment["kind"] == ngit_thread.KIND_COMMENT
+    assert ["E", ISSUE_ID] in comment["tags"] and ["K", "1621"] in comment["tags"]
+    assert f"{ngit_thread.MARK_RESOLVED} {COMMIT}" in comment["content"]
+    assert PR_ID[:8] in comment["content"]                  # which proposal landed
+    assert "Link the parser" in comment["content"]          # from `ngit pr view`, not the link
+
+
+def test_a_comment_no_relay_took_is_a_failure_though_the_record_published(tmp_path, monkeypatch,
+                                                                         capsys):
+    """A retry publishes the missing half alone: the record is already the issue's status."""
+    from hermes_nostr_gateway import cli, ngit_thread
+
+    config, captured = _linked_issue(tmp_path, monkeypatch)
+    monkeypatch.setattr(ngit, "RelayPrs", _FixedStatuses(ngit_fold.PrFeed()))
+    monkeypatch.setattr(ngit_thread, "publish_events",
+                        lambda event, relays, secret=None: {relay: (False, "auth-required")
+                                                            for relay in relays})
+
+    code = cli.main(["--config", str(config), "ngit", "resolved", "--card", CARD,
+                     "--pr", PR_ID, "--commit", COMMIT, "--repo", str(tmp_path),
+                     "--nsec-file", str(tmp_path / "key.txt")])
+
+    out = capsys.readouterr()
+    assert code == 1
+    assert "resolved-record" in out.out and COMMIT in out.out
+    assert "the issue's comment did not publish" in out.err and "auth-required" in out.err
+    assert len(captured["published"]) == 1
 
 
 def test_a_card_with_no_issue_link_is_a_quiet_no_op(tmp_path, monkeypatch, capsys):

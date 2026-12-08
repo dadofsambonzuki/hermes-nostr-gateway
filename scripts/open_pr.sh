@@ -6,7 +6,9 @@
 #
 # `start` makes a worktree on a fresh `pr/<slug>` branch from `origin/master` and leaves the
 # operator's clone where it was; `push` checks the branch, the tree and the trailers, pushes,
-# and reads the proposal back. Exit: 0 done (or, with --check, a proposal that would push),
+# reads the proposal back, and publishes the join on both threads (the issue each `Card:`
+# trailer names gets a comment naming the proposal, and the proposal gets one naming the issue).
+# Exit: 0 done (or, with --check, a proposal that would push),
 # 1 nothing to propose, 2 not a proposal branch, 3 usage or not a checkout, 4 that proposal
 # already exists on origin, 5 pushed but no proposal could be read back, 6 a commit carries
 # no `Card:` trailer, 7 the checkout has uncommitted changes.
@@ -36,6 +38,7 @@ else
   VENV=${VENV:-$REPO/.venv}
 fi
 PYTHON=${PYTHON:-$VENV/bin/python}
+HNG=${HNG:-$VENV/bin/hng}
 GUARD="$REPO/scripts/live_checkout_guard.sh"
 export PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}"
 
@@ -288,6 +291,26 @@ for row in rows:
     printf 'proposal:  %s\n' "$pr_id"
     printf 'branch:    %s (%s, %s commit(s))\n' "$branch" "$short" "$count"
     printf 'read back: open on the relays; view it with  ngit pr view %s\n' "$pr_id"
+
+    # The join, on both threads: the issue each trailer card came from gets a comment naming the
+    # proposal, and the proposal gets one naming the issue. Best effort and never fatal -- the
+    # proposal is published, and re-pushing to repair a comment would publish a revision and
+    # stale the verdict. `hng ngit link` is the retry, and it reads both threads first, so it
+    # publishes only the half that is missing.
+    link_cards=$(git -C "$top" log --format='%(trailers:key=Card,valueonly)' origin/master..HEAD \
+      | sed '/^[[:space:]]*$/d' | grep -v '^operator$' | sort -u)
+    if [ -n "$link_cards" ] && [ -x "$HNG" ]; then
+      link_args=()
+      for value in $link_cards; do link_args+=(--card "$value"); done
+      if linked=$(HNG_CONFIG="${HNG_CONFIG:-$REPO/config.yaml}" "$HNG" ngit link --pr "$pr_id" \
+          --repo "$REPO" "${link_args[@]}" 2>&1); then
+        [ -n "$linked" ] && printf '%s\n' "$linked" | sed 's/^/           /'
+      else
+        printf 'note:      the proposal is published; the issue link did not:\n' >&2
+        printf '%s\n' "$linked" | sed 's/^/           /' >&2
+        printf '           retry: hng ngit link --pr %s %s\n' "$pr_id" "${link_args[*]}" >&2
+      fi
+    fi
     return 0
   fi
   printf 'pushed:    %s (%s, %s commit(s))\n' "$branch" "$short" "$count"

@@ -1422,6 +1422,8 @@ def cmd_ngit(args) -> int:
         return cmd_ngit_closed(cfg, args)
     if args.ngit_cmd == "resolved":
         return cmd_ngit_resolved(cfg, args)
+    if args.ngit_cmd == "link":
+        return cmd_ngit_link(cfg, args)
     return cmd_ngit_sync(cfg, args)
 
 
@@ -1905,6 +1907,30 @@ def _issue_author(repo: Path, issue_id: str) -> str:
     return str(ngit_fold.issue_from_json({**data, "id": data.get("id") or issue_id}).author or "")
 
 
+def _resolution_note(*, repo: Path, issue_id: str, commit: str, address: str,
+                     relays: Sequence[str], secret: str, pr_id: str = "",
+                     issue_author: str = "") -> str:
+    """The comment on the issue's thread that says how the work landed, published beside the record.
+
+    Returns "" when it published (or the thread already carried it) and the sentence to print
+    when it did not. Two artefacts, two jobs: the kind-1631 is the status a client folds and this
+    is the sentence a contributor reads. A merge that published the first and not the second is a
+    retry for `hng ngit resolved`, not a second merge -- the comment is idempotent on its own
+    marker, so the retry publishes the missing half and nothing else.
+    """
+    from . import ngit as bridge
+    from . import ngit_thread
+
+    nevent, subject = ngit_thread.pr_reference(repo, pr_id) if pr_id else ("", "")
+    try:
+        said = ngit_thread.publish_resolution(
+            issue_id=issue_id, commit=commit, address=address, relays=relays, secret=secret,
+            pr_id=pr_id, pr_nevent=nevent, pr_subject=subject, issue_author=issue_author)
+    except bridge.NgitError as exc:
+        return f"the issue's comment did not publish: {exc}"
+    return "" if said.ok else f"the issue's comment did not publish: {said.line()}"
+
+
 def _resolved_publisher(*, repo: Path, address: str, relays: Sequence[str], hint: str,
                         secret: str, maintainers: Sequence[str]) -> Callable[..., Any]:
     """The one writer of an issue's resolved record, shared by the CLI and the bridge pass.
@@ -1915,11 +1941,17 @@ def _resolved_publisher(*, repo: Path, address: str, relays: Sequence[str], hint
     drift into two records for one issue. The key is the gateway identity -- a maintainer,
     so the bridge reads its own record back -- never the review key, whose word is a
     verdict rather than a merge.
+
+    The comment on the issue's own thread is published here too, through the same one function
+    (`_resolution_note`), so both routes converge on one comment the way they converge on one
+    status. Its failure is the returned `note`, never the result: the record is the fact the
+    board acts on, and losing it because a relay refused a comment would put the issue back to
+    open over a sentence.
     """
     from . import pr_status
 
     def publish(issue_id: str, *, commit: str, pr_id: str = "",
-                authors: Sequence[str] = ()) -> Any:
+                authors: Sequence[str] = (), issue_author: str = "") -> Any:
         from . import ngit as bridge
 
         try:
@@ -1931,9 +1963,13 @@ def _resolved_publisher(*, repo: Path, address: str, relays: Sequence[str], hint
             # A refusal here is the pass's error line, never an exception: one issue's record
             # that cannot be built must not cost the pass its other news.
             return bridge.Resolution(error=str(exc))
+        note = _resolution_note(repo=repo, issue_id=issue_id, commit=commit, address=address,
+                                relays=relays, secret=secret, pr_id=pr_id,
+                                issue_author=issue_author)
         return bridge.Resolution(ok=published.ok, event_id=published.event_id,
                                  existing=published.existing,
-                                 relays=len(published.delivered), error=published.error)
+                                 relays=len(published.delivered), error=published.error,
+                                 note=note)
 
     return publish
 
@@ -1947,7 +1983,7 @@ def cmd_ngit_resolved(cfg: dict[str, Any], args) -> int:
     the issue's own status first, so a resolution published once is not published twice.
     """
     from . import ngit as bridge
-    from . import ngit_config, ngit_fold, pr_status
+    from . import ngit_config, ngit_fold, ngit_thread, pr_status
 
     repo = Path(os.path.expanduser(str(args.repo or os.getcwd())))
     card = str(getattr(args, "card", "") or "").strip()
@@ -1991,17 +2027,28 @@ def cmd_ngit_resolved(cfg: dict[str, Any], args) -> int:
         commit = pr_status.full_commit(args.commit)
         proposal = ngit_fold.event_hex(str(getattr(args, "pr", "") or ""))
         if getattr(args, "dry_run", False):
-            # A dry run decides the whole thing and prints the event it would publish,
-            # having asked the same question the publish would ask.
+            # A dry run decides the whole thing and prints the events it would publish, having
+            # asked the same questions the publish would ask: the status first, then the comment
+            # on the issue's own thread that names the proposal and the commit.
             existing = pr_status.resolved_by(relays, repository.address, issue_id, secret,
                                              maintainers)
             if existing:
                 print(f"resolved-record {issue_id[:8]}: already resolved by event {existing}")
-                return 0
-            print(json.dumps(pr_status.resolved_event(
-                issue_id=issue_id, address=repository.address, merge_commit=commit,
-                root_commit=pr_status.root_commit(repo), pr_id=proposal, authors=authors,
-                relay_hint=hint), indent=2))
+            else:
+                print(json.dumps(pr_status.resolved_event(
+                    issue_id=issue_id, address=repository.address, merge_commit=commit,
+                    root_commit=pr_status.root_commit(repo), pr_id=proposal, authors=authors,
+                    relay_hint=hint), indent=2))
+            said = ngit_thread.stated(root_id=issue_id, marker=ngit_thread.MARK_RESOLVED,
+                                     value=commit, relays=relays, address=repository.address,
+                                     secret=secret)
+            nevent, subject = (ngit_thread.pr_reference(repo, proposal) if proposal else ("", ""))
+            if said:
+                print(f"resolved-comment {issue_id[:8]}: already stated by event {said}")
+            else:
+                print(json.dumps(ngit_thread.resolution_event(
+                    issue_id=issue_id, commit=commit, issue_author=issue_author, pr_id=proposal,
+                    pr_nevent=nevent, pr_subject=subject), indent=2))
             return 0
         published = pr_status.publish_resolved(
             issue_id=issue_id, address=repository.address, merge_commit=commit, relays=relays,
@@ -2018,9 +2065,146 @@ def cmd_ngit_resolved(cfg: dict[str, Any], args) -> int:
         # event saying the same thing to every reader -- whoever wrote it, the issue is
         # resolved, and `scripts/merge_pr.sh` treats this exactly like its own success.
         print(f"resolved-record {issue_id[:8]}: already resolved by event {published.event_id}")
-        return 0
-    print(f"resolved-record {issue_id[:8]} -> {commit} | {published.line()}")
+    else:
+        print(f"resolved-record {issue_id[:8]} -> {commit} | {published.line()}")
+    # The sentence beside the record. Its own idempotency, so a retry after this half failed
+    # publishes the comment and nothing else; a failure here is a nonzero exit, because the
+    # issue a contributor watches still carries no line saying how it landed.
+    note = _resolution_note(repo=repo, issue_id=issue_id, commit=commit,
+                            address=repository.address, relays=relays, secret=secret,
+                            pr_id=proposal, issue_author=issue_author)
+    if note:
+        print(f"resolved-comment {issue_id[:8]}: {note}", file=sys.stderr)
+        return 1
     return 0
+
+
+def _plan_link(*, issue_id: str, pr_id: str, relays: Sequence[str], address: str,
+               secret: str, issue_author: str = "", issue_nevent: str = "",
+               issue_subject: str = "", pr_author: str = "", pr_nevent: str = "",
+               pr_subject: str = "") -> int:
+    """Print the comments a link would publish, having asked the same questions it would ask.
+
+    One read per thread, exactly as the publish does: a half that is already on the thread is
+    named with the event that says it, and a half that is missing is printed as the exact event.
+    """
+    from . import ngit as bridge
+    from . import ngit_thread
+
+    head = f"link-record {pr_id[:8]} <-> {issue_id[:8]}"
+    halves = (
+        ("issue thread", issue_id, ngit_thread.MARK_PR, pr_id,
+         ngit_thread.issue_link_event(issue_id=issue_id, pr_id=pr_id,
+                                      issue_author=issue_author, pr_nevent=pr_nevent,
+                                      pr_subject=pr_subject)),
+        ("PR thread", pr_id, ngit_thread.MARK_ISSUE, issue_id,
+         ngit_thread.pr_link_event(pr_id=pr_id, issue_id=issue_id, pr_author=pr_author,
+                                   issue_nevent=issue_nevent, issue_subject=issue_subject)),
+    )
+    try:
+        for where, root_id, marker, value, event in halves:
+            said = ngit_thread.stated(root_id=root_id, marker=marker, value=value, relays=relays,
+                                      address=address, secret=secret)
+            if said:
+                print(f"{head} | {where}: already stated by event {said}")
+                continue
+            print(f"{head} | {where}: would publish")
+            print(json.dumps(event, indent=2))
+    except bridge.NgitError as exc:
+        print(f"ngit link: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_ngit_link(cfg: dict[str, Any], args) -> int:
+    """The two comments that make an issue and its proposal reference each other.
+
+    The join is the store's, not a body's: `ngit_links` holds the issue a card came from, and
+    the cards are the ones the proposal's own commits name (`Card:` trailers) -- an `Issue:`
+    line in a body is display text a person may edit, and a comment naming the wrong issue is
+    worse than none. A card with no issue link is a quiet no-op, so `scripts/open_pr.sh` can run
+    this for every card its commits name without checking the store itself.
+
+    Both threads are read before anything is signed, so a link published once is not published
+    twice: a retry -- of the open route, or of a push that landed the proposal and then failed
+    here -- costs one read per thread and no event.
+    """
+    from . import ngit as bridge
+    from . import ngit_fold, ngit_thread, pr_status
+
+    repo = Path(os.path.expanduser(str(args.repo or os.getcwd())))
+    cards = [str(card).strip() for card in (getattr(args, "card", None) or ())
+             if str(card).strip()]
+    if not cards:
+        print("ngit link: pass --card for each card the proposal's commits name: the issue is"
+              " the store's link from that card", file=sys.stderr)
+        return 1
+    _crypto, store, _policy, _plane = build(cfg)
+    links: list[tuple[str, dict[str, Any], str]] = []
+    try:
+        for card in dict.fromkeys(cards):
+            link = store.ngit_link_for_task(card, kind=ngit_fold.KIND_ISSUE)
+            if link is None:
+                continue        # a card with no issue behind it: most cards, and not an error
+            issue_id = ngit_fold.event_hex(str(link.get("source_id") or ""))
+            if not issue_id:
+                print(f"ngit link: card {card} has a link with no event id", file=sys.stderr)
+                return 1
+            links.append((issue_id, _link_detail(link), str(link.get("repo") or "")))
+    finally:
+        store.close()
+    if not links:
+        return 0
+    try:
+        secret, _signer, repository, relays, _hint = _status_context(cfg, args, repo)
+        detail = pr_status.pr_detail(repo, args.pr)
+        pr_id = ngit_fold.event_hex(str(detail.get("id") or ""))
+        if not pr_id:
+            raise bridge.NgitError(f"ngit pr view {args.pr} named no event id")
+        pr_author = str(detail.get("author") or "")
+        pr_nevent = ngit_fold.nevent_of({"id": pr_id, "pubkey": as_hex(pr_author),
+                                         "kind": ngit_fold.KIND_PR})
+        pr_subject = str(detail.get("subject") or "").strip()
+    except bridge.NgitError as exc:
+        print(f"ngit link: {exc}", file=sys.stderr)
+        return 1
+    code = 0
+    done: set[str] = set()
+    for issue_id, note, linked_repo in links:
+        if issue_id in done:
+            continue
+        done.add(issue_id)
+        if linked_repo.startswith("30617:") and linked_repo != repository.address:
+            print(f"ngit link: issue {issue_id[:8]} is linked in {linked_repo}, but {repo} is"
+                  f" {repository.address}: link it from the checkout it was filed in",
+                  file=sys.stderr)
+            code = 1
+            continue
+        issue_author = str(note.get("author") or "")
+        issue_nevent = str(note.get("nevent") or "")
+        issue_subject = str(note.get("subject") or "").strip()
+        if getattr(args, "dry_run", False):
+            code = max(code, _plan_link(
+                issue_id=issue_id, pr_id=pr_id, relays=relays, address=repository.address,
+                secret=secret, issue_author=issue_author, issue_nevent=issue_nevent,
+                issue_subject=issue_subject, pr_author=pr_author, pr_nevent=pr_nevent,
+                pr_subject=pr_subject))
+            continue
+        try:
+            linked = ngit_thread.publish_link(
+                pr_id=pr_id, issue_id=issue_id, address=repository.address, relays=relays,
+                secret=secret, pr_nevent=pr_nevent, pr_subject=pr_subject,
+                issue_nevent=issue_nevent, issue_subject=issue_subject,
+                pr_author=pr_author, issue_author=issue_author)
+        except bridge.NgitError as exc:
+            print(f"ngit link: {exc}", file=sys.stderr)
+            code = 1
+            continue
+        for line in linked.lines():
+            print(line)
+        if not linked.ok:
+            code = 1
+    return code
 
 
 def cmd_deps(args) -> int:
@@ -2828,6 +3012,26 @@ def main(argv: list[str] | None = None) -> int:
         "--dry-run", action="store_true",
         help="print the event it would publish; publish nothing")
     p_ngit_resolved.set_defaults(func=cmd_ngit)
+
+    p_ngit_link = ngit_sub.add_parser(
+        "link",
+        help="publish the issue<->PR references: on the issue, and on the proposal")
+    p_ngit_link.add_argument(
+        "--pr", required=True,
+        help="the proposal: event id (hex, full or a prefix ngit resolves) or nevent")
+    p_ngit_link.add_argument(
+        "--card", action="append", default=[],
+        help="a card the proposal's commits name (repeatable): its linked issue is what the"
+             " proposal answers")
+    p_ngit_link.add_argument(
+        "--repo", default=None, help="checkout override (default: the current directory)")
+    p_ngit_link.add_argument(
+        "--nsec-file", default=None,
+        help="sign with this key file instead of the gateway identity")
+    p_ngit_link.add_argument(
+        "--dry-run", action="store_true",
+        help="print the comments it would publish; publish nothing")
+    p_ngit_link.set_defaults(func=cmd_ngit)
 
     p_deps = sub.add_parser(
         "deps", help="dependency proposals: scan, gate and push a pr/deps-* branch")

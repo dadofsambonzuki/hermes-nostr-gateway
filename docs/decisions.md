@@ -1473,6 +1473,44 @@ reader can resolve is worse than one the next pass can still publish. `Card: ope
 card, a trailer that is not `t_xxxxxxxx` is reported and skipped rather than resolved against the
 board, and a card with no issue link is a quiet no-op — most cards answer no issue.
 
+## The issue and its proposal reference each other, on both threads
+
+The join between an issue and the work that answers it lives in this box's `ngit_links`, and for a
+while that was the only place it lived: a contributor watching the issue saw nothing when a
+proposal opened, and a reviewer reading the proposal could not tell which issue it answered. The
+resolution record above says how a merge ended; it says nothing about a proposal that exists.
+
+**Both halves are comments, and a marker line is what makes them idempotent.** `scripts/open_pr.sh
+push` reads the proposal's id back from the relays and runs `hng ngit link`, which publishes a
+NIP-22 kind-1111 comment on the issue (`PR: <id>`, with the proposal's nevent and subject) and one
+on the proposal (`Issue: <id>`, with the issue's). The kind is 1111 and not 1622 because NIP-34
+defers replies to NIP-22 and ngit 3.x publishes 1111 on both threads — a 1622 is a kind no ngit
+release wrote, so it is invisible to the CLI everyone here reads with. Each comment carries one
+machine-readable marker line, the same idea as a verdict's `Tip:`, and the writer reads both threads
+first and publishes only the half that is missing: a retry costs two reads and no event. The join
+is the store's (`ngit_links`, from the `Card:` trailer the commits carry), never an `Issue:` line in
+a card body — a body is display text a person may edit.
+
+**The merge's comment goes beside the record, not instead of it.** `hng ngit resolved` publishes
+the kind-1631 (the status a client folds, and what moves the board's link to `resolved`) and then a
+comment on the issue naming the proposal and the commit `master` now points at, marked `Resolved:
+<commit>`. No kind-1632 is published: NIP-34 spells 1631 as *resolved* for an issue and 1632 as
+*closed*, and ngit's own help says `close` records that the work will not be done. A 1632 after a
+merge would say the opposite of what happened, and being the newest status it would mask the
+resolution in every view — the same fold that makes a stray close hide a merged proposal. For an
+issue whose fix landed, `resolved` *is* the closing fact: the issue leaves every open list, and the
+comment says which proposal and commit did it.
+
+**Two writers, one comment, the convergence rule the record already has.** The merge route
+(`scripts/merge_pr.sh` → `hng ngit resolved`) and the pass's off-box resolver both call
+`ngit_thread.publish_resolution`, so whichever runs second finds the first's comment — and a merge
+that published the status and not the comment is healed by a retry of `hng ngit resolved`, which
+publishes the missing half alone. The open route is the only writer of the pair; a proposal pushed
+by hand gets no cross-reference until the merge comment lands, and `hng ngit link --pr <id> --card
+<t_xxx>` is the repair. The link step is deliberately not fatal to a push: the proposal is already
+published, a re-push would publish a revision and stale the verdict that is about to be asked for,
+and the command is idempotent — so the script prints a note and the retry command instead.
+
 ## A reply that arrived in a thread is answered in that thread
 
 Concord has two ways to answer a message, and only one of them is a thread. An inline reply is a
