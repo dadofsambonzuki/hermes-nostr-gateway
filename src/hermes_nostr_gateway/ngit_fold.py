@@ -192,7 +192,8 @@ class Revision:
     commit: str = ""
     created_at: int = 0
     event_id: str = ""
-    #: The key that published the revision; only the PR's author may move its tip.
+    #: The key that published the revision. The PR's author may move its tip, and so may a
+    #: maintainer when `ngit.maintainer_revisions` is on (the default); the pass decides.
     author: str = ""
 
 

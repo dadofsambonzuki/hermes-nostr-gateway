@@ -643,7 +643,8 @@ def an_event(kind: int, *, event_id: str, pubkey: str, created_at: int,
             "tags": tags, "content": content}
 
 
-def a_tip_read(roots: list[dict], revisions: list[tuple[str, dict]]):
+def a_tip_read(roots: list[dict], revisions: list[tuple[str, dict]], *,
+               maintainers: tuple[str, ...] = (), maintainer_revisions: bool = True):
     """The two reads `read_tip` makes, stood in for: one by ids, one by `#E`."""
 
     def fetch(**kwargs):
@@ -656,7 +657,9 @@ def a_tip_read(roots: list[dict], revisions: list[tuple[str, dict]]):
         assert kwargs["kinds"] == [1619]
         return revisions
 
-    return verdicts.read_tip(PR, relays=[RELAY], fetch=fetch, fetch_tagged=fetch_tagged)
+    return verdicts.read_tip(PR, relays=[RELAY], fetch=fetch, fetch_tagged=fetch_tagged,
+                             maintainers=maintainers,
+                             maintainer_revisions=maintainer_revisions)
 
 
 def test_the_newest_revision_names_the_pr_s_head():
@@ -686,14 +689,43 @@ def test_a_pr_with_no_revision_uses_the_tip_on_its_root():
 
 
 def test_a_stranger_s_revision_does_not_move_the_tip():
-    """Only the PR's author may move its head; anything else could pin a merge to a commit
-    nobody reviewed."""
+    """Only the PR's author or one of the repository's maintainers may move its head; anyone
+    else could pin a merge to a commit nobody reviewed."""
     root = "1" * 40
     found = a_tip_read(
         [an_event(1618, event_id=PR, pubkey=key(AUTHOR), created_at=1000,
                   tags=[["c", root]])],
         [(RELAY, an_event(1619, event_id="a" * 64, pubkey=key(STRANGER), created_at=2000,
                           tags=[["E", PR], ["c", EARLIER]]))],
+    )
+
+    assert found.commit == root
+
+
+def test_a_maintainers_revision_moves_the_tip():
+    """The guard's rule is the pass's: with `maintainer_revisions` on, a maintainer's kind-1619
+    moves the head the merge would land -- otherwise the loop the pass opens cannot close."""
+    root = "1" * 40
+    found = a_tip_read(
+        [an_event(1618, event_id=PR, pubkey=key(AUTHOR), created_at=1000,
+                  tags=[["c", root]])],
+        [(RELAY, an_event(1619, event_id="a" * 64, pubkey=key(STRANGER), created_at=2000,
+                          tags=[["E", PR], ["c", EARLIER]]))],
+        maintainers=(key(STRANGER),),
+    )
+
+    assert found.commit == EARLIER
+
+
+def test_the_strict_rule_leaves_a_maintainers_revision_out_of_the_tip():
+    """`maintainer_revisions: false` is the root-author-only rule, on the guard as in the pass."""
+    root = "1" * 40
+    found = a_tip_read(
+        [an_event(1618, event_id=PR, pubkey=key(AUTHOR), created_at=1000,
+                  tags=[["c", root]])],
+        [(RELAY, an_event(1619, event_id="a" * 64, pubkey=key(STRANGER), created_at=2000,
+                          tags=[["E", PR], ["c", EARLIER]]))],
+        maintainers=(key(STRANGER),), maintainer_revisions=False,
     )
 
     assert found.commit == root
@@ -713,6 +745,37 @@ def test_a_root_that_never_answered_says_which_reads_were_made():
 
     assert found.commit == ""
     assert "no kind-1618 event" in found.error and "1 relay(s)" in found.error
+
+
+def test_the_tip_source_resolves_the_maintainers_the_pass_uses(monkeypatch):
+    """The seam the widened pass leaves open: the guard's tip read is handed the pass's own
+    list -- the announcement's maintainers unioned with `ngit.maintainers` -- and
+    `ngit.maintainer_revisions`, so a co-maintainer's revision re-opens the review *and* the
+    merge guard then reads the tip the reviewer approved."""
+    from hermes_nostr_gateway.ngit import RepoRef
+
+    announced = RepoRef(address="30617:" + "a" * 64 + ":test", relays=(RELAY,),
+                        maintainers=(key(STRANGER),))
+    seen: dict[str, object] = {}
+    named: list[str] = []
+
+    def read(root, *, relays, secret=None, maintainers=(), maintainer_revisions=True):
+        named.extend(maintainers)
+        seen.update(root=root, relays=tuple(relays),
+                    maintainer_revisions=maintainer_revisions)
+        return verdicts.Tip(commit=TIP)
+
+    monkeypatch.setattr(verdicts, "read_tip", read)
+    tip_of, why = verdicts.repository_tip_source(
+        {"ngit": {"maintainers": [REVIEWER.public_key().to_bech32()],
+                  "maintainer_revisions": False}},
+        announced, ".")
+
+    assert why == ""
+    assert tip_of is not None and tip_of(PR).commit == TIP
+    assert seen["root"] == PR and seen["relays"] == (RELAY,)
+    assert {as_hex(who) for who in named} == {key(REVIEWER), key(STRANGER)}
+    assert seen["maintainer_revisions"] is False
 
 
 def a_view_process(view: dict) -> SimpleNamespace:
@@ -750,7 +813,8 @@ def test_the_check_derives_the_tip_from_the_events_when_none_is_given(monkeypatc
     announced = RepoRef(address="30617:" + "a" * 64 + ":test", relays=(RELAY,))
     monkeypatch.setattr(verdicts, "repository_announcement", lambda repo: announced)
     monkeypatch.setattr(verdicts, "read_tip",
-                        lambda root, *, relays, secret=None: verdicts.Tip(commit=TIP))
+                        lambda root, *, relays, secret=None, maintainers=(),
+                        maintainer_revisions=True: verdicts.Tip(commit=TIP))
     seen: dict[str, object] = {}
 
     def view(pr, *, tips=None):

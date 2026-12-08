@@ -3151,6 +3151,14 @@ def test_the_label_vocabulary_is_a_config_default():
     assert ngit_config.BridgeConfig.from_config({"labels": False}).labels is False
 
 
+def test_the_maintainer_revision_rule_is_a_config_default():
+    """The YAML parse is what turns the widened default off: a key read under the wrong name
+    would leave a `maintainer_revisions: false` deployment on the widened rule."""
+    assert ngit_config.BridgeConfig.from_config({}).maintainer_revisions is True
+    assert ngit_config.BridgeConfig.from_config(
+        {"maintainer_revisions": False}).maintainer_revisions is False
+
+
 # -- one card per PR: a revision reopens it, never duplicates -----------------
 
 def pr_links(harness) -> list[dict]:

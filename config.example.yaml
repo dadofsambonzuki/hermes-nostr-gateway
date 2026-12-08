@@ -397,6 +397,10 @@ defaults:
 #   maintainers:                 # keys whose kind-1631/1632 status events are accepted;
 #     - npub1...                 # the repository announcement's own maintainers are added
 #                                # automatically, and an empty set accepts no merge
+#   maintainer_revisions: true   # a kind-1619 revision from any of those maintainers (the
+#                                # announcement's, or this list's) moves the PR's tip and so
+#                                # re-opens its review, and the merge guard reads the tip by
+#                                # the same rule; `false` accepts only the PR author's revision
 #   reviewers:                   # keys whose `Verdict:` comment can finish a review card, in
 #     - npub1...                 # addition to the repository's maintainers (who always count);
 #                                # name the reviewers who are not maintainers. The review key

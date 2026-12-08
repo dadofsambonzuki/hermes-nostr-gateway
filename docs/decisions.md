@@ -277,7 +277,8 @@ asking a person is the only option that is neither.
 A PR's author is gated as an issue's: a trusted npub or a repository maintainer gets a `ready`
 review card, and anyone else's PR is blocked with one question. A kind-1631/1632 status is accepted only from
 a maintainer (the announcement's own list, unioned with `ngit.maintainers`), a close also from the
-PR's author, and a kind-1619 revision only from the PR's author. A kind-1111 verdict is accepted
+PR's author, and a kind-1619 revision from the PR's author, or from any of those maintainers when
+`ngit.maintainer_revisions` is on (the default). A kind-1111 verdict is accepted
 only from `ngit.reviewers` (or the review key it is derived from), never from anyone who tags the
 PR. The allowlists are applied in the relay filter and checked again on the parsed event; an empty
 list trusts nobody, and a commit id that is not hex or a `created_at` in the future is dropped.
@@ -1736,9 +1737,10 @@ route that warned and merged anyway was the only way a merge happened at all.
 or of the kind-1618 root when it has no revision — exactly the rule `PrFeed.newest_tips`
 applies in the bridge's pass. `ngit_verdict.read_tip` reads just that PR (its root by id, its
 revisions by `#E`) and folds them through `newest_tips`, so the guard and the pass cannot
-disagree about which commit a PR is at; only a revision from the PR's own author counts, as
-in the pass. `read_view` carries the answer as `tip`, and `check_authorship` uses it when no
-explicit revision is given.
+disagree about which commit a PR is at: a revision counts from the PR's own author, or — with
+`ngit.maintainer_revisions` on (the default) — from any of the repository's maintainers, the
+same rule and the same list the pass resolves. `read_view` carries the answer as `tip`, and
+`check_authorship` uses it when no explicit revision is given.
 
 **`--tip` is an override, not the input.** It stays, because an operator checking a specific
 revision deliberately means exactly that comparison — `merge_pr.sh --tip <sha>` passes it

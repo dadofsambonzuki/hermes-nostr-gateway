@@ -302,8 +302,9 @@ class Sync:
         if self.config.prs and self.prs is not None:
             if not self.maintainers:
                 report.notes.append(
-                    "no maintainers known: merge/close statuses are ignored (add "
-                    "ngit.maintainers or announce the repository with maintainers)")
+                    "no maintainers known: merge/close statuses and maintainer revisions"
+                    " are ignored (add ngit.maintainers or announce the repository with"
+                    " maintainers)")
             if not self.reviewers:
                 report.notes.append(
                     "no reviewers known: verdicts are read from nobody and no card is "
@@ -1140,9 +1141,10 @@ class Sync:
             feed = with_statuses(feed, swept)
         # Then the trust rule, on everything the pass is about to act on: an applied status
         # is a maintainer's, a close a maintainer's or the PR author's, a revision the
-        # author's alone. A relay is not a trust boundary, so this is checked here as well
-        # as in the filter. Refused events are returned as timestamps: they are dealt with,
-        # as refusals, so the cursor may move past them.
+        # author's or -- with `maintainer_revisions` on, the default -- any maintainer's.
+        # A relay is not a trust boundary, so this is checked here as well as in the filter.
+        # Refused events are returned as timestamps: they are dealt with, as refusals, so
+        # the cursor may move past them.
         feed, refused = self._authorised_feed(feed, report)
         # An issue's resolution is the same read as a PR's applied record: a maintainer's
         # kind-1631 naming the issue root. It finishes the work card and tells the channel

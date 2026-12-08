@@ -33,6 +33,9 @@ ngit:
   max_prs: 10              # PR messages per poll; the rest wait for the next one
   maintainers: [npub1...] # keys whose 1631/1632 status events are accepted; the repo
                            # announcement's maintainers are added, and empty accepts none
+  maintainer_revisions: true  # a kind-1619 revision from any maintainer above (or the
+                           # announcement's) moves the PR's tip and re-opens its review, as
+                           # the merge guard reads it too; false accepts only the PR's author's
   reviewers: [npub1...]   # extra keys whose `Verdict:` comment may finish a card AND permit a
                            # merge, in addition to the repository's maintainers (who always
                            # count) and the review key (see "A merge needs a second signature"
@@ -72,8 +75,9 @@ announcement's own maintainers are unioned in) own kind-1631/1632 statuses, and 
 own kind-1111 verdicts — with the verdict list *inherited from the maintainers*, because whoever
 may push to a repository owns its PRs' word too. `ngit.reviewers` names the reviewers who are not
 maintainers, and the review role's own key is always in the list. Both are applied in the relay
-filter and again on the parsed event; `verdicts: false` trusts nobody. A revision is accepted only
-from the PR's own author.
+filter and again on the parsed event; `verdicts: false` trusts nobody. A revision is accepted
+from the PR's own author, or from any maintainer when `maintainer_revisions` is on (the
+default); `false` restores the root-author-only rule, on both the pass and the merge guard.
 
 The repository address is read from the checkout itself (`ngit repo --json`, the kind-30617
 coordinate). Nothing about a particular box is compiled in.
@@ -390,8 +394,9 @@ same branch and a revision all land on that one card; none of them makes a secon
   no card to reopen; an `applied` PR is final — a late update event cannot revive it, and the
   merge commit is written on the row as soon as the merge is seen, so a notice still queued
   does not leave a window; and a revision older than the tip the row already knows is a relay
-  replay, not news. **A revision is accepted only from the PR's own author**, and a merge
-  status only from a maintainer; a close may come from either. Those checks run on the
+  replay, not news. **A revision is accepted only from the PR's own author or, with
+  `maintainer_revisions` on (the default), from any of the repository's maintainers**, and a
+  merge status only from a maintainer; a close may come from either. Those checks run on the
   event's own `pubkey` as well as in the relay filter, and a future-dated event or a `c` tag
   that is not a hex commit is dropped before it can reach a card or a brief.
 - The task is titled `Review PR <first 8 of the root event id>: <subject>` and its body names

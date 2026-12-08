@@ -789,6 +789,7 @@ class RelayReads:
 
 
 def read_tip(pr_id: str, *, relays: Sequence[str], secret: Optional[str] = None,
+             maintainers: Sequence[str] = (), maintainer_revisions: bool = True,
              fetch: Optional[Callable[..., list[dict[str, Any]]]] = None,
              fetch_tagged: Optional[Callable[..., list[Any]]] = None) -> Tip:
     """The head the PR's own events name, read from the relays the PR lives on.
@@ -798,10 +799,14 @@ def read_tip(pr_id: str, *, relays: Sequence[str], secret: Optional[str] = None,
     page history to find a PR that has been quiet, and its answer would then depend on how
     busy the repository has been since -- not a property a merge gate may have.
 
-    Only a revision published by the PR's own author moves the tip, which is the rule the
-    pass applies when it folds its feed: a stranger's kind-1619 could otherwise pin a merge
-    to a commit nobody reviewed. The fold itself is `PrFeed.newest_tips`, the pass's own
-    rule, so the guard and the pass cannot disagree about which commit a PR is at.
+    A revision moves the tip when the pass would fold it: when its author is the PR's own,
+    or -- with `maintainer_revisions` on, the default -- one of `maintainers`, the keys the
+    pass resolves for the repository (the announcement's maintainers unioned with
+    `ngit.maintainers`). Anyone else's kind-1619 could otherwise pin a merge to a commit
+    nobody reviewed. The fold itself is `PrFeed.newest_tips`, the pass's own rule, so the
+    guard and the pass cannot disagree about which commit a PR is at; `maintainers` is the
+    pass's list for the same reason. An unreadable checkout contributes no maintainers,
+    which narrows the rule to the root author rather than widening it.
     """
     from .ngit import KIND_PR as ROOT_KIND  # noqa: PLC0415 - ngit imports this module; one level down
     from .ngit import KIND_PR_REVISION as MOVE_KIND
@@ -833,6 +838,9 @@ def read_tip(pr_id: str, *, relays: Sequence[str], secret: Optional[str] = None,
         return Tip(error=f"no kind-{ROOT_KIND} event {short(root)} answered from"
                          f" {len(urls)} relay(s)")
     owner = as_hex(str(found[0].get("pubkey") or ""))
+    trusted: set[str] = set()
+    if maintainer_revisions:
+        trusted = {who for who in (as_hex(key) for key in maintainers) if who}
     moves = []
     for _relay, event in revisions:
         if not isinstance(event, Mapping):
@@ -840,7 +848,8 @@ def read_tip(pr_id: str, *, relays: Sequence[str], secret: Optional[str] = None,
         move = revision_from_event(dict(event))
         if move is None or move.pr_id != root:
             continue
-        if owner and as_hex(move.author) != owner:
+        author = as_hex(move.author)
+        if owner and author != owner and author not in trusted:
             continue
         moves.append(move)
     proposal = pull_request_from_event(dict(found[0]))
@@ -848,7 +857,8 @@ def read_tip(pr_id: str, *, relays: Sequence[str], secret: Optional[str] = None,
     tip, at = feed.newest_tips().get(root, ("", 0))
     if not tip:
         return Tip(error=f"the PR's record names no tip: kind-{ROOT_KIND} {short(root)} has"
-                         " no commit, and no revision from its author names one")
+                         " no commit, and no revision from its author or a maintainer"
+                         " names one")
     return Tip(commit=tip, at=at)
 
 
@@ -978,14 +988,27 @@ def repository_tip_source(config: Mapping[str, Any], announcement: "RepoRef",
     Thin over `repository_relay_reads`, so the tip and the labels are read from one relay
     set: an approval's `Tip:` and the label that carries it cannot come from different views
     of the repository.
+
+    The rule that decides which revision moves the tip is the pass's, and so is the list it
+    decides against: the announcement's maintainers unioned with `ngit.maintainers`, exactly
+    as `cli._ngit_pass` resolves them for `Sync`, and `ngit.maintainer_revisions` for
+    whether a maintainer's revision counts at all. A checkout that could not be read
+    contributes no maintainers, which leaves the root author's word alone -- narrower, never
+    wider.
     """
+    from .ngit_config import BridgeConfig  # noqa: PLC0415 - same reason, one level down
+
     path = str(repo or ".")
     reads = repository_relay_reads(config, announcement)
     if reads.error:
         return None, f"{path}: {reads.error}"
+    ngit_cfg = BridgeConfig.from_config((config or {}).get("ngit"))
+    maintainers = tuple(dict.fromkeys((*ngit_cfg.maintainers, *announcement.maintainers)))
 
     def tip_of(root: str) -> Tip:
-        return read_tip(root, relays=reads.relays, secret=reads.secret)
+        return read_tip(root, relays=reads.relays, secret=reads.secret,
+                        maintainers=maintainers,
+                        maintainer_revisions=ngit_cfg.maintainer_revisions)
 
     return tip_of, ""
 
