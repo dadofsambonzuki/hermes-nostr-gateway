@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Sequence, TextIO
 
+from . import deps_ecosystems
 from .kanban import Board, BoardError
 from .ngit import board_path
 from .ngit_fold import event_hex
@@ -79,6 +80,9 @@ class DepsRepo:
     name: str
     owner: str
     branch: str = "main"
+    #: Which dependency ecosystem to bump in. `auto` reads it from the checkout; an explicit
+    #: name that the checkout does not provide is a configuration error, not a skip.
+    ecosystem: str = "auto"
 
     @property
     def address(self) -> str:
@@ -107,6 +111,16 @@ class DepsConfig:
     #: The profile that runs the review. A review card with no assignee is never
     #: dispatched, so this is never left empty when a board is set.
     review_assignee: str = DEFAULT_REVIEW_ASSIGNEE
+    #: `per-package` files one proposal per vulnerable package, which is how a dependency bot
+    #: should behave: a stalled review on one package cannot hold the others, and two bumps
+    #: merge in either order. `per-manifest` files one proposal per lockfile and is the
+    #: opt-in for a repository whose gates cannot be run once per package. This default, the
+    #: loader's and `config.example.yaml`'s are the same value on purpose: a deployed mode
+    #: the suite never constructs is a mode nobody tests.
+    proposals: str = "per-package"
+    #: Ceiling on proposals raised in one run, so a repository with forty advisories does
+    #: not file forty review cards. The remainder are named and picked up next run.
+    max_proposals: int = 5
 
     @property
     def files_tasks(self) -> bool:
@@ -117,9 +131,9 @@ class DepsConfig:
 _KEYS = {
     "repositories", "min_severity", "workspace", "state_dir", "log", "signer",
     "coordinator", "workflow", "open_prs", "commit_name", "commit_email", "board",
-    "review_assignee",
+    "review_assignee", "proposals", "max_proposals",
 }
-_REPO_KEYS = {"name", "owner", "branch"}
+_REPO_KEYS = {"name", "owner", "branch", "ecosystem"}
 
 
 def _text(raw: dict[str, Any], key: str, default: str = "") -> str:
@@ -152,7 +166,9 @@ def _repo(entry: Any, index: int) -> DepsRepo:
             f"{where}.name must be a plain directory name (letters, digits, . _ -): {name!r}")
     if not owner:
         raise DepsConfigError(f"{where}.owner is required (who published the repository)")
-    return DepsRepo(name=name, owner=owner, branch=_text(entry, "branch", "main") or "main")
+    return DepsRepo(name=name, owner=owner,
+                    branch=_text(entry, "branch", "main") or "main",
+                    ecosystem=_text(entry, "ecosystem", "auto") or "auto")
 
 
 def load_deps_config(cfg: dict[str, Any]) -> DepsConfig:
@@ -198,6 +214,17 @@ def load_deps_config(cfg: dict[str, Any]) -> DepsConfig:
         raise DepsConfigError(
             f"deps.board must be a board slug (lowercase letters, digits, . _ -): {board!r}")
     assignee = _text(raw, "review_assignee", DEFAULT_REVIEW_ASSIGNEE) or DEFAULT_REVIEW_ASSIGNEE
+    proposals = (_text(raw, "proposals", "per-package") or "per-package").strip().lower()
+    if proposals not in ("per-package", "per-manifest"):
+        raise DepsConfigError(
+            "deps.proposals must be per-package or per-manifest")
+    try:
+        max_proposals = int(raw.get("max_proposals", 5))
+    except (TypeError, ValueError):
+        raise DepsConfigError(
+            "deps.max_proposals must be a whole number") from None
+    if max_proposals < 1:
+        raise DepsConfigError("deps.max_proposals must be at least 1")
     return DepsConfig(
         repositories=repositories,
         min_severity=float(floor),
@@ -212,6 +239,8 @@ def load_deps_config(cfg: dict[str, Any]) -> DepsConfig:
         commit_email=_text(raw, "commit_email", DEFAULT_COMMIT_EMAIL) or DEFAULT_COMMIT_EMAIL,
         board=board,
         review_assignee=assignee,
+        proposals=proposals,
+        max_proposals=max_proposals,
     )
 
 
@@ -473,6 +502,9 @@ class Pipeline:
             self.env.update(env)
         self.failures: list[str] = []
         self._log_broken = False
+        #: Files a proposal touches, most identifying first. Set per repository so a
+        #: uv/cargo/go proposal commits its own lockfile instead of npm's.
+        self._paths: tuple[str, ...] = ("package-lock.json", "package.json")
 
     # -- reporting ----------------------------------------------------------
 
@@ -655,21 +687,32 @@ class Pipeline:
             return self.cfg.log
 
     def proposal_state(self, repo: DepsRepo, directory: Path) -> str:
-        lockfile = directory / "package-lock.json"
+        lockfile = directory / self._paths[0]
         try:
             return hashlib.sha256(lockfile.read_bytes()).hexdigest()
         except OSError:
             return ""
 
     def publish(self, repo: DepsRepo, directory: Path, branch: str, title: str,
-                description: str, proposal_hash: str) -> bool:
+                description: str, proposal_hash: str, *,
+                force: bool = False) -> bool:
+        # The last gate before anything leaves the box. Callers check this before they
+        # commit, so a refusal here is a second lock on the same door: a path added later
+        # that forgets to ask still cannot push on a dry run or with `open_prs: false`.
+        if self.dry_run:
+            self.say(f"    dry run: would push {branch}")
+            return False
+        if not self.cfg.open_prs:
+            self.say(f"    deps.open_prs is false: {branch} ready, not pushed")
+            return False
         configured = self.run_cmd(["git", "config", "nostr.signer", self.cfg.signer],
                                   cwd=directory, timeout=60, to_log=True)
         if not configured.ok:
             self.say(f"    cannot set nostr.signer ({configured.detail()})")
             self.failures.append(f"{repo.name}: signer not set")
             return False
-        pushed = self.run_cmd(["git", "push", "-o", f"title={title}",
+        pushed = self.run_cmd(["git", "push", *( ["--force"] if force else [] ),
+                               "-o", f"title={title}",
                                "-o", f"description={description}", "-u", "origin", branch],
                               cwd=directory, timeout=400, to_log=True)
         if not pushed.ok:
@@ -938,8 +981,9 @@ class Pipeline:
         proposal.subject = entry["subject"]
         proposal.author = entry["author"]
         if (self.cfg.files_tasks and previous is not None and previous.task_id
-                and previous.pr_id == proposal.pr_id and previous.commit
-                and previous.commit != proposal.commit):
+                and (previous.pr_id == proposal.pr_id
+                     or previous.branch == proposal.branch)
+                and previous.commit and previous.commit != proposal.commit):
             self.note_revision(repo, previous, proposal)
         proposal.task_id = self.file_task(repo, proposal) or (
             previous.task_id if previous is not None
@@ -997,6 +1041,9 @@ class Pipeline:
         directory = self.cfg.workspace / repo.name
         if not self.checkout(repo, directory):
             return
+        # Back to npm's files: a previous repository in this run may have set them to its own
+        # lockfile, and this one must not commit that instead of its own.
+        self._paths = ("package-lock.json", "package.json")
         # The last proposal first: a merge that landed since the last run finishes its card,
         # a withdrawn one parks it, and an open one is returned so this run's scan can file
         # its card with the numbers it measures.
@@ -1008,10 +1055,13 @@ class Pipeline:
             before = self.scan(directory, work / "before.json")
             self.say(f"    findings at or above {self.cfg.min_severity:g}: {before}")
 
+            if self.cfg.proposals == "per-package":
+                self._per_package(repo, directory, work, before, outstanding)
+                return
+
             if not ((directory / "package.json").exists()
                     and (directory / "package-lock.json").exists()):
-                self.say("    no npm lockfile here, nothing to bump")
-                self.restore(repo, directory)
+                self._other_ecosystem(repo, directory, work, before, outstanding)
                 return
 
             fixed = self.run_cmd(
@@ -1061,7 +1111,14 @@ class Pipeline:
                 self.restore(repo, directory)
                 return
 
-            branch = f"pr/deps-{dt.datetime.now(dt.timezone.utc).date().isoformat()}"
+            morph = self._morph_branch(directory, outstanding)
+            if morph == "":
+                self.say("    open proposal is approved; leaving it for the merge"
+                         " rather than invalidating the verdict")
+                self.restore(repo, directory)
+                return
+            branch = morph or (
+                f"pr/deps-{dt.datetime.now(dt.timezone.utc).date().isoformat()}")
             title = f"Dependency bumps ({dt.datetime.now(dt.timezone.utc).date().isoformat()})"
             description = (f"Bump vulnerable dependencies, as reported by the scan. "
                            f"osv-scanner found {_count(before, 'finding')} at or above CVSS "
@@ -1087,10 +1144,344 @@ class Pipeline:
                 return
 
             self.commit(repo, directory, branch, self._message(before, changed, after))
-            if self.publish(repo, directory, branch, title, description, proposal_hash):
+            if self.publish(repo, directory, branch, title, description, proposal_hash,
+                            force=bool(morph)):
+                if morph and outstanding is not None:
+                    self._close_superseded(directory, outstanding, branch)
                 self.say(f"    pushed {branch} ({before} -> {after} findings)")
                 self.record_published(repo, directory, branch, before=before, after=after,
                                       clears=cleared)
+
+    def _other_ecosystem(self, repo: DepsRepo, directory: Path, work: Path,
+                         before: str, outstanding: Optional[Proposal] = None) -> None:
+        """A uv, Cargo or Go repository: bump what the scan named, gate it, propose it."""
+        try:
+            ecosystem = deps_ecosystems.resolve(directory, repo.ecosystem)
+        except deps_ecosystems.EcosystemError as exc:
+            self.say(f"    {exc}")
+            self.restore(repo, directory)
+            return
+        if ecosystem is None:
+            self.say("    no supported lockfile here (npm, uv, cargo, go)")
+            self.restore(repo, directory)
+            return
+        self._paths = ecosystem.files
+        report = work / "before.json"
+        packages = deps_ecosystems.fixed_packages(report, self.cfg.min_severity)
+        # `fixed_packages` lists a package whose advisories name no fixed version as
+        # `(package, None)`. A fixer given no version takes the newest release instead of
+        # the advisory's fix, which is the unpinned jump the table calls a human decision:
+        # so those are reported and left alone, never bumped.
+        pinned = [(package, version) for package, version in packages if version]
+        unpinned = [package for package, version in packages if not version]
+        if unpinned:
+            self.say(f"    no fixed version for {', '.join(unpinned)}: reported, not upgraded")
+        if not pinned:
+            self.say("    no upgrades available (the scan named no fixed version)")
+            self.restore(repo, directory)
+            return
+        for package, version in pinned:
+            for argv in ecosystem.fix_commands(package, version):
+                bumped = self.run_cmd(list(argv), cwd=directory, timeout=900, to_log=True)
+                if not bumped.ok:
+                    self.say(f"    could not bump {package} ({bumped.detail()})")
+                    self.restore(repo, directory)
+                    return
+        diff = self.run_cmd(["git", "diff", "--quiet", "--", *self._paths],
+                            cwd=directory, timeout=60)
+        if diff.ok:
+            self.say("    no upgrades available (nothing changed after the bump)")
+            self.restore(repo, directory)
+            return
+        after = self.scan(directory, work / "after.json")
+        changed = self._numstat(directory)
+        cleared = cleared_advisories(report, work / "after.json", self.cfg.min_severity)
+        self.say(f"    proposal changes {before} -> {after} findings (diff {changed})")
+        build_log = work / "build.log"
+        gates = ecosystem.gates(directory)
+        for gate in gates:
+            with open(build_log, "a", encoding="utf-8") as sink:
+                result = self.run_cmd(list(gate), cwd=directory, timeout=1800, stdout=sink)
+            if not result.ok:
+                kept = self._keep_build_log(repo, build_log)
+                self.say(f"    gates FAILED at {' '.join(gate)!r} - discarding the bump "
+                         f"(see {kept})")
+                self.restore(repo, directory)
+                return
+        self.say("    gates passed (" + ", ".join(" ".join(gate) for gate in gates) + ")")
+        proposal_hash = self.proposal_state(repo, directory)
+        state_file = self.cfg.state_dir / f"last-{repo.name}"
+        try:
+            previous = state_file.read_text().strip()
+        except OSError:
+            previous = ""
+        if previous and previous == proposal_hash:
+            self.say("    same proposal as the last run - not repeating it")
+            if outstanding is not None:
+                # The proposal is still open, so this is its card: the numbers are the
+                # ones this run just measured, which are the same bump.
+                outstanding.findings_before, outstanding.findings_after = before, after
+                outstanding.clears = cleared
+                outstanding.task_id = (self.file_task(repo, outstanding)
+                                       or outstanding.task_id)
+                self.save_proposal(repo, outstanding)
+            self.restore(repo, directory)
+            return
+        morph = self._morph_branch(directory, outstanding)
+        if morph == "":
+            self.say("    open proposal is approved; leaving it for the merge rather"
+                     " than invalidating the verdict")
+            self.restore(repo, directory)
+            return
+        today = dt.datetime.now(dt.timezone.utc).date().isoformat()
+        branch = morph or f"pr/deps-{today}"
+        title = f"Dependency bumps ({today})"
+        description = (
+            f"Bump vulnerable dependencies, as reported by the scan. osv-scanner found "
+            f"{before} finding(s) at or above CVSS {self.cfg.min_severity:g}; this proposal "
+            f"leaves {after}. Gates passed ({', '.join(' '.join(g) for g in gates)})."
+            + (f" Clears: {cleared}" if cleared else ""))
+        if self.dry_run:
+            self.say(f"    dry run: would push {branch} ({before} -> {after} findings)")
+            if cleared:
+                self.say(f"    dry run: would clear: {cleared}")
+            self.restore(repo, directory)
+            return
+        if not self.cfg.open_prs:
+            self.say(f"    deps.open_prs is false: {branch} ready, not pushed")
+            self.restore(repo, directory)
+            return
+        if not self.cfg.signer:
+            self.say("    no signer configured, cannot publish")
+            self.failures.append(f"{repo.name}: no signer")
+            self.restore(repo, directory)
+            return
+        self.commit(repo, directory, branch, self._message(before, changed, after))
+        if self.publish(repo, directory, branch, title, description, proposal_hash,
+                        force=bool(morph)):
+            if morph and outstanding is not None:
+                self._close_superseded(directory, outstanding, branch)
+            self.say(f"    pushed {branch} ({before} -> {after} findings)")
+            self.record_published(repo, directory, branch, before=before, after=after,
+                                  clears=cleared)
+
+    def _package_state(self, repo: DepsRepo) -> dict[str, dict[str, str]]:
+        """What this bot knows about each package it has proposed for this repository.
+
+        Keyed `ecosystem:package`, so a bump recorded before the widening still reads as its
+        own package and a rename cannot collide with another ecosystem's.
+        """
+        path = self.cfg.state_dir / f"packages-{repo.name}.json"
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(key): value for key, value in data.items() if isinstance(value, dict)}
+
+    def save_package_state(self, repo: DepsRepo, state: dict[str, dict[str, str]]) -> None:
+        path = self.cfg.state_dir / f"packages-{repo.name}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+        tmp.replace(path)
+
+    def _per_package(self, repo: DepsRepo, directory: Path, work: Path, before: str,
+                     outstanding: Optional[Proposal]) -> None:
+        """One proposal per vulnerable package — the shape a dependency bot should have.
+
+        Each bump lives on its own branch, so a review that stalls on one package cannot
+        hold the others, and an advisory on an untouched package is a new proposal rather
+        than a re-cut of the one already in the queue. A package with no fixed version is
+        reported, never force-upgraded: a major jump is a human decision.
+        """
+        try:
+            ecosystem = deps_ecosystems.resolve(directory, repo.ecosystem)
+        except deps_ecosystems.EcosystemError as exc:
+            self.say(f"    {exc}")
+            self.restore(repo, directory)
+            return
+        if ecosystem is None:
+            self.say("    no supported lockfile here (npm, uv, cargo, go)")
+            self.restore(repo, directory)
+            return
+        self._paths = ecosystem.files
+        packages = deps_ecosystems.fixed_packages(work / "before.json", self.cfg.min_severity)
+        if not packages:
+            self.say("    no upgrades available (the scan named no fixed version)")
+            self.restore(repo, directory)
+            return
+        state = self._package_state(repo)
+        try:
+            open_branches = self.proposals(directory)
+        except DepsError:
+            open_branches = {}
+        published = 0
+        deferred: list[str] = []
+        for package, version in packages:
+            label = f"{ecosystem.name}:{package}"
+            if not version:
+                self.say(f"    {package}: no fixed version - a human decision, not a bump")
+                continue
+            branch = f"pr/deps-{ecosystem.name}-{deps_ecosystems.slug(package)}"
+            known = state.get(label) or {}
+            if branch in open_branches and known.get("version") == version:
+                self.say(f"    {package}: {version} already open on {branch}")
+                continue
+            # An open proposal on this branch may already carry a verdict. A re-push moves
+            # the tip, and the merge route only accepts a verdict whose `Tip:` matches the
+            # head, so re-cutting an approved proposal throws away a review that was waiting
+            # on a merge. Leave it for the merge and say so; a stale version is the next
+            # run's problem, not a reason to invalidate a person's approval.
+            previous_pr = str((open_branches.get(branch) or {}).get("pr_id") or "")
+            if previous_pr and self._proposal_approved(directory, previous_pr):
+                self.say(f"    {package}: {branch} is approved; leaving it for the merge")
+                continue
+            if published >= self.cfg.max_proposals:
+                deferred.append(package)
+                continue
+            if not self.checkout(repo, directory):
+                self.restore(repo, directory)
+                return
+            bump_failed = ""
+            for argv in ecosystem.fix_commands(package, version):
+                bumped = self.run_cmd(list(argv), cwd=directory, timeout=900, to_log=True)
+                if not bumped.ok:
+                    bump_failed = " ".join(argv)
+                    break
+            if bump_failed:
+                self.say(f"    {package}: could not bump ({bump_failed} failed)")
+                self._discard_bump(directory)
+                continue
+            untouched = self.run_cmd(["git", "diff", "--quiet", "--", *self._paths],
+                                     cwd=directory, timeout=60)
+            if untouched.ok:
+                self.say(f"    {package}: nothing changed after the bump")
+                continue
+            gates = ecosystem.gates(directory)
+            failed_gate = ""
+            for gate in gates:
+                result = self.run_cmd(list(gate), cwd=directory, timeout=1800, to_log=True)
+                if not result.ok:
+                    failed_gate = " ".join(gate)
+                    break
+            if failed_gate:
+                self.say(f"    {package}: gates failed at {failed_gate!r} - discarding the bump")
+                self._discard_bump(directory)
+                continue
+            if self.dry_run:
+                self.say(f"    dry run: would push {branch} ({package} -> {version})")
+                self._discard_bump(directory)
+                continue
+            if not self.cfg.open_prs:
+                self.say(f"    deps.open_prs is false: {branch} ready, not pushed")
+                self._discard_bump(directory)
+                continue
+            if not self.cfg.signer:
+                self.say("    no signer configured, cannot publish")
+                self._discard_bump(directory)
+                self.failures.append(f"{repo.name}: no signer")
+                break
+            digest = self.proposal_state(repo, directory)
+            title = f"Bump {package} to {version}"
+            description = (
+                f"{package} to {version}, clearing what osv-scanner reported at or above CVSS "
+                f"{self.cfg.min_severity:g}. Gates passed: "
+                f"{', '.join(' '.join(gate) for gate in gates)}.")
+            self.commit(repo, directory, branch, title)
+            if not self.publish(repo, directory, branch, title, description, digest,
+                                force=bool(previous_pr)):
+                continue
+            if previous_pr:
+                # A re-push publishes a second proposal event on the same branch; the first
+                # one would otherwise sit open forever, listing the same subject twice.
+                self._close_superseded(directory,
+                                       Proposal(branch=branch, pr_id=previous_pr), branch)
+            # The card and the record the reconcile path reads back: a per-package proposal
+            # is a proposal like any other and owes the same one card per PR root. The
+            # numbers are measured from this bump's tree, not assumed: the scan is the same
+            # one the run started with, taken again with the package bumped.
+            after = self.scan(directory, work / f"after-{deps_ecosystems.slug(package)}.json")
+            cleared = cleared_advisories(work / "before.json",
+                                         work / f"after-{deps_ecosystems.slug(package)}.json",
+                                         self.cfg.min_severity)
+            recorded = self.record_published(repo, directory, branch, before=before,
+                                             after=after, clears=cleared)
+            state[label] = {"version": version, "hash": digest, "branch": branch}
+            if recorded is not None and recorded.pr_id:
+                state[label]["pr_id"] = recorded.pr_id
+            self.save_package_state(repo, state)
+            published += 1
+            self.say(f"    {package} -> {version} on {branch}")
+        if deferred:
+            self.say(f"    deferred to the next run ({self.cfg.max_proposals} per run): "
+                     + ", ".join(deferred))
+        self.restore(repo, directory)
+
+    def _discard_bump(self, directory: Path) -> None:
+        """Return the manifests a failed bump touched to their committed state.
+
+        The per-package loop reuses one checkout, and `checkout()` resets the *branch* to
+        `origin/main`, not the working tree: a bump left in place is carried into the next
+        package, whose commit then contains a change its gates never saw on its own. The
+        fixer is what changed these paths, so they are what goes back -- including a
+        lockfile it created, which `git checkout` alone would leave as an untracked file.
+        """
+        self.run_cmd(["git", "checkout", "--", *self._paths], cwd=directory, timeout=60)
+        self.run_cmd(["git", "clean", "-f", "--", *self._paths], cwd=directory, timeout=60)
+
+    def _close_superseded(self, directory: Path, previous: Proposal,
+                          branch: str) -> None:
+        """Close the proposal event this run's re-push has replaced.
+
+        A re-push publishes a *new* proposal event for the same branch, so the queue would
+        otherwise list the same subject twice and leave a reviewer to work out which tip is
+        real. Closing is the author's own action; failing to close is a note, not a crash.
+        """
+        if not previous.pr_id:
+            return
+        closed = self.run_cmd(
+            ["ngit", "pr", "close", previous.pr_id,
+             "--reason", f"superseded by a re-push of {branch}"],
+            cwd=directory, timeout=180, to_log=True)
+        if not closed.ok:
+            self.say(f"    could not close the superseded proposal "
+                     f"{previous.pr_id[:8]} ({closed.detail()})")
+            self.failures.append(
+                f"superseded proposal {previous.pr_id[:8]} left open")
+
+    def _proposal_approved(self, directory: Path, pr_id: str) -> bool:
+        """True when the queue already carries an approval on this proposal.
+
+        A re-push moves the tip, and the merge route only accepts a verdict whose `Tip:`
+        matches the head — so morphing an approved proposal throws away a review that was
+        waiting on a merge. Better to leave it alone for a day and say so.
+        """
+        if not pr_id:
+            return False
+        viewed = self.run_cmd(["ngit", "pr", "view", pr_id, "--json"], cwd=directory,
+                              timeout=180)
+        if not viewed.ok:
+            return False
+        data = _document(viewed.stdout)
+        if not isinstance(data, dict):
+            return False
+        labels = {str(label).lower() for label in (data.get("labels") or [])}
+        return "approved" in labels and "changes-requested" not in labels
+
+    def _morph_branch(self, directory: Path,
+                      outstanding: Optional[Proposal]) -> Optional[str]:
+        """The open proposal's branch when this run should revise it, else None.
+
+        Returns "" to mean "hold": an approved proposal is left for its merge. A distinct
+        value from None so the caller can tell "open a new branch" from "do nothing".
+        """
+        if outstanding is None or not outstanding.branch:
+            return None
+        if self._proposal_approved(directory, outstanding.pr_id):
+            return ""
+        return outstanding.branch
 
     def trigger(self, repo: DepsRepo, directory: Path) -> None:
         """Ask for this week's signed scan, whatever the bump result turns out to be."""
@@ -1109,7 +1500,7 @@ class Pipeline:
         if not renamed.ok:
             self.run_cmd(["git", "checkout", "--quiet", "-B", branch], cwd=directory,
                          timeout=60, to_log=True)
-        self.run_cmd(["git", "add", "package-lock.json", "package.json"], cwd=directory,
+        self.run_cmd(["git", "add", *self._paths], cwd=directory,
                      timeout=60, to_log=True)
         self.run_cmd(["git", "commit", "--quiet", "-m", message], cwd=directory, timeout=120,
                      to_log=True,
@@ -1127,8 +1518,8 @@ class Pipeline:
             "and\nwas validated against the repository's own gates before being proposed.\n")
 
     def _numstat(self, directory: Path) -> str:
-        diff = self.run_cmd(["git", "diff", "--numstat", "--", "package-lock.json",
-                             "package.json"], cwd=directory, timeout=60)
+        diff = self.run_cmd(["git", "diff", "--numstat", "--", *self._paths],
+                            cwd=directory, timeout=60)
         parts = []
         for line in diff.stdout.splitlines():
             fields = line.split("\t")
