@@ -12,6 +12,7 @@ import datetime as dt
 import io
 import json
 import re
+import shutil
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -186,10 +187,19 @@ QUIET = "#!/bin/sh\nexit 0\n"
 @pytest.fixture()
 def checkout(tmp_path):
     """A bare origin, a seed commit, and the bot's clone under its workspace."""
-    tools = tmp_path / "tools"
-    tools.mkdir()
-    for name, body in (("osv-scanner", OSV), ("npm", QUIET), ("npx", QUIET), ("node", QUIET)):
-        script = tools / name
+    return a_repository(
+        tmp_path,
+        {"package.json": '{"name":"example","version":"1.0.0"}\n',
+         "package-lock.json": '{"lockfileVersion":3,"packages":{}}\n'},
+        {"osv-scanner": OSV, "npm": QUIET, "npx": QUIET, "node": QUIET})
+
+
+def a_repository(tmp_path, files: dict[str, str], tools: dict[str, str]):
+    """A bare origin, a seed commit holding *files*, and the bot's clone under its workspace."""
+    tool_dir = tmp_path / "tools"
+    tool_dir.mkdir(parents=True)
+    for tool, body in tools.items():
+        script = tool_dir / tool
         script.write_text(body)
         script.chmod(0o755)
 
@@ -201,8 +211,10 @@ def checkout(tmp_path):
     subprocess.run(["git", "-C", str(origin), "config", "receive.advertisePushOptions", "true"],
                    check=True)
     subprocess.run(["git", "init", "--quiet", "-b", "main", str(seed)], check=True)
-    (seed / "package.json").write_text('{"name":"example","version":"1.0.0"}\n')
-    (seed / "package-lock.json").write_text('{"lockfileVersion":3,"packages":{}}\n')
+    for name, body in files.items():
+        path = seed / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
     env = {"GIT_AUTHOR_NAME": "seed", "GIT_AUTHOR_EMAIL": "seed@example",
            "GIT_COMMITTER_NAME": "seed", "GIT_COMMITTER_EMAIL": "seed@example"}
     subprocess.run(["git", "add", "."], cwd=seed, check=True)
@@ -215,7 +227,7 @@ def checkout(tmp_path):
     workspace.mkdir()
     subprocess.run(["git", "clone", "--quiet", str(origin), str(workspace / "example-repo")],
                    check=True)
-    return tools, workspace, seed
+    return tool_dir, workspace, seed
 
 
 def config(checkout, tmp_path, **overrides):
@@ -227,6 +239,10 @@ def config(checkout, tmp_path, **overrides):
         log=tmp_path / "deps.log",
         signer=SIGNER,
         coordinator=COORDINATOR,
+        # These tests pin the per-manifest (npm) path; the deployed default is per-package
+        # and has its own tests below, which name it explicitly. Both modes are constructed
+        # by this suite on purpose: a default the tests never build is a mode nobody tests.
+        proposals="per-manifest",
     )
     raw.update(overrides)
     return DepsConfig(**raw)
@@ -340,6 +356,225 @@ def test_a_passing_run_leaves_no_build_log_behind(checkout, tmp_path):
     assert run_deps(cfg, dry_run=True, out=out, env=env_for(checkout)) == 0
     assert "gates passed" in out.getvalue()
     assert not (cfg.state_dir / "build-example-repo.log").exists()
+
+
+# -- the pipeline in a checkout that is not npm --------------------------------
+#
+# The table is pinned by `test_deps_ecosystems`; these pin its consumer. Every test above
+# builds an npm-shaped checkout, which is how a dry run that pushed, an `open_prs: false`
+# that published, a no-fix advisory that was force-upgraded and an empty `_numstat` all
+# survived a green suite. One run per ecosystem is what exercises `_other_ecosystem` whole.
+
+#: What each ecosystem's checkout holds, the tool that bumps it, and which of that tool's
+#: subcommands is a bump (the rest are the gates the pipeline asks it for).
+OTHER = {
+    "uv": {"files": {"uv.lock": '{"version": 1}\n',
+                     "pyproject.toml": '[project]\nname = "example"\n'},
+           "tool": "uv", "bump": "lock", "lockfile": "uv.lock"},
+    "cargo": {"files": {"Cargo.lock": "# This file is automatically @generated.\n",
+                        "Cargo.toml": '[package]\nname = "example"\n'},
+              "tool": "cargo", "bump": "update", "lockfile": "Cargo.lock"},
+    "go": {"files": {"go.mod": "module example.com/example\n\ngo 1.22\n", "go.sum": ""},
+           "tool": "go", "bump": "get|mod", "lockfile": "go.sum"},
+}
+
+
+def scan_with(fixed: str | None, *, fix: str = "") -> str:
+    """`osv-scanner`: one finding, and none once a bump has left `.fixed` behind.
+
+    A *fix* name adds npm's `fix` verb, which edits that file: the npm path needs it when a
+    run holds both an npm and a non-npm repository.
+    """
+    events = [{"introduced": "0"}] + ([{"fixed": fixed}] if fixed else [])
+    found = json.dumps({"results": [{"packages": [{
+        "package": {"name": "left-pad", "version": "1.0.0"},
+        "groups": [{"max_severity": "9.0", "ids": ["GHSA-test-0001"]}],
+        "vulnerabilities": [{"id": "GHSA-test-0001",
+                             "affected": [{"ranges": [{"events": events}]}]}],
+    }]}]})
+    cleared = json.dumps({"results": []})
+    fixer = (f"  fix)\n    printf '\\n// bumped\\n' >> {fix}\n    : > .fixed\n    ;;\n"
+             if fix else "")
+    return (
+        "#!/bin/sh\nset -eu\n"
+        'case "$1" in\n'
+        "  scan)\n"
+        '    out=""\n'
+        "    while [ $# -gt 0 ]; do\n"
+        '      if [ "$1" = "--output-file" ]; then out="$2"; fi\n'
+        "      shift\n"
+        "    done\n"
+        "    if [ -f .fixed ]; then\n"
+        f"      printf '%s' '{cleared}' > \"$out\"\n"
+        "    else\n"
+        f"      printf '%s' '{found}' > \"$out\"\n"
+        "    fi\n"
+        "    ;;\n"
+        f"{fixer}"
+        "esac\n"
+        "exit 0\n")
+
+
+def bump_stub(bump: str, lockfile: str) -> str:
+    """A stand-in for `uv`/`cargo`/`go`: a bump edits the lockfile, a gate does nothing.
+
+    `.fixer` records every command that bumped something, so a test can say the fixer was
+    never run at all -- which is the difference between "reported" and "force-upgraded".
+    """
+    return (
+        "#!/bin/sh\nset -eu\n"
+        'case "$1" in\n'
+        f"  {bump})\n"
+        f"    printf '\\n# bumped\\n' >> {lockfile}\n"
+        "    : > .fixed\n"
+        "    printf '%s\\n' \"$*\" >> .fixer\n"
+        "    ;;\n"
+        "  *)\n"
+        "    printf '%s\\n' \"$*\" >> .gate\n"
+        "    ;;\n"
+        "esac\n"
+        "exit 0\n")
+
+
+def other_repo(tmp_path, ecosystem: str, *, fixed: str | None = "1.0.1"):
+    """The miniature repository in *ecosystem*, with a stub scanner and a stub fixer."""
+    spec = OTHER[ecosystem]
+    return a_repository(
+        tmp_path, dict(spec["files"]),
+        {"osv-scanner": scan_with(fixed),
+         spec["tool"]: bump_stub(spec["bump"], spec["lockfile"])})
+
+
+@pytest.fixture(params=sorted(OTHER))
+def other_checkout(request, tmp_path):
+    return other_repo(tmp_path, request.param)
+
+
+def test_a_dry_run_of_another_ecosystem_writes_nothing(other_checkout, tmp_path):
+    cfg = config(other_checkout, tmp_path)
+    repo = cfg.workspace / "example-repo"
+    before = head(repo)
+
+    out = io.StringIO()
+    assert run_deps(cfg, dry_run=True, out=out, env=env_for(other_checkout)) == 0
+    text = out.getvalue()
+
+    assert "findings at or above 7: 1" in text
+    # The diff is the bump's own lockfile, not npm's two names: empty before `_numstat`
+    # read `self._paths`.
+    assert re.search(r"proposal changes 1 -> 0 findings \(diff \d+\+\d+\)", text), text
+    assert "gates passed" in text
+    assert "dry run: would push pr/deps-" in text
+    assert "GHSA-test-0001" in text
+    # No write anywhere: back at the origin tip, no proposal branch, no state.
+    assert head(repo) == before
+    assert branches(repo) == ["main", "work/deps"]
+    assert not (tmp_path / "state").exists()
+
+
+def test_open_prs_false_publishes_nothing_in_another_ecosystem(other_checkout, tmp_path):
+    cfg = config(other_checkout, tmp_path, open_prs=False)
+    repo = cfg.workspace / "example-repo"
+    before = head(repo)
+
+    out = io.StringIO()
+    assert run_deps(cfg, out=out, env=env_for(other_checkout)) == 0
+    text = out.getvalue()
+
+    assert "deps.open_prs is false" in text
+    assert "ready, not pushed" in text
+    assert head(repo) == before
+    assert branches(repo) == ["main", "work/deps"]
+    assert not (tmp_path / "state").exists()
+
+
+@pytest.mark.parametrize("ecosystem", sorted(OTHER))
+def test_a_no_fix_advisory_is_reported_and_not_force_upgraded(ecosystem, tmp_path):
+    checkout = other_repo(tmp_path, ecosystem, fixed=None)
+    cfg = config(checkout, tmp_path)
+    repo = cfg.workspace / "example-repo"
+    before = head(repo)
+
+    out = io.StringIO()
+    assert run_deps(cfg, out=out, env=env_for(checkout)) == 0
+    text = out.getvalue()
+
+    assert "no fixed version for left-pad: reported, not upgraded" in text
+    # The fixer is never run without a version to pin: an unpinned bump would take the
+    # newest release, which is the human decision the table refuses to make.
+    assert not (repo / ".fixer").exists()
+    assert head(repo) == before
+    assert branches(repo) == ["main", "work/deps"]
+    assert not (tmp_path / "state").exists()
+
+
+@pytest.mark.parametrize("ecosystem", sorted(OTHER))
+def test_another_ecosystems_proposal_reports_the_diff_it_makes(ecosystem, tmp_path):
+    spec = OTHER[ecosystem]
+    checkout = other_repo(tmp_path, ecosystem)
+    prs = tmp_path / "prs.json"
+    branch = f"pr/deps-{today()}"
+    prs.write_text(prs_document(branch))
+    install_ngit(checkout, prs)
+    cfg = config(checkout, tmp_path)
+    repo = cfg.workspace / "example-repo"
+
+    out = io.StringIO()
+    assert run_deps(cfg, out=out, env=env_for(checkout)) == 0, out.getvalue()
+    text = out.getvalue()
+
+    assert f"pushed {branch}" in text
+    assert re.search(r"proposal changes 1 -> 0 findings \(diff \d+\+\d+\)", text), text
+    # The commit message's "This changes …" is the ecosystem's lockfile, not npm's files.
+    body = subprocess.run(["git", "log", "-1", "--format=%B"], cwd=repo, check=True,
+                          capture_output=True, text=True).stdout
+    assert re.search(r"This changes \d+\+\d+, which leaves 0 of them outstanding", body), body
+    shown = subprocess.run(["git", "show", "--stat", "--format=", "HEAD"], cwd=repo,
+                           check=True, capture_output=True, text=True).stdout
+    assert spec["lockfile"] in shown, shown
+    # And the bump pinned the advisory's fix rather than taking the newest release.
+    fixer = (repo / ".fixer").read_text().strip()
+    assert ("left-pad==1.0.1" if ecosystem == "uv"
+            else "--precise 1.0.1" if ecosystem == "cargo"
+            else "left-pad@v1.0.1") in fixer, fixer
+
+
+def test_one_run_bumps_each_repository_in_its_own_files(tmp_path):
+    """A uv repository must not leave the npm path holding uv's lockfile names."""
+    uv = a_repository(tmp_path / "uv", OTHER["uv"]["files"],
+                      {"osv-scanner": scan_with("1.0.1", fix="package-lock.json"),
+                       "uv": bump_stub("lock", "uv.lock")})
+    npm = a_repository(
+        tmp_path / "npm",
+        {"package.json": '{"name":"example","version":"1.0.0"}\n',
+         "package-lock.json": '{"lockfileVersion":3,"packages":{}}\n'},
+        {"npm": QUIET, "npx": QUIET, "node": QUIET})
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    shutil.move(str(uv[1] / "example-repo"), str(workspace / "uv-repo"))
+    shutil.move(str(npm[1] / "example-repo"), str(workspace / "npm-repo"))
+
+    prs = tmp_path / "prs.json"
+    prs.write_text(prs_document(f"pr/deps-{today()}"))
+    install_ngit((uv[0], workspace, uv[2]), prs)
+    cfg = config((uv[0], workspace, uv[2]), tmp_path,
+                 repositories=(DepsRepo("uv-repo", OWNER, "main"),
+                               DepsRepo("npm-repo", OWNER, "main")))
+
+    out = io.StringIO()
+    assert run_deps(cfg, out=out, env={"PATH": f"{uv[0]}:{npm[0]}:/usr/bin:/bin"}) == 0, \
+        out.getvalue()
+
+    assert out.getvalue().count("pushed pr/deps-") == 2, out.getvalue()
+    for name, lockfile in (("uv-repo", "uv.lock"), ("npm-repo", "package-lock.json")):
+        repo = workspace / name
+        ahead = subprocess.run(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=repo,
+                               check=True, capture_output=True, text=True).stdout.strip()
+        assert ahead == "1", (name, ahead)
+        shown = subprocess.run(["git", "show", "--name-only", "--format=", "HEAD"], cwd=repo,
+                               check=True, capture_output=True, text=True).stdout
+        assert lockfile in shown, (name, shown)
 
 
 # -- the board: one card per proposal, completed by the merge ------------------
@@ -539,6 +774,34 @@ def test_a_second_run_of_the_scan_files_no_second_task(checkout, board, tmp_path
     assert rows(board, "select count(*) from task_comments") == [(0,)]
 
 
+@pytest.mark.parametrize("ecosystem", sorted(OTHER))
+def test_an_open_non_npm_proposal_still_files_its_card_when_a_board_appears(ecosystem, board,
+                                                                           tmp_path):
+    """The same-proposal branch refreshes the card for every ecosystem, not only npm."""
+    checkout = other_repo(tmp_path, ecosystem)
+    prs = tmp_path / "prs.json"
+    branch = f"pr/deps-{today()}"
+    prs.write_text(prs_document(branch))
+    install_ngit(checkout, prs)
+
+    # First run: no board configured, so the proposal is pushed and nothing is filed.
+    first = config(checkout, tmp_path)
+    assert run_deps(first, out=io.StringIO(), env=env_for(checkout)) == 0
+    assert card_count(board) == 0
+
+    # A later run with a board finds the same proposal open and files its card, with the
+    # numbers this run measured.
+    (first.workspace / "example-repo" / ".fixed").unlink()
+    second = config(checkout, tmp_path, board=BOARD)
+    out = io.StringIO()
+    assert run_deps(second, out=out, env=env_for(checkout)) == 0, out.getvalue()
+    assert "same proposal as the last run - not repeating it" in out.getvalue()
+    assert card_count(board) == 1
+    body = rows(board, "select body from tasks")[0][0]
+    assert "1 -> 0 at or above CVSS 7" in body
+    assert f"PR:         {PR_HEX}" in body
+
+
 def test_the_merge_completes_the_task_and_names_the_commit(checkout, board, tmp_path):
     cfg, _prs, _branch = publishing(checkout, tmp_path, board=BOARD)
     assert run_deps(cfg, out=io.StringIO(), env=env_for(checkout)) == 0
@@ -676,3 +939,261 @@ def test_a_bad_deps_block_is_a_config_error_not_a_traceback(tmp_path, capsys):
     path.write_text(yaml.safe_dump({"deps": {"repositories": []}}))
     assert cli.main(["--config", str(path), "deps", "run"]) == 2
     assert "deps: deps.repositories must be a non-empty list" in capsys.readouterr().err
+
+
+# -- per-package: the deployed default, and the gates in front of it -----------
+
+#: `osv-scanner scan` naming one package with a fixed version: the shape `fixed_packages`
+#: reads, which is what the per-package path consumes (the per-manifest path uses the
+#: `fix` subcommand instead).
+PER_PACKAGE_OSV = """#!/bin/sh
+set -eu
+case "$1" in
+  scan)
+    out=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--output-file" ]; then out="$2"; fi
+      shift
+    done
+    if [ -f .fixed ]; then
+      printf '%s' '{"results": []}' > "$out"
+    else
+      printf '%s' '{"results":[{"packages":[{"package":{"name":"left-pad","version":"1.0.0"},"groups":[{"max_severity":"9.0","ids":["GHSA-test-0001"]}],"vulnerabilities":[{"id":"GHSA-test-0001","affected":[{"ranges":[{"events":[{"fixed":"1.0.1"}]}]}]}]}]}]}' > "$out"
+    fi
+    ;;
+esac
+exit 0
+"""
+
+#: `npm install --package-lock-only --no-save <pkg>@<ver>` bumps the lockfile and settles
+#: the scan (`.fixed`), which is what the per-package fixer is asked to do.
+NPM_BUMPER = """#!/bin/sh
+set -eu
+case "$1" in
+  install)
+    printf '\\n// bumped\\n' >> package-lock.json
+    : > .fixed
+    ;;
+esac
+exit 0
+"""
+
+#: `ngit pr list` from a fixture file, and `ngit pr view` answering with the labels named in
+#: $LABELS_JSON (default: none). `pr close` records its arguments so a test can see it.
+NGIT_PER_PACKAGE = """#!/bin/sh
+case "$1 $2" in
+  "pr list")
+    cat "@PRS@"
+    ;;
+  "pr view")
+    if [ -n "${LABELS_JSON:-}" ]; then
+      printf '%s' "$LABELS_JSON"
+    else
+      printf '%s' '{"labels": []}'
+    fi
+    ;;
+  "pr close")
+    printf '%s\\n' "$*" >> "@CLOSE_LOG@"
+    ;;
+esac
+exit 0
+"""
+
+
+def per_package_checkout(tmp_path):
+    return a_repository(
+        tmp_path,
+        {"package.json": '{"name":"example","version":"1.0.0"}\n',
+         "package-lock.json": '{"lockfileVersion":3,"packages":{}}\n'},
+        {"osv-scanner": PER_PACKAGE_OSV, "npm": NPM_BUMPER, "npx": QUIET, "node": QUIET})
+
+
+def install_ngit_per_package(checkout, prs: Path, close_log: Path) -> None:
+    tools, _workspace, _seed = checkout
+    script = tools / "ngit"
+    script.write_text(NGIT_PER_PACKAGE.replace("@PRS@", str(prs))
+                      .replace("@CLOSE_LOG@", str(close_log)))
+    script.chmod(0o755)
+
+
+def remote_branches(repo: Path) -> list[str]:
+    done = subprocess.run(["git", "-C", str(repo), "branch", "-r", "--format=%(refname:short)"],
+                          check=True, capture_output=True, text=True)
+    return [line.strip() for line in done.stdout.splitlines() if line.strip()]
+
+
+def test_the_deployed_default_is_one_proposal_per_package():
+    """The dataclass, the loader and the example all name the same default.
+
+    A deployed mode the suite never constructs is a mode nobody tests; the contradiction
+    between `DepsConfig` and `load_deps_config` is what let the ungated path ship as the
+    recommended one.
+    """
+    assert DepsConfig().proposals == "per-package"
+    assert load_deps_config(block()).proposals == "per-package"
+    assert "proposals: per-package" in (ROOT / "config.example.yaml").read_text()
+
+
+def test_a_per_package_dry_run_publishes_nothing(tmp_path):
+    checkout = per_package_checkout(tmp_path)
+    cfg = config(checkout, tmp_path, proposals="per-package")
+    repo = cfg.workspace / "example-repo"
+    before = head(repo)
+
+    out = io.StringIO()
+    assert run_deps(cfg, dry_run=True, out=out, env=env_for(checkout)) == 0
+    text = out.getvalue()
+
+    assert "dry run: would push pr/deps-npm-left-pad" in text
+    # Nothing leaves the box and nothing is recorded.
+    assert head(repo) == before
+    assert not any("pr/deps" in name for name in remote_branches(repo))
+    assert not (tmp_path / "state").exists()
+
+
+def test_open_prs_false_publishes_nothing_in_per_package_mode(tmp_path):
+    checkout = per_package_checkout(tmp_path)
+    cfg = config(checkout, tmp_path, proposals="per-package", open_prs=False)
+    repo = cfg.workspace / "example-repo"
+    before = head(repo)
+
+    out = io.StringIO()
+    assert run_deps(cfg, out=out, env=env_for(checkout)) == 0
+    text = out.getvalue()
+
+    assert "deps.open_prs is false" in text and "ready, not pushed" in text
+    assert head(repo) == before
+    assert not any("pr/deps" in name for name in remote_branches(repo))
+    assert not (tmp_path / "state").exists()
+
+
+def test_a_per_package_proposal_files_its_card_and_records_the_publication(tmp_path, board):
+    """The per-package path owes the same card and the same record as any proposal."""
+    checkout = per_package_checkout(tmp_path)
+    prs = tmp_path / "prs.json"
+    branch = "pr/deps-npm-left-pad"
+    prs.write_text(prs_document(branch, subject="Bump left-pad to 1.0.1"))
+    install_ngit_per_package(checkout, prs, tmp_path / "closed.log")
+    cfg = config(checkout, tmp_path, proposals="per-package", board=BOARD)
+
+    out = io.StringIO()
+    assert run_deps(cfg, out=out, env=env_for(checkout)) == 0, out.getvalue()
+
+    assert card_count(board) == 1
+    assert rows(board, "select idempotency_key from tasks")[0][0] == f"deps:pr:{PR_HEX}"
+    record = json.loads((tmp_path / "state" / "proposal-example-repo.json").read_text())
+    assert record["branch"] == branch and record["pr_id"] == PR_HEX
+    # The numbers are measured from the bumped tree, not assumed.
+    assert record["findings_after"] == "0"
+
+
+def test_an_approved_per_package_proposal_is_not_re_pushed(tmp_path, monkeypatch):
+    """A re-push moves the tip and voids the verdict; an approval is left for its merge."""
+    checkout = per_package_checkout(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "packages-example-repo.json").write_text(json.dumps(
+        {"npm:left-pad": {"version": "0.9.0", "hash": "x", "branch": "pr/deps-npm-left-pad"}}))
+    prs = tmp_path / "prs.json"
+    prs.write_text(prs_document("pr/deps-npm-left-pad", subject="Bump left-pad to 0.9.0"))
+    install_ngit_per_package(checkout, prs, tmp_path / "closed.log")
+    cfg = config(checkout, tmp_path, proposals="per-package")
+    repo = cfg.workspace / "example-repo"
+    before = head(repo)
+
+    out = io.StringIO()
+    env = {**env_for(checkout), "LABELS_JSON": '{"labels": ["approved"]}'}
+    assert run_deps(cfg, out=out, env=env) == 0, out.getvalue()
+
+    assert "is approved; leaving it for the merge" in out.getvalue()
+    assert head(repo) == before
+    assert not any("pr/deps" in name for name in remote_branches(repo))
+
+
+def test_a_per_package_re_push_closes_the_superseded_proposal(tmp_path, monkeypatch):
+    """A replaced proposal event is closed, naming the branch it was replaced on."""
+    checkout = per_package_checkout(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "packages-example-repo.json").write_text(json.dumps(
+        {"npm:left-pad": {"version": "0.9.0", "hash": "x", "branch": "pr/deps-npm-left-pad"}}))
+    prs = tmp_path / "prs.json"
+    prs.write_text(prs_document("pr/deps-npm-left-pad", subject="Bump left-pad to 0.9.0"))
+    closed = tmp_path / "closed.log"
+    install_ngit_per_package(checkout, prs, closed)
+    cfg = config(checkout, tmp_path, proposals="per-package")
+
+    out = io.StringIO()
+    env = {**env_for(checkout), "LABELS_JSON": '{"labels": []}'}
+    assert run_deps(cfg, out=out, env=env) == 0, out.getvalue()
+
+    assert f"pr close {PR_HEX}" in closed.read_text()
+    assert "superseded by a re-push of pr/deps-npm-left-pad" in closed.read_text()
+    assert "left-pad -> 1.0.1 on pr/deps-npm-left-pad" in out.getvalue()
+
+
+TWO_PACKAGE_OSV = """#!/usr/bin/env python3
+import json, os, sys
+
+out = sys.argv[sys.argv.index("--output-file") + 1]
+packages = []
+for name, fixed in (("left-pad", "1.0.1"), ("right-pad", "2.0.1")):
+    if os.path.exists(".fix-" + name):
+        continue
+    packages.append({
+        "package": {"name": name, "version": "1.0.0"},
+        "groups": [{"max_severity": "9.0", "ids": ["GHSA-" + name]}],
+        "vulnerabilities": [{"id": "GHSA-" + name,
+                             "affected": [{"ranges": [{"events": [{"fixed": fixed}]}]}]}],
+    })
+json.dump({"results": [{"packages": packages}]}, open(out, "w"))
+"""
+
+#: `npm install` bumps the lockfile and marks that package fixed; `npm test` fails while
+#: left-pad's bump is in the tree -- the gate whose failure has to discard the bump.
+NPM_TWO_PACKAGE = """#!/usr/bin/env python3
+import sys
+
+args = sys.argv[1:]
+if args and args[0] == "install":
+    name = args[-1].rsplit("@", 1)[0]
+    with open("package-lock.json", "a") as fh:
+        fh.write("// " + name + "\\n")
+    open(".fix-" + name, "w").close()
+elif args and args[0] == "test":
+    if "left-pad" in open("package-lock.json").read():
+        sys.exit(1)
+sys.exit(0)
+"""
+
+
+def test_a_failed_bump_does_not_ride_into_the_next_packages_proposal(tmp_path):
+    """A bump that fails its gates is discarded before the next package is tried.
+
+    The per-package loop reuses one checkout and `checkout()` resets the branch, not the
+    working tree. A failed bump left in place would be carried into the next package's
+    commit, and its proposal would claim gates that a diff it does not contain failed.
+    """
+    checkout = a_repository(
+        tmp_path,
+        {"package.json": '{"name":"example","version":"1.0.0"}\n',
+         "package-lock.json": '{"lockfileVersion":3,"packages":{}}\n'},
+        {"osv-scanner": TWO_PACKAGE_OSV, "npm": NPM_TWO_PACKAGE, "npx": QUIET,
+         "node": QUIET})
+    prs = tmp_path / "prs.json"
+    prs.write_text(prs_document("pr/deps-npm-right-pad", subject="Bump right-pad to 2.0.1"))
+    install_ngit_per_package(checkout, prs, tmp_path / "closed.log")
+    cfg = config(checkout, tmp_path, proposals="per-package")
+    repo = cfg.workspace / "example-repo"
+
+    out = io.StringIO()
+    assert run_deps(cfg, out=out, env=env_for(checkout)) == 0, out.getvalue()
+    text = out.getvalue()
+
+    assert "left-pad: gates failed" in text
+    assert "right-pad -> 2.0.1 on pr/deps-npm-right-pad" in text
+    pushed = subprocess.run(
+        ["git", "-C", str(repo), "show", "origin/pr/deps-npm-right-pad:package-lock.json"],
+        capture_output=True, text=True, check=True).stdout
+    assert "right-pad" in pushed
+    assert "left-pad" not in pushed

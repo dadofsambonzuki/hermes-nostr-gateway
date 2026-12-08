@@ -508,7 +508,18 @@ deps:
     - name: example-repo
       owner: <owner npub>
       branch: main
+      # Which dependency ecosystem to bump. `auto` reads it from the checkout (npm, then
+      # uv.lock, Cargo.lock, go.mod); an explicit name the checkout does not provide is a
+      # configuration error rather than a silent skip. Unity projects have no lockfile any
+      # of these can read and are skipped.
+      ecosystem: auto
   min_severity: 7            # CVSS floor: 7 = high and above
+  # One proposal per vulnerable package (the default), so a review that stalls on one
+  # package cannot hold the others. `per-manifest` files a single proposal per lockfile.
+  proposals: per-package
+  # Ceiling per run: a repository with forty advisories files five cards, not forty, and
+  # the rest are named in the run log for the next morning.
+  max_proposals: 5
   workspace: /opt/deps-bot   # the bot's clones, kept across runs and never inside a checkout
   state_dir: /var/lib/nostr-deps    # last-proposal hashes, so a pending bump is not repeated
   log: /var/log/nostr-deps.log
