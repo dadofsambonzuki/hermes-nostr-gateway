@@ -2380,7 +2380,7 @@ class NostrGatewayAdapter(BasePlatformAdapter):
             # retry must be allowed to carry the same text again.
             if memory is not None:
                 memory.release(chat_id, body)
-            return SendResult(success=False, error=json.dumps(frame.get("errors") or {})[:300],
+            return SendResult(success=False, error=_delivery_failure(frame),
                               raw_response=frame, retryable=True)
         if memory is not None:
             memory.settle(chat_id, body, delivered=True)
@@ -2434,6 +2434,30 @@ class NostrGatewayAdapter(BasePlatformAdapter):
         if not raw:
             raise RuntimeError("gateway closed the connection without a reply")
         return json.loads(raw)
+
+
+def _delivery_failure(frame: dict[str, Any]) -> str:
+    """One line naming why a delivery was not accepted — never a bare `{}`.
+
+    A daemon that answers `ok: false` with no `errors` map leaves the caller nothing to report,
+    and the empty dict reaches Hermes' log as `{}`, which reads as a broken logger rather than a
+    transport that refused. Compose from whatever the frame does carry: the per-relay refusals,
+    the error string, or the relays that were tried.
+    """
+    errors = frame.get("errors")
+    if isinstance(errors, dict) and errors:
+        return json.dumps(errors)[:300]
+    if isinstance(errors, (list, tuple)) and errors:
+        return ", ".join(str(entry) for entry in errors)[:300]
+    reason = str(frame.get("error") or "").strip()
+    if reason:
+        return reason[:300]
+    tried = frame.get("relays")
+    if isinstance(tried, dict):
+        names = [relay for group in tried.values() if isinstance(group, dict) for relay in group]
+        if names:
+            return ("no relay accepted the event (tried " + ", ".join(names[:4]) + ")")[:300]
+    return "the daemon answered ok=false without naming a reason"
 
 
 async def standalone_send(pconfig: Any, chat_id: str, message: str, *,
