@@ -660,14 +660,27 @@ def fold_repeats(links: Sequence[Mapping[str, Any]],
     # The poll's own proposals are folded among themselves too, oldest first: a first
     # poll that carries both a re-push and the proposal it repeats must still make one
     # card, not two that the next poll can no longer untangle.
+    #
+    # A proposal a status in this same feed already finished is not seeded: finished is
+    # final, and a root that will never carry a card cannot be the root the next proposal
+    # folds onto. The supersede is exactly this shape -- the author closes a bad root and
+    # republishes the branch within seconds -- and both events reach one poll, so folding
+    # there would hand the live proposal to a dead root and leave the PR open on the relay
+    # with no card, no reader and no verdict for ever.
     for pr in sorted(prs, key=lambda p: (p.created_at, p.id)):
+        if pr.id in applied or pr.id in closed:
+            continue
         if pr.branch and pr.commit:
             known.setdefault((pr.author, pr.branch), pr.id)
     fresh: list[PullRequest] = []
     repeats: list[Revision] = []
     for pr in prs:
+        # A proposal a status in this feed already finished is never a revision: it has
+        # its own record to write (a merge, a close) and must not be folded onto the live
+        # proposal that replaced it.
         root = (_fold_root(known, pr.author, pr.branch, pr_id=pr.id)
-                if pr.branch and pr.commit else None)
+                if pr.branch and pr.commit and pr.id not in applied and pr.id not in closed
+                else None)
         if root and root != pr.id:
             repeats.append(Revision(pr_id=root, commit=pr.commit,
                                     created_at=pr.created_at, event_id=pr.id,

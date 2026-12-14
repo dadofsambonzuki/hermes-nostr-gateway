@@ -1189,6 +1189,7 @@ class Sync:
             self._regate_ready_prs(report)
             self._release_labelled_holds(report)
             self._requeue_stranded(report)
+            self._release_folds_off_closed_roots(report)
         # The gate's vouches, in one read: a PR whose author is not trusted is authorised
         # by a trusted key's `review-required` label, and the poll asks about every such
         # PR in it. Nothing is read while reviews are off -- a vouch authorises a review
@@ -3208,6 +3209,62 @@ class Sync:
             if self._enqueue(KIND_PR, pr.id, "ready", ready_message(pr)):
                 log.warning("ngit: requeued a notice for PR %s that had none", pr.id[:12])
                 report.notes.append(f"requeued a notice for PR {pr.id[:12]}")
+
+    def _release_folds_off_closed_roots(self, report: Report) -> None:
+        """Undo a fold whose root was closed: the alias is the live proposal now.
+
+        A fold is a claim about live work and lasts only while the root can carry it. The
+        supersede is the case it exists for: an author closes a root that named the wrong
+        commit and republishes the branch, leaving the clean proposal folded onto a root
+        that will never have a card. A `skipped:` row is terminal -- no walk owns it -- so
+        without this the PR stays open on the relay, mergeable, and invisible: no card, no
+        reader, no verdict. (The other half, a close and a republish reaching one poll, the
+        fold refuses itself; this is the pass after.)
+
+        Only a *close* releases: a merge is the work landing, and a duplicate that outlived
+        it is history, not a proposal to queue. The row's own note carries what the card and
+        the notice need -- subject, branch, author, tip -- so the heal does not depend on the
+        poll still carrying the event. It runs before the poll's own walk, so the row it
+        rewrites is the row that walk then sees: a link with a task, nothing to announce
+        twice.
+        """
+        for link in self.store.ngit_links(self.target.key, KIND_PR):
+            if not is_skipped(link):
+                continue
+            root_id = folded_into(link)
+            if not root_id:
+                continue
+            root = self.store.ngit_link(self.target.key, KIND_PR, root_id)
+            if root is not None and str(root.get("state") or "") != "closed":
+                continue
+            note = _detail(link)
+            pr = pr_from_note(str(link["source_id"]), note,
+                              tip=str(note.get("commit") or ""))
+            if not pr.subject or not pr.author:
+                continue
+            trusted = self._pr_author_trusted(pr.author)
+            task_id, problem = self._review_task(pr, report, dry_run=False, trusted=trusted)
+            detail = {key: value for key, value in note.items()
+                      if key not in ("folded_into", "folded_at")}
+            detail.update(pr_detail(pr, task_error=problem))
+            self.store.ngit_link_save(
+                self.target.key, KIND_PR, pr.id,
+                state=("pending" if str(self.target.conversation or "").strip()
+                       else "signalled"),
+                task_id=task_id or None, board=self.target.board, detail=detail)
+            if trusted:
+                text = ready_message(pr, review_task=task_id, problem=problem)
+                notice = "ready"
+            else:
+                report.prs["held"] += 1
+                text = pr_question_message(pr, task_id, self.target, self.config.assignee)
+                notice = "question"
+            self._enqueue(KIND_PR, pr.id, notice, text)
+            log.warning("ngit: PR %s was folded onto %s, which is closed; read as its"
+                        " own proposal and queued for review", pr.id[:8], root_id[:8])
+            report.notes.append(
+                f"PR {pr.id[:8]} was folded onto {root_id[:8]}, which is closed: read as"
+                " its own proposal and queued for review")
 
     def _deliver(self, report: Report, *, dry_run: bool) -> None:
         """Hand the queue to the daemon and say how many notices are still waiting.

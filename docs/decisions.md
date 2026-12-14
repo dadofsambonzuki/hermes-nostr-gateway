@@ -1959,3 +1959,31 @@ sender's claim and the link is the bridge's record.
 naming us, so `sender == me` in the plane is what stops the loop. It is the same rule the
 plane has always had for our own notes, and it is the reason the tag can be published
 correctly rather than omitted to avoid the echo.
+
+## A fold is not a claim a closed root can hold
+
+The supersede is one gesture — close the root that named the wrong commit, cut a clean branch,
+republish it under the same branch name — and it reached the bridge as one poll carrying the
+1618 that opened the bad root, the 1632 that closed it, and the clean 1618. `fold_repeats` read
+the branch name as the work's identity and folded the clean proposal onto the root it had just
+been told was closed: the fold's row said `skipped: folded onto <root>`, the root's row said
+`closed`, and nothing walked either of them again. The proposal stayed open on the relay,
+mergeable and invisible — no card, no dispatch, no verdict — while the author read the silence
+as a queue that had not reached it yet.
+
+**The link rows knew; the poll's own proposals did not.** `fold_repeats` excludes an applied or
+closed root when it seeds the branch map from the link table, on the ground that finished is
+final and a later proposal from the same branch is a new one. The second seeding loop — the
+poll's own proposals — had no such check, and on the pass that first sees a root there is no
+link row yet: the only record of the root is the event in the same feed. So the one case the
+rule was written for was the one case it could not see; it needs the feed's statuses and the
+link table consulted together, and now both are.
+
+**A skip needs a way back.** The other half is not a race but a lifecycle: `skipped:` rows are
+records, not states, and every walk that owns a root's card ignores them, so an alias whose
+root closes afterwards is stranded for ever. A fold is a claim about live work and holds only
+while the root can carry it, so the pass releases the alias when its root's row is `closed`,
+built from the row's own note (subject, branch, author, tip) — the shape `_requeue_stranded`
+already uses, and for the same reason: the poll may no longer be carrying the event. Only a
+close releases. A merge is the work landing; a duplicate that outlived one is history, and
+queuing it would put a card in front of a reviewer for work that is already on master.
