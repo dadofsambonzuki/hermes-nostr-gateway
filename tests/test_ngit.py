@@ -3628,6 +3628,26 @@ def test_a_fold_whose_root_is_merged_is_left_alone(harness):
     assert report.prs["tasks"] == 0
 
 
+def test_a_fold_off_a_closed_root_stays_a_record_when_reviews_are_off(harness):
+    """No cards are made with reviews off, so there is nothing to release the alias into."""
+    harness.config = bridge_config(assignee="default", lookback_hours=0, reviews=False)
+    root = make_pr("fa", commit="a" * 40, branch="pr/widget", created_at=1000)
+    again = make_pr("fb", commit="b" * 40, branch="pr/widget", created_at=2000)
+    harness.prs_data = ([root, again], [])
+    harness.sync()
+
+    harness.prs_data = ngit_fold.PrFeed(
+        closed=[ngit_fold.Closed(pr_id=root.id, created_at=3000, event_id="7" * 64)])
+    harness.sync()
+
+    harness.prs_data = ngit_fold.PrFeed()
+    harness.sync()
+
+    assert review_tasks(harness) == []
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, again.id)
+    assert str(link["state"]).startswith(ngit_fold.SKIPPED_PREFIX)
+
+
 def test_a_revision_does_not_edit_a_card_that_is_still_running(harness):
     """A worker reading the old tip is told the tip moved; its claim is not taken away."""
     pr = make_pr("f9", commit="a" * 40)

@@ -3226,8 +3226,11 @@ class Sync:
         the notice need -- subject, branch, author, tip -- so the heal does not depend on the
         poll still carrying the event. It runs before the poll's own walk, so the row it
         rewrites is the row that walk then sees: a link with a task, nothing to announce
-        twice.
+        twice. A deployment with reviews off makes no card, so the release would only trade
+        one silence for another: it does nothing.
         """
+        if not self.config.reviews:
+            return
         for link in self.store.ngit_links(self.target.key, KIND_PR):
             if not is_skipped(link):
                 continue
