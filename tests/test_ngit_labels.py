@@ -20,12 +20,17 @@ OTHER = "wss://other.example"
 
 # -- the vocabulary ------------------------------------------------------------
 
-def test_the_vocabulary_is_four_words_in_one_namespace():
-    assert labels.LABELS == ("review-required", "stale", "changes-requested", "approved")
+def test_the_vocabulary_is_one_namespace_with_three_columns():
+    assert labels.LABELS == ("review-required", "stale", "reviewing", "changes-requested",
+                             "approved", "in-progress", "blocked")
     assert labels.QUEUE_LABELS == ("review-required", "stale")
     assert labels.VERDICT_LABELS == ("approved", "changes-requested")
+    assert labels.REVIEWER_LABELS == ("reviewing", "approved", "changes-requested")
+    assert labels.ISSUE_LABELS == ("in-progress", "blocked")
     assert labels.NAMESPACE == "#t"
     assert not hasattr(labels, "IN_REVIEW")
+    # Every word says why, for a reader who sees the event without the CLI.
+    assert set(labels.CONTENT) == set(labels.LABELS)
 
 
 def test_a_label_event_names_the_pr_and_its_repository():
@@ -464,3 +469,49 @@ def test_a_publish_that_raises_is_reported_not_propagated():
 
     assert result.ok is False
     assert "OSError" in result.error
+
+
+# -- the reviewer's claim, and the bridge's word on an issue -------------------
+
+
+def test_a_reviewing_claim_is_a_reviewer_word_in_the_same_column():
+    assert labels.REVIEWING in labels.REVIEWER_LABELS
+    assert labels.REVIEWING not in labels.VERDICT_LABELS
+    assert labels.REVIEWING not in labels.QUEUE_LABELS
+    assert labels.REVIEWING not in labels.ISSUE_LABELS
+    event = labels.label_event(pr_id=PR, address=ADDRESS, label=labels.REVIEWING,
+                               created_at=1700000000, tip="ABCDEF")
+    # The claim names the revision it is reading, like a verdict names the one it decided.
+    assert ["l", "reviewing", "#t"] in event["tags"]
+    assert event["content"] == f"{labels.CONTENT[labels.REVIEWING]}\n\nTip: abcdef"
+
+
+def test_the_reviewer_word_prefers_a_verdict_in_force_then_a_claim():
+    approved = verdict(labels.APPROVED, tip="aa")
+    assert labels.reviewer_word(verdict=approved, tip="aa") == labels.APPROVED
+    # A claim with no verdict in force is the reviewer's word.
+    assert labels.reviewer_word(tip="aa", claiming=True) == labels.REVIEWING
+    # No claim, no verdict: leave the reviewer's labels alone.
+    assert labels.reviewer_word(tip="aa") is None
+    # A claim while the old verdict no longer covers the tip is still the newest statement.
+    assert labels.reviewer_word(verdict=verdict(labels.APPROVED, tip="old"), tip="new",
+                                claiming=True) == labels.REVIEWING
+    # Without a claim a superseded verdict label is left alone, not retracted here.
+    assert labels.reviewer_word(verdict=verdict(labels.APPROVED, tip="old"),
+                                tip="new") is None
+
+
+def test_a_merge_leaves_the_reviewer_word_alone():
+    assert labels.reviewer_word(verdict=verdict(labels.APPROVED, tip="aa"), tip="aa",
+                                claiming=True, merged=True) is None
+    assert labels.reviewer_word(merged=True) is None
+
+
+def test_the_issue_word_is_the_card_row_and_nothing_else():
+    assert labels.issue_word("running") == (labels.IN_PROGRESS,)
+    assert labels.issue_word("blocked") == (labels.BLOCKED,)
+    # Queued, parked, finished, missing, or unknown: no word at all, never a guess.
+    for status in ("ready", "todo", "review", "done", "archived", "scheduled", ""):
+        assert labels.issue_word(status) == ()
+    # A claim whose lease ran out claims nothing.
+    assert labels.issue_word("running", claim_live=False) == ()

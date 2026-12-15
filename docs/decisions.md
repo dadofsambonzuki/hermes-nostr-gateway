@@ -2038,3 +2038,47 @@ all, is no longer read. The old text fallback existed because the root-driven re
 held every comment and could afford to look at the words; a `#p`-driven read has no handle to
 such a comment, and neither does the plane's own mention subscription, which is `#p` too. A
 `nostr:npub…` reference in the words still decides *which* role a matched comment names.
+## Labels say who is doing what, but the row is still the state
+
+The label column answered "has this been reviewed", and nothing answered "is anyone on this".
+A reader of `ngit issue list` could see an issue a maintainer marked `ready` and no sign that
+a bot had picked it up or was stuck on a question; a reader of `ngit pr list` saw
+`review-required` while a review was running and could not tell a live claim from a queue
+nobody had touched. So the bridge and the reviewer gained claim words, in the columns they
+already own. There are now three: the bridge's queue words on a PR (`review-required`,
+`stale`), the reviewer's words on a PR (`reviewing`, then `approved` or `changes-requested`),
+and the bridge's words on an issue (`in-progress`, `blocked`).
+
+**One column per writer, and a claim is a word in it.** `reviewing` is signed by the review
+key, in the same act as the verdict, and carries the `Tip:` line of the revision being read.
+The verdict replaces it: publishing `approved` or `changes-requested` retracts every other
+word that key left live, so a PR never shows `reviewing` beside a verdict. A re-review's
+`reviewing` replaces the previous verdict's label the same way. A claim that ends without a
+verdict — the card is abandoned, archived, or its lease runs out — is retracted on its own
+(`clear_label`), and the verdict label the key published earlier is left alone: it is a
+record of the revision it reviewed, not a statement about this one. A verdict that covers the
+tip the PR carries always beats the claim; the comment is the record.
+
+**The issue words are the card row made public, and never a gate.** The bridge signs them,
+derives them from the card row on every pass — `in-progress` while a claimed card is running
+and its `claim_expires` lease is live, `blocked` while the card waits on a person, nothing
+while it is queued, finished, gone or leased out — and corrects drift like any other label:
+one read per pass for every linked issue, the old event retracted in the same publish that
+writes the new one, the link row's own detail (`label`, `label_events`, `label_pending`)
+remembering what was written so a quiet poll does no work. The ready label is still the only
+issue label that authorises work and it is still a maintainer's; these two are read-only
+colour for a reader who does not open the board. A worker that crashes leaves a row saying
+`running` with a lease in the past, and the next pass drops the word rather than waiting for
+a reclaim.
+
+**Why not name an assignee in the label.** ngit renders `#t` labels and its own statuses; it
+has no assignee or participant field on issues or PRs, so an "assigned to" would be another
+label event with no reader that enforces it. The signature already says who claimed the work
+(the bridge's key for an issue's card, the review key for a review), and the card id and
+assignee stay on the board where the dispatcher actually holds them.
+
+**Why the bridge publishes rather than the worker.** A worker that dies cannot retract its
+own claim, and a claim written by the worker and a verdict written by the reviewer would be
+two keys racing over one column. The bridge's pass already reads the board and owns the
+reconcile, so the claim is derived there: the board's claim lease is the lock, the label is
+its shadow, and the shadow is repainted whenever the two disagree.

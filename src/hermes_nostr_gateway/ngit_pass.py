@@ -95,16 +95,20 @@ from .ngit_labels import (
     CHANGES_REQUESTED,
     QUEUE_LABELS,
     REVIEW_REQUIRED,
+    REVIEWING,
     VERDICT_LABELS,
+    Label,
     Labeler,
     Verdict,
     VerdictAnchor,
     anchor_detail,
     anchor_verdict,
+    issue_word,
     label_event,
     newest_label,
     reconcile_labels,
     review_labels,
+    reviewer_word,
 )
 from .ngit_report import (
     HISTORY_CARD_NOTES,
@@ -548,14 +552,22 @@ class Sync:
 
     def _issues(self, report: Report, *, recreate: bool, dry_run: bool) -> None:
         budget = max(1, int(self.config.max_new or 1))
-        for ref in self.issues():
+        refs = self.issues()
+        # One label read for every issue that has a card, before the loop: the word the
+        # bridge carries on an issue is derived from the card row, and a card changes on the
+        # board while the issue itself carries no news. None means the read failed or labels
+        # are off, and the labels are left as they are for this pass.
+        card_labels = self._issue_labels_for(refs, report)
+        for ref in refs:
             report.issues["seen"] += 1
             if not ref.hex:
                 report.errors.append(f"issue {ref.id}: not an event id, skipped")
                 continue
             try:
-                outcome = self._one_issue(ref, report, recreate=recreate, dry_run=dry_run,
-                                          allow_create=budget > 0)
+                outcome = self._one_issue(
+                    ref, report, recreate=recreate, dry_run=dry_run,
+                    allow_create=budget > 0,
+                    labels=None if card_labels is None else card_labels.get(ref.hex, ()))
             except (NgitError, BoardError) as exc:
                 # One issue the bridge cannot read or write must not cost the rest of the
                 # poll: the error is reported and the next issue is attempted.
@@ -564,8 +576,41 @@ class Sync:
             if outcome in ("created", "would_create"):
                 budget -= 1
 
+    def _issue_labels_for(self, refs: Sequence[Issue], report: Report
+                          ) -> Optional[dict[str, tuple[Label, ...]]]:
+        """One relay read of the labels the issues with cards carry, for the whole pass.
+
+        Only links with a task id are read: an issue no card exists for has nothing the
+        bridge could have labelled, and the ready gate does its own read when it asks about
+        `ready`. None is a failed read -- the caller leaves every issue label as it is.
+        """
+        if not self.config.labels or self.state is None:
+            return None
+        ids: list[str] = []
+        for ref in refs:
+            if not ref.hex:
+                continue
+            link = self.store.ngit_link(self.target.key, KIND_ISSUE, ref.hex)
+            if link is not None and link.get("task_id"):
+                ids.append(ref.hex)
+        if not ids:
+            return {}
+        try:
+            reader = getattr(self.state, "issue_labels", None)
+            if callable(reader):
+                return {hex_: tuple(found) for hex_, found in dict(reader(ids)).items()}
+            read = self.state(ids)  # a reader that only answers verdicts: its `#t` labels
+            for problem in read.errors:
+                report.errors.append(f"issue labels: {problem}"[:200])
+            return {hex_: read.prs.get(hex_, PrRead()).labels for hex_ in ids}
+        except Exception as exc:  # noqa: BLE001 - a read failure is a report line
+            report.issues["label_errors"] += 1
+            report.errors.append(f"issue labels: {type(exc).__name__}: {exc}"[:200])
+            return None
+
     def _one_issue(self, ref: Issue, report: Report, *, recreate: bool,
-                   dry_run: bool, allow_create: bool = True) -> str:
+                   dry_run: bool, allow_create: bool = True,
+                   labels: Optional[Sequence[Label]] = None) -> str:
         key = self.target.key
         link = self.store.ngit_link(key, KIND_ISSUE, ref.hex)
         task = self.board.task(link["task_id"]) if link and link.get("task_id") else None
@@ -581,6 +626,7 @@ class Sync:
 
         if resolved:
             report.issues["existing"] += 1
+            self._issue_state_label(ref.hex, link, None, labels, report, dry_run=dry_run)
             return "resolved"
 
         if link is not None and task is None and not waiting:
@@ -588,6 +634,7 @@ class Sync:
                 if link["state"] != "deleted":
                     self.store.ngit_link_state(key, KIND_ISSUE, ref.hex, "deleted")
                 report.issues["deleted"] += 1
+                self._issue_state_label(ref.hex, link, None, labels, report, dry_run=dry_run)
                 return "deleted"
             # --recreate: the operator asked for the task back, so fall through as new
             link, task = None, None
@@ -600,6 +647,7 @@ class Sync:
                 # Ask now, before comments, so the channel order reads sensibly.
                 self._ask(ref, task["id"], report, dry_run=dry_run)
             self._comments(ref, task["id"], report, dry_run=dry_run)
+            self._issue_state_label(ref.hex, link, task, labels, report, dry_run=dry_run)
             return "existing"
 
         issue = self.detail(ref)
@@ -657,6 +705,9 @@ class Sync:
             board=self.target.board, state="ready" if trusted else "held",
             detail={"nevent": issue.id, "subject": issue.subject,
                     "author": issue.author})
+        self._issue_state_label(
+            issue.hex, self.store.ngit_link(key, KIND_ISSUE, issue.hex),
+            {"id": task_id, "status": status}, labels, report, dry_run=dry_run)
         report.issues["created"] += 1
         report.issues["ready" if trusted else "held"] += 1
         self._comments(issue, task_id, report, dry_run=dry_run)
@@ -764,6 +815,103 @@ class Sync:
                 continue
             self.store.ngit_note_comment(key, ref.hex, comment.hex, task_id)
             report.issues["comments"] += 1
+
+    def _claim_live(self, card: Mapping[str, Any]) -> bool:
+        """Whether a card's claim lease is still live.
+
+        A row that records no expiry (older boards, fixtures) is taken at its word; a lease
+        in the past claims nothing, which is what lets a crashed worker's `in-progress` or
+        `reviewing` label be dropped on the next pass instead of waiting for a reclaim.
+        """
+        expires = card.get("claim_expires")
+        if expires in (None, ""):
+            return True
+        try:
+            return float(expires) > float(self._now())
+        except (TypeError, ValueError):
+            return True
+
+    def _issue_state_label(self, issue_id: str, link: Optional[dict[str, Any]],
+                           task: Optional[Mapping[str, Any]],
+                           labels: Optional[Sequence[Label]], report: Report,
+                           *, dry_run: bool) -> None:
+        """Publish the bridge's word for an issue's card, or retire the one it replaced.
+
+        Derived from the card row on every pass: `in-progress` while a claimed card is
+        running and its lease is live, `blocked` while it waits on a person, nothing while
+        it is queued, finished, gone or has no live claim. Never a gate -- the card is the
+        state and the label is its public face, so a reader who never opens the board can
+        see what is happening. `labels` is this pass's batched read for the issue; None
+        means the read failed or the deployment publishes nothing, and the label is left
+        as it is.
+        """
+        if labels is None or link is None or self.state is None:
+            return
+        if not self.config.labels or not self.self_npub:
+            return
+        desired: tuple[str, ...] = ()
+        if task is not None:
+            desired = issue_word(str(task.get("status") or ""),
+                                 claim_live=self._claim_live(task))
+        detail = _detail(link)
+        row_events = [str(event) for event in (detail.get("label_events") or ()) if event]
+        keep, superseded = reconcile_labels(labels, desired, row_events,
+                                            author=self.self_npub)
+        add = desired if desired and keep is None else ()
+        retract = [label.event_id for label in superseded]
+        if not add and not retract:
+            return
+        if dry_run:
+            report.notes.append(
+                f"issue {issue_id[:8]}: would label {', '.join(desired) or 'none'}"
+                f" ({len(retract)} to retract)")
+            return
+        labeler = self._labeler()
+        if labeler is None:
+            return
+        try:
+            result = labeler(issue_id, self.target.address, add, retract)
+        except Exception as exc:  # noqa: BLE001 - a publisher may raise; the pass may not die
+            report.issues["label_errors"] += 1
+            report.errors.append(f"issue label {issue_id[:8]}: {type(exc).__name__}: {exc}"[:200])
+            return
+        if not result.ok:
+            report.issues["label_errors"] += 1
+            report.errors.append(
+                f"issue label {issue_id[:8]} ({', '.join(desired) or 'none'}):"
+                f" {result.error}"[:200])
+            detail["label_pending"] = list(desired)
+            self._save_issue_detail(link, detail)
+            return
+        detail["label"] = list(desired)
+        detail["label_events"] = list(result.events) if add else (
+            [keep.event_id] if keep is not None else [])
+        detail.pop("label_pending", None)
+        self._save_issue_detail(link, detail)
+        if add:
+            report.issues["labels"] += 1
+            log.info("ngit: issue %s labelled %s", issue_id[:8], ", ".join(desired))
+            report.notes.append(f"issue label {issue_id[:8]}: {', '.join(desired)}")
+        elif desired:
+            report.notes.append(
+                f"issue label {issue_id[:8]}: {', '.join(desired)};"
+                f" retracted {len(retract)} other live label event(s)")
+        else:
+            report.notes.append(
+                f"issue label {issue_id[:8]}: removed {len(retract)} of the bridge's own"
+                " label(s)")
+        if not result.retracted:
+            report.notes.append(
+                f"issue label {issue_id[:8]}: the superseded label could not be retracted"
+                f" ({result.error}); a reader may see both")
+
+    def _save_issue_detail(self, link: dict[str, Any], detail: dict[str, Any]) -> None:
+        """Write an issue link's note, keeping its state and task as they are."""
+        self.store.ngit_link_save(
+            self.target.key, KIND_ISSUE, str(link.get("source_id") or ""),
+            state=str(link.get("state") or "ready"),
+            task_id=str(link.get("task_id") or "") or None,
+            board=self.target.board, detail=detail)
 
     def _resolve_off_box_merges(self, merges: Sequence[Merge], report: Report, *,
                                 dry_run: bool) -> list[Merge]:
@@ -3005,6 +3153,22 @@ class Sync:
                         " no reviewer-signed label could be published")
                     self._save_detail(link, detail, task_id=task_id)
                     return
+            elif reviewer_word(verdict=anchor, tip=tip, tip_at=tip_at,
+                               claiming=self._review_claiming(card),
+                               merged=merged) == REVIEWING:
+                # The reviewer's claim on this review: a card claimed on the board and
+                # running puts `reviewing` on the PR, naming the tip it is reading. The
+                # verdict, when it lands, replaces it in the same column.
+                if not self._ensure_reviewing_label(pr_id, tip, read, report):
+                    report.notes.append(
+                        f"label {pr_id[:8]}: left as it is; a review is running but no"
+                        " reviewer-signed `reviewing` label could be published")
+                    self._save_detail(link, detail, task_id=task_id)
+                    return
+            else:
+                # No reviewer word is in force and no review is claimed: a `reviewing` a
+                # crashed claim or an abandoned card left behind is retracted here.
+                self._drop_reviewing_label(pr_id, read, report)
 
         def record_state() -> None:
             """Remember what readers now see; a failed publish leaves the old words."""
@@ -3097,6 +3261,91 @@ class Sync:
                 f"label {pr_id[:8]}: the superseded label could not be retracted"
                 f" ({result.error}); a reader may see both")
         self._save_detail(link, detail, task_id=task_id)
+
+    def _review_claiming(self, card: Optional[Mapping[str, Any]]) -> bool:
+        """Whether a review card is claimed and running for the PR right now."""
+        if not card:
+            return False
+        if str(card.get("status") or "") != "running":
+            return False
+        return self._claim_live(card)
+
+    def _ensure_reviewing_label(self, pr_id: str, tip: str, read: "PrRead",
+                                report: Report) -> bool:
+        """Publish the reviewer's claim label: `reviewing`, naming the tip being read.
+
+        Signed with the review role's key, never the bridge's -- the claim is a reviewer's
+        statement and the same key signs the verdict that replaces it. The content carries
+        the tip, so a retry is idempotent and a claim on a moved revision is a new event
+        rather than a stale one re-used.
+        """
+        if self.verdicts is None or not self.config.labels:
+            return False
+        review_key = as_hex(getattr(self.verdicts, "pubkey", "") or "")
+        if not review_key:
+            return False
+        expected = label_event(pr_id=pr_id, address=self.target.address, label=REVIEWING,
+                               tip=tip)["content"]
+        if any(as_hex(item.author) == review_key and item.value == REVIEWING
+               and item.content == expected for item in read.labels):
+            return True
+        ensure = getattr(self.verdicts, "ensure_label", None)
+        if ensure is None:
+            return False
+        try:
+            event_id, error = ensure(pr_id, label=REVIEWING, tip=tip,
+                                     address=self.target.address)
+        except Exception as exc:  # noqa: BLE001 - a publisher may raise; the pass may not die
+            report.prs["label_errors"] += 1
+            report.errors.append(f"review label {pr_id[:8]}: {type(exc).__name__}: {exc}"[:200])
+            return False
+        if error and not event_id:
+            report.prs["label_errors"] += 1
+            report.errors.append(f"review label {pr_id[:8]} ({REVIEWING}): {error}"[:200])
+            return False
+        if event_id:
+            report.prs["review_labels"] += 1
+            report.notes.append(
+                f"label {pr_id[:8]}: {REVIEWING}, signed by the reviewer"
+                + (f" for tip {tip[:12]}" if tip else ""))
+        if error:
+            report.notes.append(f"label {pr_id[:8]}: {error}")
+        return bool(event_id)
+
+    def _drop_reviewing_label(self, pr_id: str, read: "PrRead", report: Report) -> None:
+        """Retract the reviewer's `reviewing` when no review is claimed and no verdict won.
+
+        Only the claim goes: a verdict label is the record of a review that happened, and is
+        the reviewer's to replace with its next word rather than the bridge's to erase.
+        """
+        if self.verdicts is None or not self.config.labels:
+            return
+        review_key = as_hex(getattr(self.verdicts, "pubkey", "") or "")
+        if not review_key:
+            return
+        if not any(as_hex(item.author) == review_key and item.value == REVIEWING
+                   for item in read.labels):
+            return
+        clear = getattr(self.verdicts, "clear_label", None)
+        if clear is None:
+            return
+        try:
+            ok, error = clear(pr_id, label=REVIEWING, address=self.target.address)
+        except Exception as exc:  # noqa: BLE001 - reported, never fatal
+            report.prs["label_errors"] += 1
+            report.errors.append(
+                f"review label {pr_id[:8]} ({REVIEWING}): {type(exc).__name__}: {exc}"[:200])
+            return
+        if error or not ok:
+            report.prs["label_errors"] += 1
+            report.errors.append(
+                f"review label {pr_id[:8]} ({REVIEWING}): "
+                f"{error or 'could not retract the claim'}"[:200])
+            return
+        report.prs["review_labels"] += 1
+        report.notes.append(
+            f"label {pr_id[:8]}: retracted the reviewer's `{REVIEWING}` label"
+            " (no review is running)")
 
     def _ensure_verdict_label(self, pr_id: str, verdict: Optional[Verdict], label: str,
                               tip: str, read: "PrRead", report: Report) -> bool:

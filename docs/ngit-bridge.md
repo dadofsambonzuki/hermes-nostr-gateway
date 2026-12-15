@@ -699,17 +699,28 @@ is a no-op once the card is queued and cannot loop.
 ## The label on the PR
 
 `ngit pr list` has a LABELS column, and it is where a reader looks before opening anything.
-Two writers keep it current, one namespace, four words:
+Two writers keep it current in one namespace: two columns on a PR, and the bridge's third on
+an issue.
 
 | label | who signs it | when |
 | --- | --- | --- |
 | `review-required` | the bridge (the gateway's key) | no verdict yet — what a new PR gets |
 | `stale` | the bridge | a verdict exists, and it does not cover the tip the PR carries |
-| `changes-requested` | the reviewer (the same key as the verdict comment) | the newest verdict asks for changes |
+| `reviewing` | the reviewer (the same key as the verdict comment) | a review card is claimed and running: the reviewer is reading this tip |
+| `changes-requested` | the reviewer | the newest verdict asks for changes |
 | `approved` | the reviewer | the newest verdict approves that revision; merging is still the operator's |
+| `in-progress` | the bridge | an issue's card is claimed and running, and its claim lease is live |
+| `blocked` | the bridge | an issue's card is waiting on a person |
 
-`in-review` is deliberately gone: an open PR with a review card already *is* in review, and a
-second word for "a reviewer is looking at it" says nothing a reader cannot see on the board.
+The reviewer's column is one word wide: `reviewing` is the claim on a review, and the verdict
+that ends it replaces it — the same key publishes both, so the same retraction removes the
+previous word (a re-review's `reviewing` replaces the last verdict label the same way). A claim
+that ends without a verdict is retracted and nothing replaces it: the card was abandoned, or
+its claim lease ran out, and the verdict label the reviewer published earlier is a fact about
+the revision it reviewed rather than a statement about this one. A verdict that covers the tip
+the PR carries always wins over the claim: the comment is the record, and the pass publishes
+the word it states.
+
 `stale` is not `review-required`: the first says an approval was given and no longer covers the
 head, the second says nobody has approved anything yet. They were one word while one writer
 published both; a reviewer's old `approved` cannot be retracted by the bridge's key, so the two
@@ -842,6 +853,32 @@ written for are exactly the ones the pass will never see.
   verdict, so its fix card's key is what makes the second run a no-op and a note.
 - The label is not this pass's to write. It applies the card, records the verdict anchor on the
   link, and the next `ngit sync` publishes the label that verdict earns.
+
+## The word on an issue
+
+An issue carries the bridge's word while its card is doing something, derived from the card row
+on every pass and never from the issue's text:
+
+| label | the card row says | who signs it |
+| --- | --- | --- |
+| `in-progress` | `running`, and the claim lease (`claim_expires`) is in the future | the bridge (the gateway's key) |
+| `blocked` | `blocked` — waiting on a person's question or decision | the bridge |
+| *(no label)* | queued (`ready`/`todo`), parked (`review`), `done`/`archived`, no card, or a `running` row whose lease has run out | — |
+
+The bridge's key signs both words, and it reconciles only its own: a maintainer's `ready` (the
+gate that queued the card) lives in their column and is never retracted by this pass. The read
+is one `issue_labels` call for every linked issue per pass, and the link row records the word
+last published (`label`, `label_events`, `label_pending` on the issue's own detail) so a quiet
+poll writes nothing. When the row changes, the old word is retracted with NIP-09 in the same
+publish that writes the new one; when the card ends or is deleted, the word is retracted and
+nothing replaces it.
+
+**It never gates anything.** The ready label is the only issue label that authorises work, and
+it is a maintainer's; `in-progress` and `blocked` are for a reader who does not open the board,
+so they are derived from the card and corrected whenever the card disagrees with them. A
+crashed worker's claim expires on the board, and a row still saying `running` with a lease in
+the past publishes (or keeps) nothing: the next pass retracts the stale word. A manager who
+wants the word gone before the lease runs out moves the card; the label follows it.
 
 ## Bot identities and profiles
 

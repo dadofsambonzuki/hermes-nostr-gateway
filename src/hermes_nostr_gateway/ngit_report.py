@@ -51,6 +51,9 @@ class Report:
         #: Issues a maintainer's kind-1631 resolved: the link moved and the card (if one
         #: was still open) was finished by it.
         "resolved": 0, "would_resolve": 0,
+        #: The bridge's word on an issue's card: `in-progress` while claimed and running,
+        #: `blocked` while it waits on a person. Counted when published, not when retracted.
+        "labels": 0, "label_errors": 0,
         #: Issue records this pass published itself, because the merge that answered them
         #: was made off-box and published only the proposal's applied status.
         "published": 0, "would_publish": 0})

@@ -315,6 +315,68 @@ def test_the_reviewer_does_not_retract_another_key_s_label():
                    for event in relays.deletions)
 
 
+def test_a_reviewing_claim_is_signed_by_the_reviewer_and_replaces_the_previous_word():
+    """The claim is the reviewer's third word: the same key, the same one-wide column."""
+    relays = FakeRelays()
+    earlier = a_publisher(relays)(PR, "Verdict: changes-requested", created_at=1, tip=EARLIER)
+    assert earlier.label_event
+
+    event_id, error = a_publisher(relays).ensure_label(
+        PR, label="reviewing", tip=TIP, address="")
+
+    assert event_id and not error
+    claim = next(event for event in relays.labels if event["id"] == event_id)
+    assert claim["pubkey"] == key(REVIEWER)
+    assert ["L", "#t"] in claim["tags"] and ["l", "reviewing", "#t"] in claim["tags"]
+    assert ["e", PR] in claim["tags"]
+    assert f"Tip: {TIP}" in claim["content"]
+    # The verdict label the same key published before is retracted -- a re-review's claim
+    # replaces the previous verdict's label, the same way a verdict replaces a claim.
+    assert any(event["kind"] == 5 and ["e", earlier.label_event] in event["tags"]
+               for event in relays.deletions)
+    sdk.Event.from_json(json.dumps(claim)).verify()
+
+
+def test_a_verdict_replaces_the_reviewing_claim():
+    relays = FakeRelays()
+    claim, error = a_publisher(relays).ensure_label(PR, label="reviewing", tip=TIP)
+    assert claim and not error
+
+    result = a_publisher(relays)(PR, "Verdict: approved", created_at=3, tip=TIP)
+
+    assert result.ok and result.label_event and result.label_event != claim
+    assert any(event["kind"] == 5 and ["e", claim] in event["tags"]
+               for event in relays.deletions)
+    newest = [event for event in relays.labels if event["id"] == result.label_event][0]
+    assert ["l", "approved", "#t"] in newest["tags"]
+
+
+def test_clearing_the_reviewing_claim_retracts_only_that_word():
+    relays = FakeRelays()
+    pub = a_publisher(relays)
+    claim, _error = pub.ensure_label(PR, label="reviewing", tip=TIP)
+    assert claim
+
+    ok, error = pub.clear_label(PR, label="reviewing")
+
+    assert ok and not error
+    assert any(event["kind"] == 5 and ["e", claim] in event["tags"]
+               for event in relays.deletions)
+
+
+def test_clearing_a_claim_never_retracts_a_verdict_label():
+    """An ended claim is not a verdict: `clear_label` leaves the record of a review alone."""
+    relays = FakeRelays()
+    result = a_publisher(relays)(PR, "Verdict: approved", created_at=1, tip=TIP)
+    assert result.ok and result.label_event
+
+    ok, error = a_publisher(relays).clear_label(PR, label="reviewing")
+
+    assert ok and not error
+    assert not any(event["kind"] == 5 and ["e", result.label_event] in event["tags"]
+                   for event in relays.deletions)
+
+
 # -- the merge guard's half ----------------------------------------------------
 
 #: The tip the merge would apply, and an earlier one: two full ids, as `ls-remote` prints them.

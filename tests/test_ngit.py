@@ -228,7 +228,7 @@ class FakeVerdictPublisher:
         self.published = 0
 
     def _label(self, pr_id: str, *, label: str, tip: str = "", address: str = "") -> str:
-        if label not in ngit_labels.VERDICT_LABELS:
+        if label not in ngit_labels.REVIEWER_LABELS:
             return ""
         content = ngit_labels.label_event(pr_id=pr_id, address=address, label=label,
                                           tip=tip)["content"]
@@ -237,9 +237,11 @@ class FakeVerdictPublisher:
                      and item.value == label and item.content == content), None)
         if same is not None:
             return same.event_id
-        # The reviewer replaces its own previous verdict label; another key's stays.
+        # The reviewer replaces its own previous word in the column -- a verdict replaces
+        # the claim it ended, a new claim replaces the previous verdict's label.
         held = [item for item in held
-                if not (item.author == self.pubkey and item.value in ngit_labels.VERDICT_LABELS)]
+                if not (item.author == self.pubkey
+                        and item.value in ngit_labels.REVIEWER_LABELS)]
         self.published += 1
         event = f"r{self.published:03d}".ljust(64, "0")
         held.append(ngit_labels.Label(value=label, event_id=event, created_at=2000,
@@ -268,6 +270,13 @@ class FakeVerdictPublisher:
                      address: str = "") -> tuple[str, str]:
         event = self._label(pr_id, label=label, tip=tip, address=address)
         return event, ""
+
+    def clear_label(self, pr_id: str, *, label: str, address: str = "") -> tuple[bool, str]:
+        """Retract this key's live `label`: the fake removes it from the relay's set."""
+        held = [item for item in self.harness.carried.get(pr_id, ())
+                if not (item.author == self.pubkey and item.value == label)]
+        self.harness.carried[pr_id] = tuple(held)
+        return True, ""
 
 
 class Harness:
@@ -401,7 +410,12 @@ class Harness:
                        closed=[self._signed(c) for c in feed.closed])
 
     def _issue_labels(self, ids):
-        """What a label read returns for issues: the default trusted `ready`, or a test's set."""
+        """What a label read returns for issues: the default trusted `ready`, or a test's set.
+
+        Whatever the bridge itself published to the issue (through `_label`, which lands the
+        event in `carried`) is part of the relay's answer too, so a second poll sees the
+        word it wrote rather than republishing it for ever.
+        """
         out = {}
         for issue_id in ids:
             labels = self.ready_labels.get(issue_id)
@@ -409,7 +423,7 @@ class Harness:
                 labels = (ngit_labels.Label(
                     value=self.config.ready_label or "ready", event_id="c" * 64,
                     author=TRUSTED_HEX),)
-            out[issue_id] = labels or ()
+            out[issue_id] = (*tuple(labels or ()), *tuple(self.carried.get(issue_id, ())))
         self.issue_label_reads.append(tuple(ids))
         return out
 
@@ -6923,3 +6937,145 @@ def test_a_persons_question_is_not_answered_by_a_label(harness):
 
     assert harness.task(task_id)["status"] == "blocked"
     assert report.prs["label_released"] == 0
+
+
+# -- claim labels: the reviewer's `reviewing`, the bridge's issue words --------
+
+
+def set_task_status(harness, task_id: str, status: str, *,
+                    claim_expires: int | None = None) -> None:
+    """Move a card the way the board would; the label pass reads only the row."""
+    harness.board.db.execute(
+        "UPDATE tasks SET status = ?, claim_expires = ? WHERE id = ?",
+        (status, claim_expires, task_id))
+
+
+def test_a_claimed_review_card_puts_reviewing_on_the_pr_with_its_tip(harness):
+    """The reviewer's column says a review is running, for the revision it is reading."""
+    pr, task = pr_with_review_task(harness, seed="e8", commit="abc123")
+    set_task_status(harness, task, "running", claim_expires=int(time.time()) + 600)
+
+    harness.prs_data = ([], [])
+    report = harness.sync()
+
+    assert harness.review_label_calls[-1] == (pr.id, "reviewing", "abc123")
+    values = {label.value for label in harness.carried[pr.id]}
+    assert values == {"reviewing", "review-required"}
+    claim = next(label for label in harness.carried[pr.id] if label.value == "reviewing")
+    assert claim.author == REVIEW_HEX
+    assert "Tip: abc123" in claim.content
+    assert report.prs["review_labels"] == 1
+    # The claim is the reviewer's word: the bridge's key never signs it.
+    for _pr, _address, add, _retract in harness.label_calls:
+        assert not (set(add) & set(ngit_labels.REVIEWER_LABELS))
+
+    # A quiet poll sees the claim it published and does not publish it again.
+    calls = len(harness.review_label_calls)
+    harness.sync()
+    assert len(harness.review_label_calls) == calls
+
+
+def test_a_verdict_replaces_the_claim_and_leaves_no_reviewing_label(harness):
+    pr, task = pr_with_review_task(harness, seed="e9", commit="abc123")
+    set_task_status(harness, task, "running")
+    harness.prs_data = ([], [])
+    harness.sync()
+    assert {label.value for label in harness.carried[pr.id]} == {
+        "reviewing", "review-required"}
+
+    review_verdict(harness, pr.id, "approved", event_id="a" * 64, created_at=3000)
+    harness.prs_data = ([], [])
+    harness.sync()
+
+    assert harness.review_label_calls[-1][:2] == (pr.id, "approved")
+    assert {label.value for label in harness.carried[pr.id]} == {"approved"}
+
+
+def test_an_abandoned_review_claim_retracts_the_reviewing_label(harness):
+    pr, task = pr_with_review_task(harness, seed="ea", commit="abc123")
+    set_task_status(harness, task, "running")
+    harness.prs_data = ([], [])
+    harness.sync()
+    assert any(label.value == "reviewing" for label in harness.carried[pr.id])
+
+    # The card stopped running without a verdict: the claim is over, and so is its word.
+    set_task_status(harness, task, "blocked")
+    harness.prs_data = ([], [])
+    report = harness.sync()
+
+    assert not any(label.value == "reviewing" for label in harness.carried[pr.id])
+    assert {label.value for label in harness.carried[pr.id]} == {"review-required"}
+    assert any("retracted the reviewer's `reviewing` label" in note for note in report.notes)
+
+
+def test_a_crashed_reviewers_expired_claim_is_not_reviewing(harness):
+    """The row still says running, but the lease ran out: nothing is being reviewed."""
+    pr, task = pr_with_review_task(harness, seed="eb", commit="abc123")
+    set_task_status(harness, task, "running", claim_expires=1)
+
+    harness.prs_data = ([], [])
+    harness.sync()
+
+    assert not any(label.value == "reviewing" for label in harness.carried[pr.id])
+
+
+def test_an_issue_carries_in_progress_while_its_card_is_claimed_and_running(harness):
+    issue = make_issue("c1", subject="Fix the parser")
+    harness.issues = [issue]
+    harness.details = {issue.hex: issue}
+    harness.sync()
+    task = harness.tasks()[0]
+    # Queued on the board: the word is the card's, so a ready card says nothing.
+    assert not any(call[0] == issue.hex for call in harness.label_calls)
+
+    set_task_status(harness, task["id"], "running", claim_expires=int(time.time()) + 600)
+    report = harness.sync()
+
+    assert harness.label_calls[-1] == (issue.hex, ADDRESS, ("in-progress",), ())
+    assert {label.value for label in harness.carried[issue.hex]} == {"in-progress"}
+    assert report.issues["labels"] == 1
+
+    # A quiet poll sees the word it wrote and does not publish it again.
+    calls = len(harness.label_calls)
+    harness.sync()
+    assert len(harness.label_calls) == calls
+
+
+def test_the_issue_word_follows_the_card_blocked_then_ends(harness):
+    issue = make_issue("c2", subject="Fix the parser")
+    harness.issues = [issue]
+    harness.details = {issue.hex: issue}
+    harness.sync()
+    task = harness.tasks()[0]
+    set_task_status(harness, task["id"], "running")
+    harness.sync()
+    assert {label.value for label in harness.carried[issue.hex]} == {"in-progress"}
+
+    set_task_status(harness, task["id"], "blocked")
+    harness.sync()
+    assert {label.value for label in harness.carried[issue.hex]} == {"blocked"}
+    assert harness.label_calls[-1][2] == ("blocked",)
+    assert len(harness.label_calls[-1][3]) == 1  # the `in-progress` event retracted
+
+    set_task_status(harness, task["id"], "done")
+    harness.sync()
+    assert not any(label.value for label in harness.carried.get(issue.hex, ()))
+    assert harness.label_calls[-1][2] == ()
+    assert len(harness.label_calls[-1][3]) == 1  # the `blocked` event retracted
+
+
+def test_an_expired_issue_claim_drops_in_progress(harness):
+    issue = make_issue("c3", subject="Fix the parser")
+    harness.issues = [issue]
+    harness.details = {issue.hex: issue}
+    harness.sync()
+    task = harness.tasks()[0]
+    set_task_status(harness, task["id"], "running", claim_expires=int(time.time()) + 600)
+    harness.sync()
+    assert {label.value for label in harness.carried[issue.hex]} == {"in-progress"}
+
+    # The worker died: the row still says running, the lease is in the past.
+    set_task_status(harness, task["id"], "running", claim_expires=1)
+    harness.sync()
+    assert not any(label.value == "in-progress"
+                   for label in harness.carried.get(issue.hex, ()))

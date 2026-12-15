@@ -79,7 +79,7 @@ from .fetch import fetch_many_blocking, fetch_tagged_blocking
 from .ngit_labels import (
     APPROVED,
     KIND_LABEL,
-    VERDICT_LABELS,
+    REVIEWER_LABELS,
     Label,
     Verdict,
     label_event,
@@ -559,19 +559,22 @@ class VerdictPublisher:
         """Publish the reviewer's label, and retire the reviewer's previous one.
 
         Returns `(event_id, error)`. The same signed event is what makes a retry idempotent:
-        the content carries the verdict word and the tip, so a live event that says exactly
-        the same thing is the one to keep rather than a reason to sign a second.
+        the content carries the word and the tip, so a live event that says exactly the same
+        thing is the one to keep rather than a reason to sign a second.
 
-        Only this key's events are retracted. Another signer's `approved` -- a maintainer's,
-        a second reviewer's -- is a second signature, not a duplicate, and NIP-09 could not
-        remove it from this key anyway.
+        The reviewer's column is one word wide -- the claim (`reviewing`) and the two
+        verdicts share it. Publishing any of them retracts every other word this key left
+        live, so a verdict replaces the claim it ended and a re-review's claim replaces the
+        previous verdict's label. Only this key's events are retracted: another signer's
+        `approved` -- a maintainer's, a second reviewer's -- is a second signature, not a
+        duplicate, and NIP-09 could not remove it from this key anyway.
         """
-        if not self.publish_labels or label not in VERDICT_LABELS:
+        if not self.publish_labels or label not in REVIEWER_LABELS:
             return "", ""
         unsigned = label_event(pr_id=pr_id, address=address, label=label, tip=tip)
         live = self._live_labels(pr_id)
         mine = [item for item in live
-                if item.author.lower() == self.pubkey and item.value in VERDICT_LABELS]
+                if item.author.lower() == self.pubkey and item.value in REVIEWER_LABELS]
         same = next((item for item in mine if item.content == unsigned["content"]), None)
         if same is not None:
             keep = same.event_id
@@ -602,8 +605,41 @@ class VerdictPublisher:
 
     def ensure_label(self, pr_id: str, *, label: str, tip: str = "",
                      address: str = "") -> tuple[str, str]:
-        """Finish an approval whose label half did not land: the heal the pass calls."""
+        """Finish a reviewer label half that did not land: the heal the pass calls.
+
+        Used for a verdict whose comment landed without its label, and for a `reviewing`
+        claim on a review card the board has claimed and is running.
+        """
         return self._publish_label(pr_id, label=label, tip=tip, address=address)
+
+    def clear_label(self, pr_id: str, *, label: str, address: str = "") -> tuple[bool, str]:
+        """Retract this key's live events carrying `label`, publishing nothing.
+
+        The end of a claim that produced no verdict: `reviewing` was written when the review
+        card was claimed and nothing replaced it -- the card was abandoned or archived, or
+        its claim expired. Only the named word goes, and only this key's own events: a
+        verdict label is the record of a review that happened, and stays until a newer
+        word replaces it.
+        """
+        if not self.publish_labels or label not in REVIEWER_LABELS:
+            return True, ""
+        mine = [item for item in self._live_labels(pr_id)
+                if item.author.lower() == self.pubkey and item.value == label and item.event_id]
+        if not mine:
+            return True, ""
+        errors: list[str] = []
+        now = int(time.time())
+        for item in mine:
+            try:
+                _, results = self._send_signed(retraction_event(item.event_id, created_at=now))
+            except Exception as exc:  # noqa: BLE001 - reported, never fatal
+                errors.append(f"retract {item.event_id[:8]}: {type(exc).__name__}: {exc}"[:200])
+                continue
+            if not any(good for good, _why in results.values()):
+                reason = next((why for good, why in results.values() if not good),
+                              "no relay accepted it")
+                errors.append(f"retract {item.event_id[:8]}: {reason}"[:200])
+        return not errors, "; ".join(errors)
 
     # -- the call -------------------------------------------------------
 

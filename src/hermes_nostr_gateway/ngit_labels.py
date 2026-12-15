@@ -1,18 +1,31 @@
 """A pull request's review state, published as a NIP-34 label on the PR itself.
 
-Four words, one namespace, two writers:
+One namespace, two writers on a PR -- and a third column the bridge keeps on an issue:
 
-    review-required    no verdict yet; the queue is waiting for a review
-    stale              a verdict exists, but it does not cover the tip the PR carries
-    changes-requested  the newest verdict asks for changes          (the reviewer's word)
-    approved           the newest verdict approves the tip           (the reviewer's word)
+    review-required    no verdict yet; the queue is waiting for a review   (the bridge)
+    stale              a verdict exists, but it does not cover the tip     (the bridge)
 
-The split is by *who is speaking*. `approved` and `changes-requested` are statements about
-the code, and the reviewer signs them -- the same key that signs the verdict comment, in
-the same act, so a reader of `ngit pr list` knows who approved. `review-required` and
-`stale` are statements about the queue, and the bridge signs them with the gateway's own
-key. Neither writer signs the other's words: the bridge may read a verdict label, report
-that it disagrees with the newest verdict, and retract only labels its own key published.
+    reviewing          a review of this revision is running                (the reviewer)
+    changes-requested  the newest verdict asks for changes                 (the reviewer)
+    approved           the newest verdict approves the tip                 (the reviewer)
+
+    in-progress        the issue's card is claimed and running             (the bridge)
+    blocked            the issue's card is waiting on a person             (the bridge)
+
+The split is by *who is speaking*. `approved`, `changes-requested` and `reviewing` are the
+reviewer's column, and the reviewer signs them -- the same key that signs the verdict
+comment, in the same act, so a reader of `ngit pr list` knows who approved, and while a
+review is running knows which key is reading which tip. `review-required` and `stale` are
+statements about the queue, and the bridge signs them with the gateway's own key. Neither
+writer signs the other's words: the bridge may read a verdict label, report that it
+disagrees with the newest verdict, and retract only labels its own key published.
+
+The issue words are not review state and never gate anything. They are the public face of
+the card the issue became: signed by the bridge, derived from the card row on every pass
+(`in-progress` while a claimed card is running and its lease is live, `blocked` while the
+card waits on a person, nothing while it is queued, finished or gone), and corrected
+whenever the row disagrees with the label. A crashed worker's claim expires on the board,
+and the next pass retracts the word with it.
 
 `stale` is not `review-required`: the first says an approval was given and no longer covers
 the head, the second says nobody has approved anything yet. They used to be one word; the
@@ -83,15 +96,28 @@ REVIEW_REQUIRED = "review-required"
 STALE = "stale"
 APPROVED = "approved"
 CHANGES_REQUESTED = "changes-requested"
+REVIEWING = "reviewing"
+IN_PROGRESS = "in-progress"
+BLOCKED = "blocked"
 
-#: The vocabulary, and the whole of it. One label per writer per PR, never two.
-LABELS = (REVIEW_REQUIRED, STALE, CHANGES_REQUESTED, APPROVED)
+#: The vocabulary, and the whole of it. One label per writer per item, never two.
+LABELS = (REVIEW_REQUIRED, STALE, REVIEWING, CHANGES_REQUESTED, APPROVED, IN_PROGRESS,
+          BLOCKED)
 
-#: The labels a reviewer owns: a verdict, signed by the same key as the verdict comment.
+#: The labels a reviewer owns: a verdict, or the claim on the review that ends in one,
+#: signed by the same key as the verdict comment. One column, one live word: publishing a
+#: verdict replaces the claim, and a claim that ends without a verdict is retracted.
 VERDICT_LABELS = (APPROVED, CHANGES_REQUESTED)
+
+#: The whole reviewer column: the claim plus the two verdicts it can end in.
+REVIEWER_LABELS = (REVIEWING, APPROVED, CHANGES_REQUESTED)
 
 #: The labels the bridge owns: the queue's state, signed by the gateway's key.
 QUEUE_LABELS = (REVIEW_REQUIRED, STALE)
+
+#: The bridge's words on an issue, derived from the card the issue became. Not review
+#: state: an issue has no verdict, and these are the card's own row made public.
+ISSUE_LABELS = (IN_PROGRESS, BLOCKED)
 
 #: One line of content per label: NIP-32 allows the label event to say why, and a reader who
 #: sees the event without the CLI (a relay dump, another client) should not have to guess.
@@ -99,13 +125,17 @@ CONTENT = {
     REVIEW_REQUIRED: "This pull request needs a review of its current tip before it can be merged.",
     STALE: ("An approval was given for an earlier revision. The tip has moved since, so the "
             "approval no longer covers what is on the branch; it needs a review again."),
+    REVIEWING: "A review of this revision is in progress.",
     CHANGES_REQUESTED: "A review asked for changes; see the review comments on this proposal.",
     APPROVED: "A review approved this revision; merging is the maintainer's decision.",
+    IN_PROGRESS: "Work on this issue is in progress on the repository's card board.",
+    BLOCKED: "Work on this issue is blocked, waiting on a question or a decision.",
 }
 
 #: The line a reviewer's label uses to name the revision it covers, written into the label's
-#: content. A label is attached to the PR as it stands, but an approval is a statement about
-#: a commit: recording it on the label makes the public artefact checkable on its own.
+#: content. A label is attached to the PR as it stands, but an approval -- or a `reviewing`
+#: claim -- is a statement about a commit: recording it on the label makes the public artefact
+#: checkable on its own.
 TIP_LINE = "Tip:"
 
 #: A verdict line: `Verdict: approved`, `## Verdict: changes needed`, `**VERDICT:** ...`.
@@ -312,6 +342,49 @@ def review_labels(*, verdict: Optional[VerdictAnchor] = None, review_card: bool 
         # verdict cannot be read, "review-required" would be a guess about a read that did
         # not happen -- so the label stays where it is until a verdict actually lands.
         return None if labelled else (REVIEW_REQUIRED,)
+    return ()
+
+
+def reviewer_word(*, verdict: Optional[VerdictAnchor] = None, tip: str = "",
+                  tip_at: int = 0, claiming: bool = False,
+                  merged: bool = False) -> Optional[str]:
+    """The word the reviewer's key should carry on the PR now, or None to leave its labels.
+
+    A verdict in force -- the same rule `review_labels` applies, a verdict covering the tip
+    the PR carries -- is the reviewer's newest word and wins: it may already have been
+    published with the comment, and this says which word the pass expects to see. A review
+    card claimed and running is the claim (`reviewing`): the reviewer is reading this tip.
+
+    None means the reviewer's labels are left alone. A merged PR keeps the verdict it was
+    decided on, and a superseded verdict label is a fact about the revision it reviewed,
+    not a claim about the current tip; only a claim that ended without a verdict is turned
+    into None on purpose, and the caller retracts that one.
+    """
+    if merged:
+        return None
+    if verdict is not None:
+        reviewed = verdict.tip
+        if reviewed and tip and reviewed == tip:
+            return verdict.label
+        if reviewed and tip and reviewed != tip:
+            return REVIEWING if claiming else None
+        if tip_at and verdict.created_at and verdict.created_at < tip_at:
+            return REVIEWING if claiming else None
+        return verdict.label
+    return REVIEWING if claiming else None
+
+
+def issue_word(status: str, *, claim_live: bool = True) -> tuple[str, ...]:
+    """The bridge's label for an issue whose card is in this board status, or ().
+
+    The card row is the state: `in-progress` while it is claimed and running (a lease that
+    has run out claims nothing), `blocked` while it waits on a person, and nothing while it
+    is queued, finished, gone or statusless. An unknown status is no label, never a guess.
+    """
+    if status == "running":
+        return (IN_PROGRESS,) if claim_live else ()
+    if status == "blocked":
+        return (BLOCKED,)
     return ()
 
 
