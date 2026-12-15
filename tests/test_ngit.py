@@ -3649,7 +3649,7 @@ def test_a_fold_off_a_closed_root_stays_a_record_when_reviews_are_off(harness):
 
 
 def test_a_fold_off_a_closed_root_is_not_released_when_the_alias_is_closed_too(harness):
-    """A close the same pass carries for the alias: nothing to queue, no `ready` line."""
+    """The root was closed last pass; the alias's own close arrives with the release pass."""
     root = make_pr("ra", commit="a" * 40, branch="pr/widget", created_at=1000)
     again = make_pr("rb", commit="b" * 40, branch="pr/widget", created_at=2000,
                     subject="Add a widget, from a clean branch")
@@ -3657,9 +3657,12 @@ def test_a_fold_off_a_closed_root_is_not_released_when_the_alias_is_closed_too(h
     harness.sync()                      # the fold is made while the root is still live
 
     harness.prs_data = ngit_fold.PrFeed(closed=[
-        ngit_fold.Closed(pr_id=root.id, created_at=3000, event_id="8" * 64),
+        ngit_fold.Closed(pr_id=root.id, created_at=3000, event_id="8" * 64)])
+    harness.sync()                      # the root is now closed; the alias is still folded
+
+    harness.prs_data = ngit_fold.PrFeed(closed=[
         ngit_fold.Closed(pr_id=again.id, created_at=3100, event_id="9" * 64)])
-    report = harness.sync()
+    report = harness.sync()             # the pass that would release it, with its close in it
 
     assert report.prs["tasks"] == 0
     assert not [text for _, text in harness.messages if "clean branch" in text]
