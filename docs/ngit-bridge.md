@@ -540,12 +540,21 @@ same branch and a revision all land on that one card; none of them makes a secon
   closed PR kept its card `open` until an operator hand-published a signed status. The pass
   makes a second fetch of kinds 1631/1632 filtered by `#e` over the PR ids its link table
   already holds (open ones only: applied and closed are final), and folds it into the same
-  feed, deduped by event id. That read is not bounded by the cursor on purpose — a status
+  feed, deduped by event id. `limit` counts events, not roots, so that fetch asks about the
+  ids in chunks of eight — a single filter over fifty roots lets a relay spend its read-ahead
+  on the first few roots' statuses and stop, and the close that goes missing is the one at the
+  back of a busy history. It is not bounded by the cursor on purpose — a status
   behind the cursor is the one the `#a` read stopped looking for — and it is safe to widen
   because a status is attributed by its root id: one naming a PR the board does not link is
   discarded, never acted on. The `#a` filter on 1618/1619 is unchanged: a proposal with no
   `a` cannot be attributed to a repository, and the filter is what keeps the pass from reading
   every ngit repository's PRs.
+
+  The `max_prs` budget is for news: a merge or a close the link row already records still runs
+  (a card that could not be closed on a locked board closes later) but costs no budget. The
+  poll re-reads everything after the cursor, which stops at the first deferred event, so on a
+  repo with a long merged history the recorded statuses outnumber the budget many times over —
+  charging for them put a status from today behind the oldest twenty-five for ever.
 - A card whose own premise is `after PR <short> merges` (or a `blocked on … PR <short>` line
   that names the merge) is **released** when the merge lands, with the commit named in the
   comment: the fact it waited on is now true. A blocked card that merely mentions the PR is

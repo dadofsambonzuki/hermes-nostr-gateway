@@ -877,6 +877,60 @@ def test_only_max_prs_are_announced_per_poll(home, store):
         made.close()
 
 
+def test_a_merge_the_row_records_does_not_spend_the_budget_a_newer_one_needs(harness):
+    """A long merged history re-read every pass must not put a new merge behind it."""
+    harness.config = bridge_config(assignee="default", lookback_hours=0, max_prs=10)
+    old = [make_pr(f"m{i}", commit=f"{i:040x}", created_at=1000 + i) for i in range(10)]
+    for pr in old:
+        harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, pr.id, state="merged",
+                                     detail={"author": pr.author, "subject": pr.subject,
+                                             "branch": pr.branch, "merge": pr.commit})
+        # The notice went out when the merge first ran; the feed re-reads it all the same.
+        harness.store.ngit_notice_put(ADDRESS, ngit_fold.KIND_PR, pr.id, "merged",
+                                      conversation=harness.target.conversation, text="old")
+        harness.store.ngit_notice_sent(ADDRESS, ngit_fold.KIND_PR, pr.id, "merged",
+                                       state="merged")
+    newest = make_pr("mnew", commit="f" * 40, created_at=9000)
+    harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, newest.id, state="signalled",
+                                 detail={"author": newest.author, "subject": newest.subject,
+                                         "branch": newest.branch})
+    harness.prs_data = ngit_fold.PrFeed(merges=[
+        ngit_fold.Merge(pr_id=pr.id, commit=pr.commit, created_at=1000 + i)
+        for i, pr in enumerate(old)] + [
+        ngit_fold.Merge(pr_id=newest.id, commit="e" * 40, created_at=9000)])
+
+    report = harness.sync()
+
+    row = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, newest.id)
+    assert json.loads(row["detail"])["merge"] == "e" * 40
+    assert row["state"] == "merged"
+    assert report.prs["deferred"] == 0
+
+
+def test_a_close_the_row_records_does_not_spend_the_budget_a_newer_one_needs(harness):
+    """The close walk's half of the same rule: recorded closes cost no budget."""
+    harness.config = bridge_config(assignee="default", lookback_hours=0, max_prs=10)
+    old = [make_pr(f"q{i}", commit=f"{i:040x}", created_at=1000 + i) for i in range(10)]
+    for pr in old:
+        harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, pr.id, state="closed",
+                                     detail={"author": pr.author, "subject": pr.subject,
+                                             "branch": pr.branch})
+    newest = make_pr("qnew", commit="f" * 40, created_at=9000)
+    harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, newest.id, state="signalled",
+                                 detail={"author": newest.author, "subject": newest.subject,
+                                         "branch": newest.branch})
+    harness.prs_data = ngit_fold.PrFeed(closed=[
+        ngit_fold.Closed(pr_id=pr.id, created_at=1000 + i, event_id=f"{i:064x}")
+        for i, pr in enumerate(old)] + [
+        ngit_fold.Closed(pr_id=newest.id, created_at=9000, event_id="f" * 64)])
+
+    report = harness.sync()
+
+    row = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, newest.id)
+    assert row["state"] == "closed"
+    assert report.prs["deferred"] == 0
+
+
 # -- outbound: PRs ------------------------------------------------------------
 
 def test_pr_signal_is_posted_once_and_never_twice(harness):
@@ -2067,6 +2121,41 @@ def test_a_closed_status_with_no_repo_tag_blocks_the_pr_card(home, store):
         assert "closed without a merge" in str(refused.value)
     finally:
         made.close()
+
+
+def test_the_status_read_asks_in_chunks_so_no_linked_root_is_truncated():
+    """`limit` counts events, not roots: one filter over fifty roots answers for the first few."""
+    proposals, closed, applied, ids = [], [], [], []
+    for index in range(12):
+        pr = make_pr(f"ab{index:x}", commit="a" * 40)
+        ids.append(pr.id)
+        proposals.append(_proposal_event(f"ab{index:x}"))
+        closed.append(_closed_event(f"cd{index:x}", pr.id, created_at=2000 + index))
+        applied.append(_applied_event(f"ef{index:x}", pr.id, "b" * 40, created_at=2100 + index))
+    events = [*closed, *applied, *proposals]
+
+    class _Shallow(_RecordingRelay):
+        """A relay that honours `limit` the way a real one does: the first N hits, then stop."""
+
+        def tagged(self, *, relays, kinds, tag, values, limit=50, a_tag=None, secret=None):
+            self.asks.append({"kinds": list(kinds), "tag": tag, "values": list(values)})
+            wanted = set(values)
+            hits = [("wss://relay.example", event) for event in self.events
+                    if int(event["kind"]) in kinds
+                    and any(t[0] == tag and t[1] in wanted for t in event["tags"])]
+            return hits[:limit]
+
+    relay = _Shallow(events)
+    reader = ngit.RelayPrs(["wss://relay.example"], ADDRESS,
+                           fetcher=relay.many, status_fetcher=relay.tagged)
+
+    feed = reader.statuses(ids)
+
+    # 24 statuses over 12 roots: a single request capped at 20 loses the tail of the list.
+    assert {c.pr_id for c in feed.closed} == set(ids)
+    assert {m.pr_id for m in feed.merges} == set(ids)
+    assert len(relay.asks) >= 2
+    assert all(len(ask["values"]) <= ngit.STATUS_CHUNK for ask in relay.asks)
 
 
 def test_a_status_naming_an_unknown_pr_changes_nothing(home, store):

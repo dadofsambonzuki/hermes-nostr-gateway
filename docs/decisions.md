@@ -1987,3 +1987,20 @@ built from the row's own note (subject, branch, author, tip) — the shape `_req
 already uses, and for the same reason: the poll may no longer be carrying the event. Only a
 close releases. A merge is the work landing; a duplicate that outlived one is history, and
 queuing it would put a card in front of a reviewer for work that is already on master.
+
+## The poll budget is for news, and a status read is per chunk of roots
+
+Two ways a close published on a busy repository never reached its row. The pass has one
+budget (`max_prs`) shared by the PR loop, the merge loop and the close loop, and the poll
+re-reads everything after the cursor — which stops at the first deferred event, so a repo
+whose feed still carries its merged history meets the same recorded merges every pass. The
+merge loop spent the whole budget on them and deferred everything newer: a close published
+that morning sorted behind 140 merges and was never applied. A merge or a close the link row
+already records still runs — a card that could not be closed on a locked board closes later —
+but costs no budget: the budget is for news.
+
+The other half was the read itself. The status fetch asks by `#e` over the link table's open
+roots, with `limit` 20. `limit` counts events, not roots: each root can carry an applied and
+a closed status and a retry of either, so one filter over fifty roots let a relay answer for
+the first few and stop. The fetch now asks about eight roots at a time, which twenty events
+covers twice over with room for a retry.

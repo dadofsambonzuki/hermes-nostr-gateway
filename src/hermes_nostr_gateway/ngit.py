@@ -132,6 +132,7 @@ from .ngit_fold import (
     is_skipped,
     issue_detail_from_json,
     issue_from_json,
+    merge_feeds,
     merge_from_event,
     npub_of,
     pull_request_from_event,
@@ -193,9 +194,17 @@ CURSOR_OVERLAP_S = 300
 MAX_STATUS_PRS = 50
 
 
-#: How many status events one PR's filter keeps. A PR has one applied or one closed status;
-#: twenty is deep enough for a relay that also replays retried publishes.
+#: How many status events one request keeps. The relay's `limit` counts events, not roots:
+#: one filter naming every linked root can spend its whole read-ahead on the first few
+#: roots' statuses (applied, closed, a retry of either) and stop before the last ones --
+#: and the status that goes missing is the close on a repo busy enough to need the widening.
 STATUS_READ_AHEAD = 20
+
+
+#: How many roots one `#e` status request names. At eight roots a request the read-ahead
+#: above covers every root's applied and closed status and still has room for a retried
+#: publish, so no root's status can be truncated away by a neighbour's history.
+STATUS_CHUNK = 8
 
 
 #: The cursor row the sweep keeps: when it last read through. Separate from `prs` on purpose --
@@ -568,13 +577,19 @@ class RelayPrs:
         if not self.relays:
             raise NgitError("ngit.relays (or relays.read) is empty: "
                             "nowhere to read a PR status")
-        raw = self._fetch_statuses(relays=self.relays, kinds=[KIND_APPLIED, KIND_CLOSED],
-                                   tag="e", values=ids, limit=STATUS_READ_AHEAD,
-                                   secret=self.secret)
-        # `fetch_tagged` names the relay that answered each event; a reader that just
-        # returns events is fine too, since a status is attributed by its own root id.
-        events = [item[1] if isinstance(item, tuple) else item for item in raw or ()]
-        return self._fold(events, wanted={KIND_APPLIED, KIND_CLOSED})
+        # One request per chunk of roots. `limit` is events, not roots: a single filter over
+        # fifty links lets a relay answer with the read-ahead's worth of the first roots'
+        # statuses and stop, and the root whose close was never seen is the one behind them.
+        feed = PrFeed()
+        for start in range(0, len(ids), STATUS_CHUNK):
+            raw = self._fetch_statuses(relays=self.relays, kinds=[KIND_APPLIED, KIND_CLOSED],
+                                       tag="e", values=ids[start:start + STATUS_CHUNK],
+                                       limit=STATUS_READ_AHEAD, secret=self.secret)
+            # `fetch_tagged` names the relay that answered each event; a reader that just
+            # returns events is fine too, since a status is attributed by its own root id.
+            events = [item[1] if isinstance(item, tuple) else item for item in raw or ()]
+            feed = merge_feeds(feed, self._fold(events, wanted={KIND_APPLIED, KIND_CLOSED}))
+        return feed
 
     def sweep(self, since: int) -> PrFeed:
         """The applied/closed statuses newer than `since`: what the trailing sweep reads.

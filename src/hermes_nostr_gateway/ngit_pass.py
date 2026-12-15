@@ -1288,13 +1288,23 @@ class Sync:
                 if merge.pr_id in polled_merges:
                     settled.append(merge.created_at)
                 continue
-            if budget <= 0:
-                report.prs["deferred"] += 1
-                if merge.pr_id in polled_merges:
-                    deferred.append(merge.created_at)
-                continue
-            known = next((pr for pr in feed.prs if pr.id == merge.pr_id), None)
             note = _detail(link)
+            # A merge the row already records is not news: its notice is in the channel and
+            # its cards were closed when it first ran. Re-running it is idempotent and stays
+            # -- a card that could not be closed on a locked board closes later -- but it
+            # must not spend the budget a status the row has not seen yet needs. On a repo
+            # whose feed carries its whole merged history the recorded merges outnumber the
+            # budget many times over, and charging for them puts everything newer behind the
+            # oldest twenty-five for ever.
+            recorded = bool(merge.commit) and str(note.get("merge") or "") == str(merge.commit)
+            if not recorded:
+                if budget <= 0:
+                    report.prs["deferred"] += 1
+                    if merge.pr_id in polled_merges:
+                        deferred.append(merge.created_at)
+                    continue
+                budget -= 1
+            known = next((pr for pr in feed.prs if pr.id == merge.pr_id), None)
             nevent = str(note.get("nevent") or "")
             if known is None and note.get("subject"):
                 known = PullRequest(id=merge.pr_id, author=str(note.get("author") or ""),
@@ -1302,11 +1312,11 @@ class Sync:
                                     branch=str(note.get("branch") or ""), nevent=nevent,
                                     commit=str(note.get("commit") or ""))
             text = merged_message(known, merge, nevent)
-            budget -= 1
             if merge.pr_id in polled_merges:
                 settled.append(merge.created_at)
             if dry_run:
-                report.prs["would_post"] += 1
+                if not recorded:
+                    report.prs["would_post"] += 1
                 continue
             # The merge is written on the row before the notice is queued: `applied` is
             # final, and a revision that arrives while the notice is still undelivered
@@ -1336,16 +1346,23 @@ class Sync:
                 if stopped.pr_id in polled_closed:
                     settled.append(stopped.created_at)
                 continue
-            if budget <= 0:
-                report.prs["deferred"] += 1
-                if stopped.pr_id in polled_closed:
-                    deferred.append(stopped.created_at)
-                continue
-            budget -= 1
+            # A row that already says `closed` is not news either, and by the same rule as
+            # the merge above it costs no budget: the walk still runs so a card that could
+            # not be blocked on a locked board is blocked later, but a repo with a long
+            # closed history must not spend the budget for a close the row has not seen.
+            already = str(link.get("state") or "") == "closed"
+            if not already:
+                if budget <= 0:
+                    report.prs["deferred"] += 1
+                    if stopped.pr_id in polled_closed:
+                        deferred.append(stopped.created_at)
+                    continue
+                budget -= 1
             if stopped.pr_id in polled_closed:
                 settled.append(stopped.created_at)
             if dry_run:
-                report.prs["would_close"] += 1
+                if not already:
+                    report.prs["would_close"] += 1
                 continue
             # A queued "ready for review" line for a PR that has since been closed is
             # noise: nothing is being hidden, the line never landed.
