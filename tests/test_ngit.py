@@ -210,8 +210,8 @@ class _Reader:
     def issue_labels(self, ids):
         return self.harness._issue_labels(ids)
 
-    def comments(self, ids):
-        return self.harness._comments(ids)
+    def comments_to(self, keys):
+        return self.harness._comments_to(keys)
 
 
 class FakeVerdictPublisher:
@@ -440,11 +440,17 @@ class Harness:
                                   history=self.histories.get(pr, ()))
         return ngit.ReadState(prs=prs, relays=("wss://relay.example",))
 
-    def _comments(self, ids):
-        """Raw kind-1111 comments per root, as `RelayLabels.comments` returns them."""
-        self.comment_reads.append(tuple(ids))
-        grouped = {root: list(self.comments_by_root.get(root, ())) for root in ids
-                   if self.comments_by_root.get(root)}
+    def _comments_to(self, keys):
+        """Raw kind-1111 comments that p-tag one of `keys`, as `RelayLabels.comments_to` returns."""
+        self.comment_reads.append(tuple(keys))
+        wanted = {str(key).lower() for key in keys}
+        grouped: dict[str, list[dict]] = {}
+        for root, events in self.comments_by_root.items():
+            for event in events:
+                tags = event.get("tags") or ()
+                if any(len(tag) >= 2 and str(tag[0]) == "p" and str(tag[1]).lower() in wanted
+                       for tag in tags):
+                    grouped.setdefault(root, []).append(event)
         return grouped, ("wss://relay.example",)
 
     def _label(self, pr_id: str, address: str, add, retract=()):
@@ -5454,8 +5460,8 @@ def test_a_comment_that_names_somebody_else_is_not_a_mention(harness):
     assert report.mentions["seen"] == 0 and report.mentions["created"] == 0
 
 
-def test_the_npub_in_the_words_counts_when_the_tag_is_missing(harness):
-    """A client that drops the `p` tag still leaves the reference in the body."""
+def test_a_reference_with_no_p_tag_is_not_read_as_a_mention(harness):
+    """The mention read is `#p` over the role keys: a tagless reference has no handle."""
     issue = make_issue("d1")
     harness.issues = [issue]
     harness.details = {issue.hex: issue}
@@ -5466,7 +5472,57 @@ def test_the_npub_in_the_words_counts_when_the_tag_is_missing(harness):
 
     report = harness.sync()
 
+    assert report.mentions["created"] == 0
+    assert harness.comment_reads[-1] == tuple(role.key for role in harness.roles)
+
+
+def test_a_mention_on_a_root_past_the_first_links_is_read(harness):
+    """The read asks about the roles, not about the link table: no root is out of range."""
+    for index in range(210):
+        old = make_pr(f"c{index:x}", commit="a" * 40, created_at=1000 + index)
+        harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, old.id, state="signalled",
+                                     detail={"author": old.author, "subject": old.subject,
+                                             "branch": old.branch})
+    newest = make_pr("cd", commit="b" * 40, created_at=9000)
+    harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, newest.id, state="signalled",
+                                 detail={"author": newest.author, "subject": newest.subject,
+                                         "branch": newest.branch})
+    harness.comments_by_root[newest.id] = [mention_event("ce", root=newest.id)]
+
+    report = harness.sync()
+
     assert report.mentions["created"] == 1
+    assert harness.comment_reads[-1] == tuple(role.key for role in harness.roles)
+
+
+def test_the_mention_read_asks_by_key_not_by_root():
+    """`comments_to` sends one `p` filter per role key and files each comment under its root."""
+    calls: list[dict] = []
+
+    def fetch(**kwargs):
+        calls.append(kwargs)
+        return [
+            ("wss://a.example", {"id": "1" * 64, "kind": ngit_fold.KIND_COMMENT, "content": "rebase",
+                                 "created_at": 1000, "pubkey": TRUSTED_HEX,
+                                 "tags": [["E", "aa" * 32], ["p", SELF_HEX]]}),
+            ("wss://a.example", {"id": "2" * 64, "kind": ngit_fold.KIND_COMMENT, "content": "hi",
+                                 "created_at": 1100, "pubkey": TRUSTED_HEX,
+                                 "tags": [["e", "bb" * 32], ["p", SELF_HEX]]}),
+            ("wss://a.example", {"id": "3" * 64, "kind": ngit_fold.KIND_COMMENT, "content": "x",
+                                 "created_at": 1200, "pubkey": TRUSTED_HEX,
+                                 "tags": [["p", SELF_HEX]]}),
+        ]
+
+    reader = ngit.RelayLabels(["wss://a.example"], ADDRESS, fetcher=fetch)
+    grouped, answered = reader.comments_to([SELF_HEX, TRUSTED_HEX])
+
+    assert len(calls) == 1
+    assert calls[0]["tag"] == "p" and calls[0]["values"] == [SELF_HEX, TRUSTED_HEX]
+    assert calls[0]["kinds"] == [ngit_fold.KIND_COMMENT]
+    assert [event["id"] for event in grouped["aa" * 32]] == ["1" * 64]
+    assert [event["id"] for event in grouped["bb" * 32]] == ["2" * 64]
+    assert len(grouped) == 2
+    assert "wss://a.example" in answered
 
 
 def test_a_mention_on_a_pull_request_uses_the_pr_command(harness):

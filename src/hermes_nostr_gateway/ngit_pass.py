@@ -54,7 +54,6 @@ from .ngit import (
     CURSOR_OVERLAP_S,
     KIND_ISSUE,
     KIND_PR,
-    MAX_MENTION_ROOTS,
     MAX_STATUS_PRS,
     SWEEP_CURSOR,
     TERMINAL_GUARD_STATES,
@@ -920,14 +919,16 @@ class Sync:
         """Route a comment that names one of this installation's roles.
 
         A request is a NIP-27 `p` tag naming a role's key on a kind-1111 comment whose root
-        is an issue or PR the bridge has linked, or the same key left in the words as a
-        `nostr:npub...` reference; the read is the one `read` uses for verdicts, kept
-        unfolded because the `p` tags are the whole signal. The gate is the control pane's
-        trusted npubs, on every plane: a stranger can already file an issue, and naming a bot
-        must not be a second way to spend a worker turn. The answer is the role's -- the
-        gateway replies, the review role re-queues the PR's review, a role with no profile
-        says what to run -- and it is remembered either way, refusals included, so the
-        decision is made once and a re-poll cannot re-litigate it.
+        is an issue or PR the bridge has linked. The read is by the role keys
+        (`RelayLabels.comments_to`), not by the linked roots: the addressing is the
+        instruction, so no root falls outside it however many links the repository holds —
+        and a comment that names no role in a `p` tag is not addressed to one, whatever it
+        says in the words, because no filter can find it without walking every thread. The
+        gate is the control pane's trusted npubs, on every plane: a stranger can already
+        file an issue, and naming a bot must not be a second way to spend a worker turn. The
+        answer is the role's -- the gateway replies, the review role re-queues the PR's
+        review, a role with no profile says what to run -- and it is remembered either way,
+        refusals included, so the decision is made once and a re-poll cannot re-litigate it.
         """
         key = self.target.key
         info: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -935,24 +936,26 @@ class Sync:
             info[str(row["source_id"])] = ("issue", _detail(row))
         for row in self.store.ngit_links(key, KIND_PR):
             info[str(row["source_id"])] = ("PR", _detail(row))
-        roots = list(info)[:MAX_MENTION_ROOTS]
-        if not roots or not self.roles:
+        keys = [role.key for role in self.roles if role.key]
+        if not info or not keys:
             return
         if self.state is None:
             report.notes.append("mentions: no relays to read comments from")
             return
-        read_comments = getattr(self.state, "comments", None)
+        read_comments = getattr(self.state, "comments_to", None)
         if not callable(read_comments):
             report.notes.append("mentions: this reader cannot supply raw comments")
             return
         try:
-            grouped, _relays = read_comments(roots)
+            grouped, _relays = read_comments(keys)
         except Exception as exc:  # noqa: BLE001 - a read failure is a report line
             report.errors.append(f"mentions: {type(exc).__name__}: {exc}"[:200])
             return
         budget = max(1, int(self.config.max_new or 1))
         for root, events in grouped.items():
-            kind, note = info.get(root, ("issue", {}))
+            if root not in info:
+                continue                # a comment on a thread this repository does not link
+            kind, note = info[root]
             for event in sorted(events, key=lambda e: (int(e.get("created_at") or 0),
                                                        str(e.get("id") or ""))):
                 comment_id = str(event.get("id") or "")

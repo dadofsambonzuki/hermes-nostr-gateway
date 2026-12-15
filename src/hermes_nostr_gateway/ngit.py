@@ -219,12 +219,6 @@ SWEEP_CURSOR = "prs_reconcile"
 NOTIFY_TIMEOUT_S = 20.0
 
 
-#: Roots one mention pass may ask a relay for. One REQ per relay for the batch, so this is
-#: the size of a filter set rather than of a message: a repository with thousands of linked
-#: PRs would otherwise build a REQ no relay will answer.
-MAX_MENTION_ROOTS = 200
-
-
 #: The oldest `ngit` the bridge will drive. Pinned because the bridge parses `--json`
 #: documents and reads the `merge-commit-id` tag, and a missing or older binary must fail at
 #: a preflight rather than at 03:00 in a cron log. Bump this when a document the bridge
@@ -912,10 +906,11 @@ class RelayLabels:
                                                     tuple[str, ...]]:
         """Raw kind-1111 comments per root, and the relays that answered any of them.
 
-        `read` keeps only what a verdict needs, and a verdict does not need the `p` tags. A
-        mention *is* those tags (NIP-27: a mentioned pubkey is `p`), so the mention pass
-        reads the same events without folding them first. One REQ per relay for the whole
-        batch, as `read` does.
+        The read `ngit_thread.thread_reader` uses: a card holds the ids it is about, so the
+        filter set is as small as the thread. `read` keeps only what a verdict needs, and a
+        verdict does not need the `p` tags; a mention *is* those tags, so the mention pass
+        reads by them instead (`comments_to`) -- the address is the handle, and it cannot
+        fall outside a batch.
         """
         wanted = [str(root) for root in ids if str(root or "").strip()]
         if not wanted:
@@ -933,6 +928,40 @@ class RelayLabels:
             seen.add(event_id)
             root = _tag_value(event, "E")
             if root in wanted:
+                grouped.setdefault(root, []).append(event)
+        answered = tuple(dict.fromkeys(str(relay) for relay, _ in events or ()))
+        return grouped, answered
+
+    def comments_to(self, keys: Sequence[str]) -> tuple[dict[str, list[dict[str, Any]]],
+                                                        tuple[str, ...]]:
+        """Raw kind-1111 comments that p-tag one of `keys`, grouped by thread root.
+
+        The mention read is driven by the addressing and not by the link table: one filter
+        per role key on `p` (NIP-27's spelling of an @npub), so the cost is the number of
+        keys a person can address and not the number of roots the repository has. A read
+        built from the linked roots had to be capped -- one filter per PR is a REQ no relay
+        will answer -- and the cap took the oldest links, so a comment on a newer PR was
+        never read at all.
+
+        Each comment is filed under the root its `E` tag (or `e`) names; whether that root
+        is a thread this installation links is the caller's question.
+        """
+        wanted = [str(key).strip() for key in keys if str(key or "").strip()]
+        if not wanted:
+            return {}, ()
+        if not self.relays:
+            raise NgitError("no relays configured: comments cannot be read")
+        events = self._fetch(relays=self.relays, kinds=[KIND_COMMENT], tag="p",
+                             values=wanted, limit=READ_AHEAD, secret=self.secret)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        seen: set[str] = set()
+        for _relay, event in events or ():
+            event_id = str(event.get("id") or "")
+            if not event_id or event_id in seen:
+                continue
+            seen.add(event_id)
+            root = _tag_value(event, "E") or _tag_value(event, "e")
+            if root:
                 grouped.setdefault(root, []).append(event)
         answered = tuple(dict.fromkeys(str(relay) for relay, _ in events or ()))
         return grouped, answered

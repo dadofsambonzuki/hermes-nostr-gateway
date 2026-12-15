@@ -2017,3 +2017,24 @@ events by `#e` as before, and the issue event's own `t` tags fetched by the repo
 for a `t` tag is the issue's own pubkey, so a trusted author's `t: ready` queues exactly as
 their 1985 label does and a stranger's queues nothing. Reading by `#a` rather than by id also
 matches how issues are announced: every issue event carries its repository address.
+## A mention is read by the roles it names, not by the roots the repository links
+
+The mention pass read kind-1111 comments by `#E` over the link table's roots, one filter per
+root, so the batch had to be capped (`MAX_MENTION_ROOTS = 200`). `ngit_links` is ordered oldest
+first, so the cap kept the oldest 200 links and dropped the newest: with 222 linked roots the
+two newest PRs — the ones someone had actually just commented on — were never read, and the
+pass reported `mentions: 122 seen, 0 reply task(s)` as if nothing were there. A cap that takes
+the oldest rows is worse than no cap at all; the root-driven read cannot be uncapped either,
+because a filter per PR is a REQ no relay will answer.
+
+The read is now made by the role keys themselves — one `#p` filter per role
+(`RelayLabels.comments_to`) — and each comment's root (`E`, or `e`) is looked up in the link
+table afterwards. The addressing is the instruction: the cost is the number of roles a person
+can address, not the number of roots the repository holds, and no root can fall outside the
+read. The authorisation gate is unchanged (`control.trusted_npubs`, on every plane).
+
+One consequence, accepted: a comment that names a role only in its words, with no `p` tag at
+all, is no longer read. The old text fallback existed because the root-driven read already
+held every comment and could afford to look at the words; a `#p`-driven read has no handle to
+such a comment, and neither does the plane's own mention subscription, which is `#p` too. A
+`nostr:npub…` reference in the words still decides *which* role a matched comment names.

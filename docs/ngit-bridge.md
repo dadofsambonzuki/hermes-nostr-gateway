@@ -299,11 +299,15 @@ Two operational notes:
 
 An @mention of the gateway in an issue or PR comment becomes one reply task
 (`mention_assignee`, else `assignee`), and nothing else in the repo does. The detection is the
-NIP-27 `p` tag naming the gateway's own key on a kind-1111 comment whose root the bridge has
-linked; a `nostr:npub…` reference in the words counts too, for a client that dropped the tag.
-Only a trusted npub's mention becomes a task: a stranger can already file an issue, and a
-mention must not be a second way to spend a worker turn. Refused mentions are recorded with no
-task, so the decision is made once.
+NIP-27 `p` tag naming a role's key on a kind-1111 comment whose root the bridge has linked.
+The read is made by those keys (`RelayLabels.comments_to`, one `#p` filter each), not by the
+linked roots: the addressing is the instruction, so a comment on any linked root is found
+however many roots the repository has — a read built from the roots has to be capped to fit
+in a REQ, and a cap takes whichever links are not in it. A comment that names no role in a
+`p` tag is not addressed to one, whatever the words say: there is no filter for a name in
+prose that does not also read every thread. Only a trusted npub's mention becomes a task: a
+stranger can already file an issue, and a mention must not be a second way to spend a worker
+turn. Refused mentions are recorded with no task, so the decision is made once.
 
 The task carries the comment, the root nevent and the comment id, and the exact command that
 publishes the reply in the thread — `ngit issue comment … --reply-to <comment> --nsec-file
@@ -325,9 +329,10 @@ config already names — so enrolling a bot is naming its key, not maintaining a
 | `review` | `ngit.review_secret_file` (through the same reviewer derivation the verdict gate uses) | the PR's review card goes back in the queue — a verdict, not a message |
 | `deps` | `deps.signer` | a task carrying the run its answer actually is: `hng deps run --repo <name>` |
 
-The resolution is `roles.addressed`: a `p` tag, or the `nostr:npub…` reference in the words, and
-role order decides a comment that names two of ours (the gateway first — the general profile
-answering is the safe default). The gate is the same one on every plane — `control.trusted_npubs`
+The resolution is `roles.addressed`: the `p` tag on a comment the read has already matched
+(role order decides one that names two of ours — the gateway first, the general profile
+answering is the safe default), and a `nostr:npub…` reference in the words still settles which
+role a matched comment is for. The gate is the same one on every plane — `control.trusted_npubs`
 — because authorisation is a property of the person, not of the transport. A plane that learns
 to read a new kind of message calls `addressed` and the gate; it does not grow its own rule.
 
