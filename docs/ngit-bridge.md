@@ -367,7 +367,14 @@ same branch and a revision all land on that one card; none of them makes a secon
   that is the event the PR opened with. The folded proposal still gets a **row of its own** —
   `state = skipped: folded onto <root>`, `detail.folded_into` naming the root and the task id
   the root's card — because it is still a proposal on the relay: `ngit pr list` shows it open
-  and `ngit merge` accepts it. **A PR's author is gated exactly as an issue's**: a
+  and `ngit merge` accepts it. **The fold does not outlive its root.** A proposal that a status
+  in the same poll already finished is never folded — the supersede (close the bad root,
+  republish the branch, seconds apart) reaches one poll as one feed, and folding there would
+  hand the live proposal to a dead root — and a row already folded onto a root that is later
+  **closed** is released: the alias is read as a root of its own, with the card and the notice
+  the brief needs, from the row's own note. Only a close releases, because a merge is the work
+  landing: a duplicate that outlived a merge is history, not a proposal to queue. **A PR's
+  author is gated exactly as an issue's**: a
   trusted npub's PR -- or a repository maintainer's -- gets the `ready` review task; anyone
   else's is created `blocked` and the channel gets one question naming the PR and the command
   that answers it. A review task
@@ -606,6 +613,10 @@ machine-readable form. Every walk that owns a *root's* card ignores these rows �
 labels, verdicts, fixes, stale reviews — because the alias has no card, label or review of its
 own. The merge route is the exception: `ngit merge-check <folded id>` follows `folded_into` to
 the root's row, so merging the alias checks the card the work is actually sitting on.
+
+A fold lasts only while its root is open: when the root's row is `closed`, the pass releases
+the alias — the row becomes a root's row (card, notice, task id) on the next pass, because a
+skipped row that outlived a close is a proposal nothing would ever read.
 
 ## The verdict on the PR
 
@@ -919,8 +930,9 @@ In the gateway store (`store.py`):
   lifecycle: `skipped: <reason>` says the pass read this proposal and deliberately made no card
   of its own — today `skipped: folded onto <root>` for a re-push published as a second 1618,
   with `detail.folded_into` naming the root in full. A skipped row never advances, and every
-  walk that owns a root's card ignores it; `hng ngit audit` lists it as `folded` (or
-  `skipped`), never as `linked`.
+  walk that owns a root's card ignores it; the one exception is the release that unfreezes a
+  fold whose root was closed, which rewrites the row as a root's own. `hng ngit audit` lists it
+  as `folded` (or `skipped`), never as `linked`.
   A PR has **one row per proposal**: the root carries the card, and a folded re-push gets its
   own row saying which root it repeats. The `note` keeps the PR's
   nevent, subject, author, branches, the tip an event last named (`tip`, `tip_at`) and the

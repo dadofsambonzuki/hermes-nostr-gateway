@@ -3546,6 +3546,108 @@ def test_a_fold_row_never_becomes_the_root_a_later_repush_folds_onto(harness):
     assert len(review_tasks(harness)) == 1
 
 
+def test_a_closed_root_does_not_claim_the_branch_a_republish_arrives_on():
+    """Close-then-republish in one poll: the live proposal is a root, not a revision."""
+    root = make_pr("ba", commit="a" * 40, branch="pr/widget", created_at=1000)
+    again = make_pr("bb", commit="b" * 40, branch="pr/widget", created_at=2000)
+
+    fresh, repeats = ngit_fold.fold_repeats([], [root, again], {}, {root.id})
+
+    assert [pr.id for pr in fresh] == [root.id, again.id] and repeats == []
+
+
+def test_a_root_closed_and_republished_in_one_poll_still_gets_a_review_card(harness):
+    """The supersede: a bad root closed and the branch republished, both in one poll.
+
+    The root is closed by the same pass that first sees it, so it has no link row for the
+    fold to read; the branch claim comes from the poll's own proposals, and it is the poll
+    that has to know a finished proposal cannot be a root. Without that the clean proposal
+    is recorded as that dead root's revision: no card, no reader, no verdict, for ever.
+    """
+    root = make_pr("ca", commit="a" * 40, branch="pr/widget", created_at=1000)
+    again = make_pr("cb", commit="b" * 40, branch="pr/widget", created_at=2000,
+                    subject="Add a widget, from a clean branch")
+    harness.prs_data = ngit_fold.PrFeed(
+        prs=[root, again],
+        closed=[ngit_fold.Closed(pr_id=root.id, created_at=2500, event_id="5" * 64)])
+
+    report = harness.sync()
+
+    tasks = review_tasks(harness)
+    assert [task["idempotency_key"] for task in tasks] == [f"ngit:pr:{again.id}"]
+    assert tasks[0]["status"] == "ready"
+    links = {row["source_id"]: row for row in pr_links(harness)}
+    assert not str(links[again.id]["state"]).startswith(ngit_fold.SKIPPED_PREFIX)
+    assert links[again.id]["task_id"] == tasks[0]["id"]
+    assert report.prs["folded"] == 0 and report.prs["tasks"] == 1
+
+
+def test_a_fold_whose_root_is_closed_becomes_its_own_root(harness):
+    """A fold is provisional: once its root is closed the alias is the live proposal."""
+    root = make_pr("da", commit="a" * 40, branch="pr/widget", created_at=1000)
+    again = make_pr("db", commit="b" * 40, branch="pr/widget", created_at=2000,
+                    subject="Add a widget, from a clean branch")
+    harness.prs_data = ([root, again], [])
+    harness.sync()
+    assert len(review_tasks(harness)) == 1          # folded: one card, for the root
+
+    harness.prs_data = ngit_fold.PrFeed(
+        closed=[ngit_fold.Closed(pr_id=root.id, created_at=3000, event_id="6" * 64)])
+    harness.sync()
+
+    # The row alone is enough: the poll no longer carries the alias's event.
+    harness.prs_data = ngit_fold.PrFeed()
+    report = harness.sync()
+
+    tasks = {task["idempotency_key"]: task for task in review_tasks(harness)}
+    assert f"ngit:pr:{again.id}" in tasks
+    assert tasks[f"ngit:pr:{again.id}"]["status"] == "ready"
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, again.id)
+    assert not str(link["state"]).startswith(ngit_fold.SKIPPED_PREFIX)
+    assert link["task_id"] == tasks[f"ngit:pr:{again.id}"]["id"]
+    assert report.prs["tasks"] == 1
+    assert any("which is closed" in note for note in report.notes)
+
+
+def test_a_fold_whose_root_is_merged_is_left_alone(harness):
+    """A merge is the work landing: the duplicate that outlived it is history, not a PR."""
+    root = make_pr("ea", commit="a" * 40, branch="pr/widget", created_at=1000)
+    again = make_pr("eb", commit="b" * 40, branch="pr/widget", created_at=2000)
+    harness.prs_data = ([root, again], [])
+    harness.sync()
+
+    harness.prs_data = ngit_fold.PrFeed(
+        merges=[ngit_fold.Merge(pr_id=root.id, commit="c" * 40, created_at=3000)])
+    harness.sync()
+
+    harness.prs_data = ngit_fold.PrFeed()
+    report = harness.sync()
+
+    tasks = {task["idempotency_key"]: task for task in review_tasks(harness)}
+    assert f"ngit:pr:{again.id}" not in tasks
+    assert report.prs["tasks"] == 0
+
+
+def test_a_fold_off_a_closed_root_stays_a_record_when_reviews_are_off(harness):
+    """No cards are made with reviews off, so there is nothing to release the alias into."""
+    harness.config = bridge_config(assignee="default", lookback_hours=0, reviews=False)
+    root = make_pr("fa", commit="a" * 40, branch="pr/widget", created_at=1000)
+    again = make_pr("fb", commit="b" * 40, branch="pr/widget", created_at=2000)
+    harness.prs_data = ([root, again], [])
+    harness.sync()
+
+    harness.prs_data = ngit_fold.PrFeed(
+        closed=[ngit_fold.Closed(pr_id=root.id, created_at=3000, event_id="7" * 64)])
+    harness.sync()
+
+    harness.prs_data = ngit_fold.PrFeed()
+    harness.sync()
+
+    assert review_tasks(harness) == []
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, again.id)
+    assert str(link["state"]).startswith(ngit_fold.SKIPPED_PREFIX)
+
+
 def test_a_revision_does_not_edit_a_card_that_is_still_running(harness):
     """A worker reading the old tip is told the tip moved; its claim is not taken away."""
     pr = make_pr("f9", commit="a" * 40)
