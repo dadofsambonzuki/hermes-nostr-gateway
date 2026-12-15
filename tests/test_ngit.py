@@ -289,6 +289,7 @@ class Harness:
                  resolver=None,
                  owns: tuple[str, ...] = (TRUSTED_HEX,),
                  roles: tuple | None = None,
+                 previews=None,
                  now: Callable[[], float] = time.time):
         self.home = home
         self.store = store
@@ -338,6 +339,9 @@ class Harness:
         #: test that wants one installs a `FakeResolver`; `None` is a deployment with no
         #: maintainer key, and the pass then says so instead of writing.
         self.resolver = resolver
+        #: The PR preview manager (`previews.PreviewManager`), or None for tests that do not
+        #: configure previews. New tests set this after constructing the harness.
+        self.previews = previews
         self.control = ControlConfig.from_config(
             {"trusted_npubs": [npub(key) for key in trusted]})
         #: The pass's clock. Pinned by the tests whose fixtures sit inside a time window,
@@ -521,7 +525,7 @@ class Harness:
             notify=self.notifier, anchor=self.anchor,
             labels=self.labeler, state=self.state, applied=self.applied,
             self_npub=self.self_npub, verdicts=self.verdict_publisher,
-            resolver=self.resolver, roles=self.roles,
+            resolver=self.resolver, roles=self.roles, previews=self.previews,
             now=self.now)
 
     def task(self, task_id: str):

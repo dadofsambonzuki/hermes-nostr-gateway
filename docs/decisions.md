@@ -7,6 +7,33 @@ scope, gates and PR. A decision earned by a blocked card lands here once it is m
 Each entry says what was decided and *why*, because the reason is the part that stops the same
 argument coming back.
 
+## Previews are a static build, a capability URL and a card note
+
+A PR preview is static build output served from a dedicated directory, not a running copy of
+the app: the stacked-PR case that motivated the feature (try a Vite/React change before
+merging) needs only `dist/`, and a static directory has no service port, process supervisor
+or per-language runner to isolate. Dynamic previews can layer on the same record and URL
+shape later.
+
+The URL is `<public_url>/p/<pr>/<tip>/<token>/` — the PR and tip make it deterministic and
+make a revision a new URL, and the token is a capability an unguessable path needs. The link
+is posted on the PR's kanban card, never as a PR comment or channel notice: a Nostr thread is
+public and a private installation's preview URL is not. The server listens on loopback with a
+reverse proxy in front; that is where a hostname and any extra network gate live.
+
+The build gets a `git archive` snapshot and an explicit environment, and runs inside
+bubblewrap with `/home` and `/tmp` as empty tmpfs mounts — the gateway identity, review key,
+config, state DB and live checkout do not exist in its namespace. A build failure removes
+the old output before the new tip is attempted and clears the URL, because a link that
+outlives the code it named is worse than no link. Failed tips are not retried automatically;
+a revision or `hng preview build` is the retry, so a broken PR cannot spend every pass's
+build budget or repost the same error every ten minutes.
+
+Why not a foreground dev server or a per-project runner: every project would re-invent the
+build environment, credential isolation and cleanup, and one of them would get the secret
+boundary wrong. Why not the gateway daemon: its Unix socket deliberately has no HTTP/auth
+surface, and a static file server is a separate, read-only process.
+
 ## A message nothing will deliver is settled, not queued
 
 Two rows can sit undelivered with no path to them. A message that arrived while no adapter was

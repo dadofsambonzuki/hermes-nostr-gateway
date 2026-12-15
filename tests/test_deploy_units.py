@@ -155,3 +155,19 @@ def test_the_dependency_timer_is_daily_and_survives_downtime():
     assert one(unit, "Timer", "Persistent") == "true"
     assert one(unit, "Timer", "Unit") == "nostr-deps.service"
     assert one(unit, "Install", "WantedBy") == "timers.target"
+
+
+# -- the preview server --------------------------------------------------------
+
+PREVIEW_SERVICE = DEPLOY / "hermes-nostr-gateway-preview.service"
+
+
+def test_the_preview_server_is_its_own_loopback_process():
+    unit = sections(PREVIEW_SERVICE)
+    assert one(unit, "Service", "Type") == "simple"
+    assert one(unit, "Service", "ExecStart").endswith("hng preview serve")
+    assert one(unit, "Service", "Restart") == "always"
+    assert "NoNewPrivileges" in unit.get("Service", {})
+    writable = " ".join(unit.get("Service", {}).get("ReadWritePaths", []))
+    assert "/.local/state/hermes-nostr-gateway" in writable, (
+        "the store opens with WAL/migrations; the preview files live here too")

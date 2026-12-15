@@ -432,6 +432,30 @@ defaults:
 #       board: gateway           # is no conversation) -- the card is the record. `name` is
 #       reviews: false           # also the token a wake and `hng ngit sync --repository` take.
 #       issues: false            # `reviews: false` leaves the review card to the deps pipeline
+#   previews_root: ~/.local/state/hermes-nostr-gateway/previews
+#                                # where preview snapshots and built output live (default:
+#                                # beside the gateway store; the daemon's unit allows it)
+#   previews_listen: 127.0.0.1:8477
+#                                # `hng preview serve`'s loopback listener; put a reverse
+#                                # proxy in front for the public hostname
+#   previews:                    # static PR previews, keyed by repository name (the
+#     mastery:                   # concord.projects name/project or ngit.repositories name).
+#       build:                   # Disabled until an entry is written; see docs/previews.md
+#         command: npm ci && npm run build
+#         output: dist           # the static directory to serve, relative to the snapshot
+#       public_url: https://preview.example/mastery
+#                                # preview URL is <public_url>/p/<pr>/<tip>/<token>/
+#       access: token            # `token` (default, unguessable capability URL) or `none`
+#       sandbox: bwrap           # build inside bubblewrap (default) or `none` (opt-out)
+#       timeout_s: 120           # build timeout; keep builds_per_pass * timeout_s under the
+#       builds_per_pass: 2       # pass unit's TimeoutStartSec
+#       max_output_mb: 200       # built output size cap; max_source_mb: 512 for the snapshot
+#       max_log_bytes: 65536     # captured build log cap
+#       retention_hours: 168     # an untouched preview expires and its files are removed
+#       concurrency: 1           # per-repo build slots (advisory lock files)
+#       network: true            # false adds --unshare-net to the build sandbox
+#       env:                     # explicit extra env; nothing is inherited
+#         NODE_ENV: production
 
 # The Hermes plugin and this checkout: `integrations/hermes-plugin/adapter.py` is canonical, and
 # Hermes loads a *copy* of it from its plugins directory -- so a merged adapter change reaches a

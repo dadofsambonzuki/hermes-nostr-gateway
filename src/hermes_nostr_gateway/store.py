@@ -286,6 +286,39 @@ CREATE TABLE IF NOT EXISTS ngit_outbox (
     UNIQUE (repo, source_id, notice)
 );
 
+-- PR previews: one row per (repository, PR root). A preview belongs to a PR for its life;
+-- `status` is pending/building/ready/failed/removed/expired, and only `ready` is served.
+-- `url` and its path parts are written only while ready, so a failed or retired preview
+-- never advertises a link. `token` is the per-PR capability that makes the URL unguessable.
+CREATE TABLE IF NOT EXISTS previews (
+    repo        TEXT NOT NULL,
+    pr_id       TEXT NOT NULL,
+    repo_name   TEXT NOT NULL,
+    branch      TEXT,
+    tip         TEXT,
+    status      TEXT NOT NULL,
+    token       TEXT NOT NULL,
+    url         TEXT NOT NULL DEFAULT '',
+    url_path    TEXT NOT NULL DEFAULT '',
+    rel_path    TEXT NOT NULL DEFAULT '',
+    dir         TEXT NOT NULL DEFAULT '',
+    task_id     TEXT,
+    board       TEXT,
+    nevent      TEXT,
+    subject     TEXT,
+    error       TEXT,
+    reason      TEXT,
+    log_tail    TEXT,
+    size_bytes  INTEGER NOT NULL DEFAULT 0,
+    announced   TEXT,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    built_at    INTEGER,
+    PRIMARY KEY (repo, pr_id)
+);
+CREATE INDEX IF NOT EXISTS previews_status ON previews (status);
+CREATE INDEX IF NOT EXISTS previews_token ON previews (token);
+
 -- A caller's idempotency key -> the message it posted. `send` records one when it is given
 -- a key and answers a repeat with that message id instead of publishing again: a caller
 -- that lost the acknowledgement cannot turn its retry into a second message in the channel.
@@ -2538,6 +2571,82 @@ class Store:
             (str(repo), str(source_id)),
         )
         return cur.rowcount
+
+    # -- PR previews ------------------------------------------------------
+    #
+    # One row per (repo, PR root). The preview lifecycle is the bridge's: a trusted PR's
+    # tip is built into a static directory, served at an unguessable capability URL while
+    # `ready`, and removed on close/merge or after the retention window. Only `ready` rows
+    # carry a URL: a failed, pending or retired preview advertises nothing.
+
+    PREVIEW_FIELDS = (
+        "repo_name", "branch", "tip", "status", "token", "url", "url_path", "rel_path",
+        "dir", "task_id", "board", "nevent", "subject", "error", "reason", "log_tail",
+        "size_bytes", "announced", "created_at", "updated_at", "built_at",
+    )
+
+    def preview_get(self, repo: str, pr_id: str) -> dict[str, Any] | None:
+        """One PR's preview row, or None when it has never had one."""
+        row = self.db.execute(
+            "SELECT * FROM previews WHERE repo = ? AND pr_id = ?",
+            (str(repo), str(pr_id)),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def previews_list(self, repo: str | None = None, *,
+                      status: str | None = None) -> list[dict[str, Any]]:
+        """Preview rows, oldest first; optionally for one repository and/or one status."""
+        sql = "SELECT * FROM previews"
+        clauses: list[str] = []
+        args: list[Any] = []
+        if repo is not None:
+            clauses.append("repo = ?")
+            args.append(str(repo))
+        if status is not None:
+            clauses.append("status = ?")
+            args.append(str(status))
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at, repo, pr_id"
+        return [dict(row) for row in self.db.execute(sql, tuple(args)).fetchall()]
+
+    def preview_save(self, repo: str, pr_id: str, *,
+                     now: int | None = None, **fields: Any) -> dict[str, Any]:
+        """Insert or update one preview row; only the named fields change on update."""
+        unknown = set(fields) - set(self.PREVIEW_FIELDS)
+        if unknown:
+            raise ValueError(f"unknown preview field(s): {', '.join(sorted(unknown))}")
+        stamp = int(now if now is not None else time.time())
+        existing = self.preview_get(repo, pr_id)
+        if existing is None:
+            row: dict[str, Any] = {name: None for name in self.PREVIEW_FIELDS}
+            row.update({
+                "repo_name": "", "status": "pending", "token": "", "url": "",
+                "url_path": "", "rel_path": "", "dir": "", "subject": "",
+                "size_bytes": 0, "created_at": stamp, "updated_at": stamp,
+            })
+            row.update(fields)
+            row["updated_at"] = stamp if row.get("updated_at") is None else row["updated_at"]
+            names = ["repo", "pr_id", *self.PREVIEW_FIELDS]
+            marks = ",".join("?" for _ in names)
+            self.db.execute(
+                f"INSERT INTO previews ({', '.join(names)}) VALUES ({marks})",
+                (str(repo), str(pr_id), *(row.get(name) for name in self.PREVIEW_FIELDS)),
+            )
+            return self.preview_get(repo, pr_id) or {}
+        updates = dict(fields)
+        updates.setdefault("updated_at", stamp)
+        assignments = ", ".join(f"{name} = ?" for name in updates)
+        self.db.execute(
+            f"UPDATE previews SET {assignments} WHERE repo = ? AND pr_id = ?",
+            (*updates.values(), str(repo), str(pr_id)),
+        )
+        return self.preview_get(repo, pr_id) or {}
+
+    def preview_delete(self, repo: str, pr_id: str) -> bool:
+        cur = self.db.execute(
+            "DELETE FROM previews WHERE repo = ? AND pr_id = ?", (str(repo), str(pr_id)))
+        return cur.rowcount > 0
 
     # -- send idempotency -------------------------------------------------
 

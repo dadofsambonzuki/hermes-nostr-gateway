@@ -83,6 +83,9 @@ class Report:
         "stale_pending": 0, "stale_orphaned": 0, "stale_oldest_s": 0,
         #: Status events the trailing sweep re-read: applied/closed only, never a proposal.
         "swept": 0})
+    previews: dict[str, int] = field(default_factory=lambda: {
+        "built": 0, "failed": 0, "deferred": 0, "removed": 0, "expired": 0,
+        "would_build": 0, "would_remove": 0, "would_expire": 0})
     posted: int = 0
     #: Channel messages that did not reach the daemon. Counted, not repeated: a relay-free
     #: poll can fail twenty times for the same reason, and a cron log needs one line.
@@ -107,6 +110,7 @@ class Report:
                 "assignee": self.assignee, "repo_address": self.address,
                 "dry_run": self.dry_run, "issues": dict(self.issues), "prs": dict(self.prs),
                 "mentions": dict(self.mentions), "sweep_hours": self.sweep_hours,
+                "previews": dict(self.previews),
                 "posted": self.posted, "failed": self.failed,
                 "errors": list(self.errors), "notes": list(self.notes)}
 
@@ -179,6 +183,19 @@ class Report:
         if self.sweep_hours:
             out.append(f"sweep:   {p['swept']} applied/closed event(s) re-read over"
                        f" {self.sweep_hours}h (status kinds only)")
+        pv = self.previews
+        if any(pv.values()):
+            out.append(
+                f"previews: {pv['built']} built, {pv['failed']} failed"
+                + (f", {pv['deferred']} deferred" if pv["deferred"] else "")
+                + (f", {pv['removed']} removed" if pv["removed"] else "")
+                + (f", {pv['expired']} expired" if pv["expired"] else "")
+                + (f", {pv['would_build']} would be built"
+                   if self.dry_run and pv["would_build"] else "")
+                + (f", {pv['would_remove']} would be removed"
+                   if self.dry_run and pv["would_remove"] else "")
+                + (f", {pv['would_expire']} would expire"
+                   if self.dry_run and pv["would_expire"] else ""))
         if p.get("stale_pending"):
             out.append(
                 f"stale:   {p['stale_pending']} link row(s) were already pending when this"

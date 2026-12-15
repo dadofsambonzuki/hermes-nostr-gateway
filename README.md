@@ -407,7 +407,8 @@ the board and appears on the PR, so a reader of either one sees the same thing.
 - **`ngit`** — the bridge, a sibling block rather than a corner of Concord: `assignee`, `reviews`,
   `review_assignee`, `relays`, `lookback_hours`, `sweep_hours`, `issues`, `prs`, `priority`,
   `max_new`, `max_prs`, `labels`, `ready_label`, `mentions`, `mention_assignee`,
-  `reply_secret_file`.
+  `reply_secret_file`, `previews` (`previews_root`, `previews_listen`, and the per-repo
+  `ngit.previews` build/output/public_url entries — see `docs/previews.md`).
 
 ## Operations
 
@@ -539,6 +540,7 @@ when the host user that owns those files is not 1000. The entrypoint is `hng`, s
 | [`docs/decisions.md`](docs/decisions.md) | calls already made, and why |
 | [`docs/queue-and-prs.md`](docs/queue-and-prs.md) | the card is the queue, the PR is the record: statuses, transitions, and what enforces each rule |
 | [`docs/ngit-bridge.md`](docs/ngit-bridge.md) | the bridge: issues as work, PRs signalled in a channel |
+| [`docs/previews.md`](docs/previews.md) | PR previews: static builds, capability URLs, isolation and the preview server |
 | [`docs/marmot-ownership.md`](docs/marmot-ownership.md) | the one-owner rule and the flip |
 | [`docs/publish.md`](docs/publish.md) | the write path and its retry guarantees |
 | [`docs/transport-pool.md`](docs/transport-pool.md) | the read path: one client, one subscription per filter |

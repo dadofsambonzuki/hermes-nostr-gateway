@@ -1,0 +1,840 @@
+"""PR preview environments for ngit repositories: build a tip, serve it privately.
+
+A preview is a disposable build of one PR tip into a static directory, served under a
+deterministic path naming the PR, the tip and an unguessable capability token:
+
+    <public_url>/p/<pr-short>/<tip-short>/<token>/
+
+The lifecycle belongs to the ngit bridge (`ngit_pass` calls `PreviewManager`): an eligible
+PR whose tip has no successful build is built, a new revision rebuilds (a new tip means a
+new URL path), a close or merge retires it, and an old preview expires after
+`retention_hours`. Only a `ready` row is served: a failed build clears its output and
+advertises no URL.
+
+Isolation is not optional. The build runs on a `git archive` snapshot in a dedicated
+directory, never in the live checkout; its environment is an explicit allowlist rather than
+the gateway's (no identity, no review key, no config); and by default it runs inside a
+bubblewrap mount namespace in which the home directory, the gateway tree and the store do
+not exist. Nothing here publishes to a channel or a PR comment: the link is posted on the
+PR's kanban card, which is the private record a reviewer already reads.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import logging
+import os
+import posixpath
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import tarfile
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Iterator, Mapping
+from urllib.parse import urlsplit
+
+from .ngit_config import PreviewConfig
+from .store import Store
+
+log = logging.getLogger("hng.previews")
+
+#: Where preview snapshots and output live when `ngit.previews_root` is not set. It sits in
+#: the daemon's state directory, which its systemd unit already allows the woken passes to
+#: write (`ReadWritePaths`).
+DEFAULT_PREVIEWS_ROOT = "~/.local/state/hermes-nostr-gateway/previews"
+
+#: Loopback only by default: the capability URL is the access control, and a reverse proxy
+#: (or a tunnel) is what puts it on a real hostname.
+DEFAULT_PREVIEWS_LISTEN = "127.0.0.1:8477"
+
+#: The states a preview row moves through. Only `ready` is served by `preview_server`.
+PENDING = "pending"
+BUILDING = "building"
+READY = "ready"
+FAILED = "failed"
+REMOVED = "removed"
+EXPIRED = "expired"
+
+_STATUSES = (PENDING, BUILDING, READY, FAILED, REMOVED, EXPIRED)
+
+_OID = re.compile(r"^[0-9a-f]{40}$")
+_SLUG_BAD = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class PreviewError(RuntimeError):
+    """A preview step failed for a reason a person reads in one line."""
+
+
+@dataclass(frozen=True)
+class BuildResult:
+    """What one build attempt did."""
+
+    ok: bool
+    status: str
+    pr_id: str = ""
+    tip: str = ""
+    url: str = ""
+    error: str = ""
+    log_tail: str = ""
+    size_bytes: int = 0
+    duration_s: float = 0.0
+    deferred: bool = False
+
+
+def previews_root(value: str = "") -> Path:
+    """The configured preview directory, or the gateway state directory's default."""
+    text = str(value or "").strip() or DEFAULT_PREVIEWS_ROOT
+    return Path(os.path.expanduser(text))
+
+
+def parse_listen(value: str = "") -> tuple[str, int]:
+    """`host:port` for `hng preview serve`; loopback by default."""
+    text = str(value or "").strip() or DEFAULT_PREVIEWS_LISTEN
+    host, sep, port_text = text.rpartition(":")
+    if not sep or not host:
+        raise PreviewError(f"previews_listen must be host:port, got {text!r}")
+    try:
+        port = int(port_text)
+    except ValueError as exc:
+        raise PreviewError(f"previews_listen port is not a number: {text!r}") from exc
+    if not (0 <= port <= 65535):
+        raise PreviewError(f"previews_listen port is outside 0..65535: {text!r}")
+    return host.strip("[]"), port
+
+
+def safe_slug(value: str) -> str:
+    """One path segment for a repository name: no separators, no `..`."""
+    text = _SLUG_BAD.sub("-", str(value or "").strip()).strip("-.") or "preview"
+    return text[:64]
+
+
+def preview_id(pr_id: str) -> str:
+    """The short PR identity used in paths: the first eight hex characters of its root."""
+    text = str(pr_id or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8,64}", text):
+        raise PreviewError(f"PR id {pr_id!r} is not a hex event id")
+    return text[:8]
+
+
+def preview_urls(config: PreviewConfig, pr_id: str, tip: str, token: str) -> tuple[str, str, str]:
+    """(full URL, URL path, proxy-stripped path) for one preview tip.
+
+    The tip is in the path as well as the PR: a revision gets a new URL instead of silently
+    changing what the old link serves. The token is the unguessable part; `access: none`
+    omits it only when the operator has said the content is public.
+    """
+    short = preview_id(pr_id)
+    tip_short = str(tip or "")[:8] or "unknown"
+    rel = f"p/{short}/{tip_short}"
+    if config.access == "token":
+        rel += f"/{token}"
+    base = config.public_url.rstrip("/")
+    url = f"{base}/{rel}/"
+    return url, urlsplit(url).path, rel
+
+
+# -- getting the tip's files --------------------------------------------------
+
+
+def _git(repo: Path, args: list[str], *, timeout: float = 120.0) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                              timeout=timeout)
+    except FileNotFoundError as exc:
+        raise PreviewError("git could not be run: it is not on PATH") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PreviewError(f"git {args[0] if args else ''} could not run: {exc}") from exc
+
+
+def _has_commit(repo: Path, tip: str) -> bool:
+    done = _git(repo, ["cat-file", "-e", f"{tip}^{{commit}}"], timeout=30)
+    return done.returncode == 0
+
+
+def fetch_commit(repo: Path, tip: str, branch: str = "", *, timeout: float = 120.0) -> str:
+    """Make `tip` an object in `repo`, fetching the PR branch from origin if needed.
+
+    The event's `c` tag is the tip a reviewer saw; the branch head on the server may have
+    moved or been deleted, so a fetched commit is only accepted when it is the exact tip.
+    """
+    tip = str(tip or "").strip().lower()
+    if not _OID.match(tip):
+        raise PreviewError(f"tip {tip!r} is not a full 40-character commit id")
+    if _has_commit(repo, tip):
+        return tip
+    name = str(branch or "").strip()
+    refs: list[str] = []
+    if name:
+        refs += [name, f"refs/heads/{name}"]
+        if not name.startswith("pr/"):
+            refs += [f"pr/{name}", f"refs/heads/pr/{name}"]
+    # Ask for the branch by its published ref; a bare fetch of the commit id is the last
+    # resort for a server that refuses branch refs.
+    refs = list(dict.fromkeys(ref for ref in refs if ref))
+    errors: list[str] = []
+    for ref in refs:
+        done = _git(repo, ["fetch", "--no-tags", "--quiet", "origin", ref], timeout=timeout)
+        if done.returncode != 0:
+            text = (done.stderr or done.stdout or b"").decode("utf-8", "replace").strip()
+            errors.append(f"{ref}: {text.splitlines()[-1] if text else 'failed'}")
+            continue
+        if _has_commit(repo, tip):
+            return tip
+        head = _git(repo, ["rev-parse", "FETCH_HEAD"], timeout=30)
+        got = (head.stdout or b"").decode("ascii", "replace").strip()
+        errors.append(f"{ref}: fetched {got[:12] or 'nothing'}, not the tip {tip[:12]}")
+    done = _git(repo, ["fetch", "--no-tags", "--quiet", "origin", tip], timeout=timeout)
+    if done.returncode == 0 and _has_commit(repo, tip):
+        return tip
+    why = "; ".join(errors[-2:]) or "no branch was named"
+    raise PreviewError(
+        f"commit {tip[:12]} is not in the checkout and could not be fetched from origin"
+        f" ({why})")
+
+
+def extract_snapshot(repo: Path, tip: str, dest: Path, *, max_bytes: int) -> int:
+    """Extract the committed tree of `tip` into an empty `dest`; return bytes written.
+
+    `git archive` reads the object graph and never touches the working tree or hooks. Only
+    regular files and directories plus relative, non-escaping symlinks are extracted: a PR
+    cannot plant an entry that writes outside the snapshot before the build even starts.
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", str(repo), "archive", "--format=tar", tip],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as exc:
+        raise PreviewError(f"git archive could not start: {exc}") from exc
+    total = 0
+    err = b""
+    try:
+        assert proc.stdout is not None
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+                for member in archive:
+                    raw = str(member.name or "").replace("\\", "/")
+                    pure = PurePosixPath(raw)
+                    if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+                        raise PreviewError(
+                            f"snapshot entry escapes the build directory: {raw!r}")
+                    target = dest.joinpath(*pure.parts)
+                    if member.isdir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if member.issym():
+                        link = str(member.linkname or "")
+                        joined = posixpath.normpath(
+                            posixpath.join(pure.parent.as_posix(), link))
+                        if (not link or link.startswith("/") or joined.startswith("../")
+                                or joined == ".."):
+                            log.warning("previews: skipping an escaping symlink in %s: %s",
+                                        tip[:12], raw)
+                            continue
+                        if target.exists() or target.is_symlink():
+                            target.unlink()
+                        os.symlink(link, target)
+                        continue
+                    if not (member.isfile() or member.islnk()):
+                        continue
+                    handle = archive.extractfile(member)
+                    if handle is None:
+                        continue
+                    total += int(member.size or 0)
+                    if total > max_bytes:
+                        raise PreviewError(
+                            f"the PR snapshot is over {max_bytes // (1024 * 1024)} MB")
+                    mode = 0o755 if int(member.mode or 0) & 0o111 else 0o644
+                    with open(target, "wb") as output:
+                        shutil.copyfileobj(handle, output)
+                        output.flush()
+                    os.chmod(target, mode)
+        except tarfile.TarError as exc:
+            raise PreviewError(f"git archive {tip[:12]} produced no readable tar: {exc}") from exc
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        try:
+            if proc.stderr is not None:
+                err = proc.stderr.read()
+                proc.stderr.close()
+        except (OSError, ValueError):
+            err = b""
+        try:
+            proc.wait(timeout=30)
+        except (subprocess.SubprocessError, OSError):
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except (subprocess.SubprocessError, OSError):
+                pass
+    if proc.returncode != 0:
+        text = (err or b"").decode("utf-8", "replace").strip()
+        raise PreviewError(
+            f"git archive {tip[:12]} failed ({proc.returncode}): {text[:200] or 'no output'}")
+    return total
+
+
+# -- running the build --------------------------------------------------------
+
+
+def _path_entries() -> list[Path]:
+    seen: set[str] = set()
+    out: list[Path] = []
+    for entry in os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin").split(":"):
+        text = entry.strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        path = Path(os.path.expanduser(text))
+        if path.is_dir():
+            out.append(path)
+    return out
+
+
+def _tool_root(path: Path) -> Path | None:
+    """The tool directory a `~/.hermes/tools/<tool>/bin` PATH entry belongs to.
+
+    Binding the tool root (not only its `bin`) is what keeps `npm`'s symlink into `lib/`
+    resolvable inside the sandbox.
+    """
+    parts = path.parts
+    if ".hermes" in parts and "tools" in parts:
+        index = parts.index("tools")
+        if index + 1 < len(parts):
+            return Path(*parts[:index + 2])
+    return None
+
+
+def _home_bind_source(entry: Path) -> Path | None:
+    """The read-only source to expose from a PATH directory inside the home tree.
+
+    A build needs the tool directories on PATH (`node`, `npm`, `pnpm`, a language bin), not
+    the operator's home. A PATH entry that is the home directory itself, an ancestor of it,
+    or an unrelated directory is skipped rather than mounted; only a `.hermes/tools` tool
+    root or a directory literally named `bin` is exposed.
+    """
+    try:
+        home = Path.home().resolve()
+        resolved = entry.resolve()
+    except OSError:
+        return None
+    if resolved == home or home.is_relative_to(resolved):
+        return None
+    tool = _tool_root(resolved)
+    if tool is not None and tool.is_relative_to(home):
+        return tool
+    if resolved.name == "bin":
+        return resolved
+    return None
+
+
+def build_environment(config: PreviewConfig, *, home: Path, tmp: Path,
+                      cache: Path) -> dict[str, str]:
+    """The only environment a build sees: explicit, minimal, no inherited variables."""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "HOME": str(home),
+        "TMPDIR": str(tmp),
+        "XDG_CACHE_HOME": str(cache),
+        "CI": "true",
+    }
+    env.update(config.environment())
+    return env
+
+
+def _sandbox_command(config: PreviewConfig, work: Path) -> tuple[list[str], dict[str, str]]:
+    """The argv and process environment that runs `config.command` on the snapshot."""
+    if config.sandbox == "none":
+        home = work / ".home"
+        tmp = work / ".tmp"
+        cache = work / ".cache"
+        for directory in (home, tmp, cache):
+            directory.mkdir(parents=True, exist_ok=True)
+        env = build_environment(config, home=home, tmp=tmp, cache=cache)
+        return ["/bin/sh", "-c", config.command], env
+
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise PreviewError(
+            "bubblewrap (bwrap) is not installed: preview builds need it so the gateway's "
+            "files are not reachable from the build. Install bubblewrap, or set "
+            "ngit.previews.<repo>.sandbox: none only if you accept that risk")
+    inner_home = Path("/tmp/home")
+    env = build_environment(config, home=inner_home, tmp=Path("/tmp"),
+                            cache=Path("/tmp/.cache"))
+    argv: list[str] = [
+        bwrap, "--die-with-parent", "--unshare-pid", "--unshare-uts", "--unshare-ipc",
+        "--proc", "/proc", "--dev", "/dev",
+    ]
+    if not config.network:
+        argv.append("--unshare-net")
+    bound: set[str] = set()
+
+    def ro(source: Path, dest: Path | None = None) -> None:
+        key = str(dest or source)
+        if key in bound:
+            return
+        bound.add(key)
+        argv.extend(["--ro-bind", str(source), str(dest or source)])
+
+    for base in ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64"):
+        path = Path(base)
+        if path.exists() or path.is_symlink():
+            ro(path)
+    for base in ("/etc/ssl/certs", "/etc/ssl/openssl.cnf", "/etc/ca-certificates",
+                 "/etc/alternatives", "/etc/resolv.conf", "/etc/hosts",
+                 "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/mime.types",
+                 "/etc/localtime", "/etc/timezone"):
+        path = Path(base)
+        if path.exists():
+            ro(path)
+    # Hide the whole home tree, then expose only the tool directories on PATH (node, npm,
+    # pnpm, ...). The gateway checkout, config and state DB are not among them, and an
+    # overly broad PATH entry (the home itself) is refused rather than mounted.
+    argv.extend(["--tmpfs", "/home"])
+    home = Path.home()
+    for entry in _path_entries():
+        try:
+            resolved = entry.resolve()
+        except OSError:
+            continue
+        # Never bind the root, the home tree or an ancestor of home, whatever PATH says.
+        if resolved == Path("/") or resolved == home or home.is_relative_to(resolved):
+            continue
+        if str(entry).startswith("/home/"):
+            source = _home_bind_source(entry)
+            if source is not None:
+                ro(source)
+        else:
+            ro(entry)
+    argv.extend([
+        "--bind", str(work), "/work",
+        "--chdir", "/work",
+        "--tmpfs", "/tmp",
+        "--dir", "/tmp/home",
+        "--dir", "/tmp/.cache",
+        "--clearenv",
+    ])
+    for key, value in env.items():
+        argv.extend(["--setenv", key, value])
+    argv.extend(["--", "/bin/sh", "-c", config.command])
+    return argv, {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+
+
+def _run_command(argv: list[str], *, cwd: Path, env: Mapping[str, str], timeout_s: int,
+                 max_log_bytes: int) -> tuple[int, str, bool]:
+    """Run one command with a hard timeout and a capped combined output stream."""
+    try:
+        proc = subprocess.Popen(
+            argv, cwd=str(cwd), env=dict(env), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as exc:
+        raise PreviewError(f"the build command could not start: {exc}") from exc
+    captured = bytearray()
+
+    def drain() -> None:
+        stream = proc.stdout
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    return
+                if len(captured) < max_log_bytes:
+                    captured.extend(chunk[: max_log_bytes - len(captured)])
+        except (OSError, ValueError):
+            return
+
+    reader = threading.Thread(target=drain, name="hng-preview-log", daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        code = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            code = proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            code = -1
+    finally:
+        reader.join(timeout=5)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    return int(code), bytes(captured).decode("utf-8", "replace"), timed_out
+
+
+def measure_output(out_dir: Path, *, max_bytes: int) -> int:
+    """Total bytes under `out_dir`, refusing symlinks that escape it or oversize output."""
+    root = out_dir.resolve()
+    total = 0
+    for current, dirs, files in os.walk(root, followlinks=False):
+        here = Path(current)
+        for name in [*dirs, *files]:
+            path = here / name
+            if path.is_symlink():
+                target = os.readlink(path)
+                resolved = (path.parent / target).resolve()
+                if not resolved.is_relative_to(root):
+                    raise PreviewError(
+                        f"build output contains a symlink leaving the output directory: "
+                        f"{path.relative_to(root)}")
+                continue
+            if path.is_file():
+                total += path.stat().st_size
+                if total > max_bytes:
+                    raise PreviewError(
+                        f"build output is over {max_bytes // (1024 * 1024)} MB")
+    return total
+
+
+def _remove_tree(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+class PreviewManager:
+    """One repository's preview lifecycle: build, retire, expire, inspect."""
+
+    def __init__(self, *, store: Store, repo_key: str, repo_path: Path, config: PreviewConfig,
+                 root: Path, board: Any | None = None,
+                 board_factory: Callable[[str], Any | None] | None = None,
+                 now: Callable[[], float] = time.time):
+        self.store = store
+        self.repo_key = str(repo_key)
+        self.repo_path = Path(repo_path)
+        self.config = config
+        self.root = Path(root)
+        self.board = board
+        self.board_factory = board_factory
+        self._now = now
+
+    # -- paths and urls ---------------------------------------------------
+
+    def preview_dir(self, pr_id: str) -> Path:
+        return self.root / safe_slug(self.config.name) / preview_id(pr_id)
+
+    @contextmanager
+    def _slot(self) -> Iterator[bool]:
+        """A per-repo concurrency slot, held by an advisory lock a second pass can see."""
+        locks = self.root / ".locks"
+        try:
+            locks.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise PreviewError(f"cannot create preview lock directory {locks}: {exc}") from exc
+        handle = None
+        for index in range(max(1, self.config.concurrency)):
+            lock_path = locks / f"{safe_slug(self.config.name)}-{index}.lock"
+            try:
+                stream = open(lock_path, "a+", encoding="utf-8")
+            except OSError as exc:
+                raise PreviewError(f"cannot open preview lock {lock_path}: {exc}") from exc
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                stream.close()
+                continue
+            handle = stream
+            break
+        if handle is None:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                handle.close()
+
+    # -- build ------------------------------------------------------------
+
+    def build(self, pr_id: str, *, tip: str, branch: str = "", nevent: str = "",
+              subject: str = "", task_id: str = "", board: str = "",
+              announce: bool = True, force: bool = False) -> BuildResult:
+        """Build one PR tip into its preview directory and report what happened."""
+        pr_id = str(pr_id or "").strip().lower()
+        tip = str(tip or "").strip().lower()
+        now = int(self._now())
+        existing = self.store.preview_get(self.repo_key, pr_id)
+        if (existing and not force and str(existing.get("status") or "") == READY
+                and str(existing.get("tip") or "") == tip and existing.get("url")):
+            return BuildResult(ok=True, status=READY, pr_id=pr_id, tip=tip,
+                               url=str(existing.get("url")), size_bytes=int(
+                                   existing.get("size_bytes") or 0))
+        token = str((existing or {}).get("token") or "")
+        if not token or str((existing or {}).get("status") or "") in (REMOVED, EXPIRED):
+            token = secrets.token_urlsafe(24)
+        preview_dir = self.preview_dir(pr_id)
+        task_id = task_id or str((existing or {}).get("task_id") or "")
+        board_slug = board or str((existing or {}).get("board") or "")
+        nevent = nevent or str((existing or {}).get("nevent") or "")
+        subject = subject or str((existing or {}).get("subject") or "")
+        branch = branch or str((existing or {}).get("branch") or "")
+        base = {
+            "repo_name": self.config.name, "branch": branch, "tip": tip, "token": token,
+            "dir": str(preview_dir), "task_id": task_id or None,
+            "board": board_slug or None, "nevent": nevent, "subject": subject,
+        }
+        if not _OID.match(tip):
+            return self._fail(pr_id, tip, base, "the PR tip is not a full 40-character"
+                                               " commit id", now, announce=announce)
+        with self._slot() as acquired:
+            if not acquired:
+                self.store.preview_save(
+                    self.repo_key, pr_id, now=now, status=PENDING, url="", url_path="",
+                    rel_path="", error=None, reason="another preview build is running",
+                    **base)
+                return BuildResult(ok=False, status=PENDING, pr_id=pr_id, tip=tip,
+                                   deferred=True, error="another preview build is running")
+            started = time.monotonic()
+            # The old output and log go before a new tip is attempted: a failed rebuild
+            # must not leave the previous tip being served or an old log being read.
+            _remove_tree(preview_dir / "out")
+            _remove_tree(preview_dir / "work")
+            _remove_tree(preview_dir / "build.log")
+            work = preview_dir / "work"
+            self.store.preview_save(
+                self.repo_key, pr_id, now=now, status=BUILDING, url="", url_path="",
+                rel_path="", error=None, reason=None, log_tail=None, size_bytes=0, **base)
+            try:
+                preview_dir.mkdir(parents=True, exist_ok=True)
+                work.mkdir(parents=True, exist_ok=False)
+                fetch_commit(self.repo_path, tip, branch)
+                extract_snapshot(self.repo_path, tip, work,
+                                 max_bytes=self.config.max_source_mb * 1024 * 1024)
+                argv, env = _sandbox_command(self.config, work)
+                code, output, timed_out = _run_command(
+                    argv, cwd=work, env=env, timeout_s=self.config.timeout_s,
+                    max_log_bytes=self.config.max_log_bytes)
+                _write_log(preview_dir / "build.log", output)
+                tail = output[-2000:]
+                if timed_out:
+                    raise PreviewError(f"build timed out after {self.config.timeout_s}s")
+                if code != 0:
+                    raise PreviewError(f"build command exited {code}")
+                output_rel = self.config.output.replace("\\", "/")
+                out_src = (work / output_rel).resolve()
+                work_root = work.resolve()
+                if out_src == work_root or not out_src.is_relative_to(work_root):
+                    raise PreviewError(f"build output {output_rel!r} escaped the snapshot")
+                if not out_src.is_dir():
+                    raise PreviewError(
+                        f"build finished but output directory {output_rel!r} does not exist")
+                size = measure_output(
+                    out_src, max_bytes=self.config.max_output_mb * 1024 * 1024)
+                out_dest = preview_dir / "out"
+                _remove_tree(out_dest)
+                shutil.move(str(out_src), str(out_dest))
+                url, url_path, rel_path = preview_urls(self.config, pr_id, tip, token)
+                record = self.store.preview_save(
+                    self.repo_key, pr_id, now=int(self._now()), status=READY, url=url,
+                    url_path=url_path, rel_path=rel_path, error=None, reason=None,
+                    log_tail=tail, size_bytes=size, built_at=int(self._now()), **base)
+                duration = time.monotonic() - started
+                if announce:
+                    self._announce(record, _success_message(record, duration))
+                return BuildResult(ok=True, status=READY, pr_id=pr_id, tip=tip, url=url,
+                                   log_tail=tail, size_bytes=size, duration_s=duration)
+            except Exception as exc:  # noqa: BLE001 - any failure becomes a recorded failure
+                error = str(exc) if isinstance(exc, PreviewError) else (
+                    f"{type(exc).__name__}: {exc}")
+                _remove_tree(preview_dir / "out")
+                tail = ""
+                try:
+                    log_path = preview_dir / "build.log"
+                    if log_path.is_file():
+                        tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+                except OSError:
+                    tail = ""
+                if isinstance(exc, PreviewError):
+                    # The runner already wrote the log; a failure before it leaves no file.
+                    pass
+                return self._fail(pr_id, tip, base, error[:500], int(self._now()),
+                                  announce=announce, log_tail=tail)
+            finally:
+                _remove_tree(work)
+
+    def _fail(self, pr_id: str, tip: str, base: Mapping[str, Any], error: str, now: int, *,
+              announce: bool, log_tail: str = "") -> BuildResult:
+        record = self.store.preview_save(
+            self.repo_key, pr_id, now=now, status=FAILED, url="", url_path="", rel_path="",
+            error=error, reason=None, log_tail=log_tail[-2000:], size_bytes=0,
+            built_at=now, **base)
+        if announce:
+            self._announce(record, _failure_message(record, error, log_tail))
+        return BuildResult(ok=False, status=FAILED, pr_id=pr_id, tip=tip, error=error,
+                           log_tail=log_tail[-2000:])
+
+    def _announce(self, record: Mapping[str, Any], body: str) -> bool:
+        """Post the result on the PR's card, once per (tip, status)."""
+        key = f"{record.get('tip')}:{record.get('status')}"
+        if str(record.get("announced") or "") == key:
+            return False
+        task_id = str(record.get("task_id") or "")
+        if not task_id:
+            return False
+        board = self.board
+        opened = False
+        if board is None and self.board_factory is not None and record.get("board"):
+            try:
+                board = self.board_factory(str(record["board"]))
+                opened = board is not None
+            except Exception as exc:  # noqa: BLE001 - the comment is best effort
+                log.warning("previews: cannot open board for %s: %s", task_id, exc)
+                board = None
+        if board is None:
+            return False
+        try:
+            board.comment(task_id, "previews", body)
+        except Exception as exc:  # noqa: BLE001 - the card note must not fail the build
+            log.warning("previews: could not comment on %s: %s", task_id, exc)
+            return False
+        finally:
+            if opened and board is not None:
+                try:
+                    board.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        self.store.preview_save(
+            self.repo_key, str(record.get("pr_id") or ""),
+            announced=key, now=int(self._now()))
+        return True
+
+    # -- retire / expire --------------------------------------------------
+
+    def retire(self, pr_id: str, reason: str = "retired") -> dict[str, Any] | None:
+        """Remove a preview's files and mark it removed; the URL stops being served."""
+        row = self.store.preview_get(self.repo_key, str(pr_id))
+        if row is None:
+            return None
+        preview_dir = self.preview_dir(str(pr_id))
+        _remove_tree(preview_dir)
+        if str(row.get("status") or "") == REMOVED and not row.get("url"):
+            return row
+        return self.store.preview_save(
+            self.repo_key, str(pr_id), now=int(self._now()), status=REMOVED, reason=reason,
+            url="", url_path="", rel_path="", error=None, log_tail=None, size_bytes=0)
+
+    def clean(self, pr_id: str) -> dict[str, Any] | None:
+        """The CLI's `clean`: remove the directory and mark the row removed."""
+        return self.retire(pr_id, "cleaned")
+
+    def expire(self, *, now: int | None = None, dry_run: bool = False) -> list[dict[str, Any]]:
+        """Retire previews older than `retention_hours`; returns the rows affected."""
+        stamp = int(now if now is not None else self._now())
+        cutoff = stamp - self.config.retention_hours * 3600
+        expired: list[dict[str, Any]] = []
+        for row in self.store.previews_list(self.repo_key):
+            if str(row.get("status") or "") not in (READY, FAILED):
+                continue
+            when = int(row.get("built_at") or row.get("updated_at") or 0)
+            if when > cutoff:
+                continue
+            if dry_run:
+                expired.append(row)
+                continue
+            preview_dir = self.preview_dir(str(row.get("pr_id") or ""))
+            _remove_tree(preview_dir)
+            expired.append(self.store.preview_save(
+                self.repo_key, str(row["pr_id"]), now=stamp, status=EXPIRED,
+                reason=f"older than {self.config.retention_hours}h", url="", url_path="",
+                rel_path="", log_tail=None, size_bytes=0))
+        return expired
+
+    def inspect(self, pr_id: str) -> dict[str, Any] | None:
+        """The row plus the log tail from disk, for `hng preview inspect`."""
+        row = self.store.preview_get(self.repo_key, str(pr_id))
+        if row is None:
+            return None
+        log_path = self.preview_dir(str(pr_id)) / "build.log"
+        if log_path.is_file():
+            try:
+                row = {**row, "log_tail": log_path.read_text(
+                    encoding="utf-8", errors="replace")[-2000:]}
+            except OSError:
+                pass
+        return row
+
+
+def _write_log(path: Path, output: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(output.encode("utf-8", "replace"))
+    except OSError as exc:
+        log.warning("previews: could not write build log %s: %s", path, exc)
+
+
+def _success_message(record: Mapping[str, Any], duration: float) -> str:
+    mb = int(record.get("size_bytes") or 0) / (1024 * 1024)
+    return (
+        f"Preview ready: {record.get('url')}\n"
+        f"PR {preview_id(str(record.get('pr_id') or ''))} tip "
+        f"{str(record.get('tip') or '')[:12]} · {mb:.1f} MB · built in {duration:.1f}s")
+
+
+def _failure_message(record: Mapping[str, Any], error: str, log_tail: str) -> str:
+    tail = (log_tail or "").strip()
+    if len(tail) > 1200:
+        tail = tail[-1200:]
+    lines = [
+        f"Preview build failed for PR {preview_id(str(record.get('pr_id') or ''))} at tip "
+        f"{str(record.get('tip') or '')[:12] or 'unknown'}: {error}",
+    ]
+    if tail:
+        lines += ["", tail]
+    lines += [
+        "",
+        f"No preview URL is advertised. A new revision rebuilds it; retry by hand with "
+        f"`hng preview build {preview_id(str(record.get('pr_id') or ''))}`.",
+    ]
+    return "\n".join(lines)
+
+
+def short_url(url: str) -> str:
+    """A URL with the token redacted, for logs and reports."""
+    if not url:
+        return ""
+    parsed = urlsplit(url)
+    parts = [part for part in parsed.path.split("/") if part]
+    if "p" in parts:
+        index = parts.index("p")
+        if len(parts) - index - 1 >= 3:
+            # `/p/<pr>/<tip>/<token>`: the final segment is the capability token.
+            parts[-1] = "<token>"
+    return parsed._replace(path="/" + "/".join(parts) + "/").geturl()
+
+
+def token_sha256(token: str) -> str:
+    """A non-reversible fingerprint for logging a capability token without printing it."""
+    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()[:12]

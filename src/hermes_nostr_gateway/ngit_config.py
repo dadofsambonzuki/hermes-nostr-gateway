@@ -19,6 +19,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .control import as_hex
 
@@ -111,6 +112,156 @@ def repositories_from(raw: Any) -> tuple[RepositoryEntry, ...]:
 
 
 @dataclass(frozen=True)
+class PreviewConfig:
+    """One repository's preview environment: how to build it, where to serve it, how to
+
+    keep it private. A preview is a dry build of a PR tip in a disposable snapshot; the
+    static output is served under `public_url` at a path naming the PR, the tip and an
+    unguessable token. Defaults are the safe ones: a capability-URL token (never a guessable
+    path), a sandboxed build (bubblewrap), bounded time/output, and a week's retention.
+    """
+
+    name: str
+    command: str
+    output: str = "dist"
+    public_url: str = ""
+    #: `token` (the default) puts a per-PR capability token in the URL; `none` is for public
+    #: content only and says so in the docs.
+    access: str = "token"
+    timeout_s: int = 120
+    max_output_mb: int = 200
+    max_source_mb: int = 512
+    max_log_bytes: int = 65536
+    retention_hours: int = 168
+    concurrency: int = 1
+    #: How many previews one sync pass builds for this repo before deferring the rest.
+    builds_per_pass: int = 2
+    #: `bwrap` (the default) runs the build inside a bubblewrap mount namespace with only
+    #: the snapshot and tool directories visible; `none` is an explicit opt-out.
+    sandbox: str = "bwrap"
+    network: bool = True
+    #: Explicit extra environment variables for the build. Nothing is inherited: no secret,
+    #: credential or gateway config reaches a build unless the operator writes it here.
+    env: tuple[tuple[str, str], ...] = ()
+    #: A configured but switched-off entry keeps its settings and builds nothing.
+    enabled: bool = True
+
+    def environment(self) -> dict[str, str]:
+        """The configured extra env vars as a plain mapping."""
+        return dict(self.env)
+
+
+def _preview_output_problem(output: str) -> str:
+    """Why a build output directory cannot be used, or "" when it is a safe relative path."""
+    text = str(output or "").strip()
+    if not text:
+        return "output is empty"
+    if text.startswith("/") or text.startswith("~"):
+        return "output must be relative to the snapshot, not absolute"
+    parts = Path(text).parts
+    if any(part in ("..", "") for part in parts):
+        return "output may not contain '..'"
+    if not parts or parts == (".",):
+        return "output must name a subdirectory (for example dist), not the whole snapshot"
+    return ""
+
+
+def previews_from(raw: Any) -> tuple[PreviewConfig, ...]:
+    """The `ngit.previews` mapping: name -> build command, static output, public URL.
+
+    An entry that cannot be used is reported and skipped rather than half-applied: a
+    preview whose URL has no scheme or whose output escapes the snapshot would publish
+    something nobody meant.
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        log.warning("ngit.previews: expected a mapping of repository name to settings, got %r",
+                    type(raw).__name__)
+        return ()
+    out: list[PreviewConfig] = []
+    seen: set[str] = set()
+    for raw_name, entry in raw.items():
+        name = str(raw_name or "").strip()
+        if not name or not isinstance(entry, dict):
+            log.warning("ngit.previews: ignoring entry %r that is not a mapping", raw_name)
+            continue
+        if name in seen:
+            log.warning("ngit.previews: %s is named twice; keeping the first", name)
+            continue
+        build = entry.get("build") if isinstance(entry.get("build"), dict) else {}
+        command = str(build.get("command") or entry.get("command") or "").strip()
+        output = str(build.get("output") or entry.get("output") or "dist").strip()
+        public_url = str(entry.get("public_url") or "").strip().rstrip("/")
+        if not command:
+            log.warning("ngit.previews.%s: no build.command; previews are not built for it",
+                        name)
+            continue
+        problem = _preview_output_problem(output)
+        if problem:
+            log.warning("ngit.previews.%s: %s; previews are not built for it", name, problem)
+            continue
+        parsed = urlsplit(public_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            log.warning("ngit.previews.%s: public_url must be an http(s) URL; previews are"
+                        " not built for it", name)
+            continue
+        access = str(entry.get("access") or "token").strip().lower()
+        if access not in ("token", "none"):
+            log.warning("ngit.previews.%s: access must be token or none, got %r; using token",
+                        name, access)
+            access = "token"
+        sandbox = str(entry.get("sandbox") or "bwrap").strip().lower()
+        if sandbox not in ("bwrap", "none"):
+            log.warning("ngit.previews.%s: sandbox must be bwrap or none, got %r; using bwrap",
+                        name, sandbox)
+            sandbox = "bwrap"
+
+        def number(key: str, default: int, low: int, high: int,
+                   *, _entry: dict = entry, _name: str = name) -> int:
+            value = _entry.get(key, default)
+            try:
+                out_value = int(value)
+            except (TypeError, ValueError):
+                log.warning("ngit.previews.%s: %s is not a number; using %d", _name, key,
+                            default)
+                return default
+            if out_value < low or out_value > high:
+                clamped = max(low, min(high, out_value))
+                log.warning("ngit.previews.%s: %s=%s is outside %d..%d; using %d",
+                            _name, key, value, low, high, clamped)
+                return clamped
+            return out_value
+
+        raw_env = entry.get("env")
+        env: list[tuple[str, str]] = []
+        if isinstance(raw_env, dict):
+            for key, value in raw_env.items():
+                env_key = str(key or "").strip()
+                if not env_key or "=" in env_key or "\x00" in env_key:
+                    log.warning("ngit.previews.%s: ignoring an invalid env name %r", name, key)
+                    continue
+                env.append((env_key, str(value)))
+        elif raw_env not in (None, ""):
+            log.warning("ngit.previews.%s: env must be a mapping of names to values", name)
+        seen.add(name)
+        out.append(PreviewConfig(
+            name=name, command=command, output=output, public_url=public_url,
+            access=access,
+            timeout_s=number("timeout_s", 120, 1, 7200),
+            max_output_mb=number("max_output_mb", 200, 1, 8192),
+            max_source_mb=number("max_source_mb", 512, 1, 8192),
+            max_log_bytes=number("max_log_bytes", 65536, 512, 1_048_576),
+            retention_hours=number("retention_hours", 168, 1, 24 * 365),
+            concurrency=number("concurrency", 1, 1, 8),
+            builds_per_pass=number("builds_per_pass", 2, 1, 16),
+            sandbox=sandbox, network=entry.get("network") is not False,
+            env=tuple(env), enabled=bool(entry.get("enabled", True)),
+        ))
+    return tuple(out)
+
+
+@dataclass(frozen=True)
 class Target:
     """One channel's project, resolved once and used in both directions."""
 
@@ -118,6 +269,10 @@ class Target:
     repo: Path
     board: str
     project: str = ""
+    #: The configured repository name: `concord.projects` `name`, or the `ngit.repositories`
+    #: entry's `name`. Preview config is keyed by a repository name before the project slug
+    #: and checkout directory name are tried.
+    name: str = ""
     #: The repo's NIP-34 address (`30617:<hex>:<identifier>`), or "" for a plain checkout.
     address: str = ""
     #: The branch a PR targets: the checkout's own. A kind-1618 event names its source
@@ -231,6 +386,14 @@ class BridgeConfig:
     #: linked and carded on their board only, which is what makes their PR comments, verdicts
     #: and merge status visible to the pass at all.
     repositories: tuple[RepositoryEntry, ...] = ()
+    #: Per-repository PR previews (`ngit.previews`): build command, static output and where
+    #: the built site is served. Disabled by default; a repo without an entry builds none.
+    previews: tuple[PreviewConfig, ...] = ()
+    #: Where preview snapshots and their built output live. Empty means the gateway state
+    #: directory (`~/.local/state/hermes-nostr-gateway/previews`).
+    previews_root: str = ""
+    #: The loopback address `hng preview serve` listens on (`host:port`).
+    previews_listen: str = "127.0.0.1:8477"
 
     @classmethod
     def from_config(cls, raw: Any) -> "BridgeConfig":
@@ -307,7 +470,25 @@ class BridgeConfig:
             owns=keys("owns"),
             review_fix_assignee=str(block.get("review_fix_assignee") or "").strip(),
             repositories=repositories_from(block.get("repositories")),
+            previews=previews_from(block.get("previews")),
+            previews_root=str(block.get("previews_root") or "").strip(),
+            previews_listen=str(block.get("previews_listen") or "127.0.0.1:8477").strip(),
         )
+
+
+def preview_for(config: BridgeConfig, target: Target) -> PreviewConfig | None:
+    """The preview entry for one target: its configured name, project slug, or directory.
+
+    `ngit.previews` is keyed by repository name; a `concord.projects` entry's `name`, its
+    Hermes `project` slug and the checkout directory name are all what an operator would
+    naturally key it by, and they are tried in that order. Disabled entries answer None.
+    """
+    by_name = {preview.name: preview for preview in config.previews}
+    for candidate in (target.name, target.project, Path(target.repo).name):
+        preview = by_name.get(str(candidate or "").strip())
+        if preview is not None:
+            return preview if preview.enabled else None
+    return None
 
 
 def owns_from(config: BridgeConfig, identity: str) -> tuple[str, ...]:

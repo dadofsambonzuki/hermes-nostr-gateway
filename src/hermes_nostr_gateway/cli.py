@@ -7,6 +7,7 @@ import asyncio
 import importlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -1608,6 +1609,14 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
     notifier = bridge.DaemonNotifier(
         os.path.expanduser(str(getattr(args, "socket", None) or cfg.get("socket")
                               or default_socket_path())))
+    preview_manager = None
+    preview_cfg = ngit_config.preview_for(ngit_cfg, target)
+    if preview_cfg is not None:
+        from . import previews as previews_mod
+
+        preview_manager = previews_mod.PreviewManager(
+            store=store, repo_key=target.key, repo_path=target.repo, config=preview_cfg,
+            root=previews_mod.previews_root(ngit_cfg.previews_root), board=board)
     sync = ngit_pass.Sync(
         store=store, board=board, control=ControlConfig.from_config(cfg.get("control")),
         config=ngit_cfg, target=target,
@@ -1616,7 +1625,8 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
         statuses=prs.statuses if prs is not None else None,
         sweep=prs.sweep if prs is not None else None,
         notify=notifier, anchor=anchor, labels=labeler, state=state,
-        self_npub=crypto.our_pubkey(), verdicts=verdicts, resolver=resolver, roles=roles)
+        self_npub=crypto.our_pubkey(), verdicts=verdicts, resolver=resolver, roles=roles,
+        previews=preview_manager)
     return board, sync, note
 
 
@@ -2205,6 +2215,306 @@ def cmd_ngit_link(cfg: dict[str, Any], args) -> int:
         if not linked.ok:
             code = 1
     return code
+
+
+def cmd_preview(args) -> int:
+    """The preview CLI: build, inspect, clean, list and serve PR preview environments."""
+    cfg = load_config(args.config)
+    if args.preview_cmd == "build":
+        return _cmd_preview_build(cfg, args)
+    if args.preview_cmd == "inspect":
+        return _cmd_preview_inspect(cfg, args)
+    if args.preview_cmd == "clean":
+        return _cmd_preview_clean(cfg, args)
+    if args.preview_cmd == "list":
+        return _cmd_preview_list(cfg, args)
+    return _cmd_preview_serve(cfg, args)
+
+
+def _preview_store(cfg: dict[str, Any]):
+    from .store import Store
+
+    path = Path(os.path.expanduser(str(cfg.get("store") or "gateway.db")))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return Store(path)
+
+
+def _preview_target(cfg: dict[str, Any], args) -> tuple[Any, Any, Any]:
+    """Resolve --channel/--repository to the target, its preview config and ngit config."""
+    from dataclasses import replace
+
+    from . import ngit as bridge
+    from . import ngit_config
+
+    ngit_cfg = ngit_config.BridgeConfig.from_config(cfg.get("ngit"))
+    repository_name = str(getattr(args, "repository", "") or "").strip()
+    channel = str(getattr(args, "channel", "") or "").strip()
+    repo_override = str(getattr(args, "repo", "") or "").strip()
+    try:
+        if repository_name:
+            target = bridge.resolve_repository(cfg, name=repository_name)
+            if repo_override:
+                path = Path(os.path.expanduser(repo_override))
+                if not path.is_dir():
+                    raise bridge.NgitError(f"checkout {path} does not exist")
+                target = replace(target, repo=path)
+        elif channel:
+            target = bridge.resolve_target(cfg, channel=channel,
+                                           repo=repo_override or None)
+        else:
+            raise bridge.NgitError("--channel <conversation> or --repository <name> is"
+                                   " required")
+    except bridge.NgitError as exc:
+        raise _PassRefused(str(exc)) from exc
+    try:
+        repository = bridge.Ngit(target.repo).repository()
+        target = replace(target, address=repository.address,
+                         default_branch=bridge.default_branch(target.repo))
+    except Exception:  # noqa: BLE001 - a plain checkout keys on its path, as the pass does
+        pass
+    preview_cfg = ngit_config.preview_for(ngit_cfg, target)
+    if preview_cfg is None:
+        known = ", ".join(preview.name for preview in ngit_cfg.previews) or "none"
+        label = target.name or target.project or target.repo.name
+        raise _PassRefused(
+            f"no enabled ngit.previews entry for {label} (configured: {known})")
+    return target, preview_cfg, ngit_cfg
+
+
+def _preview_link(store, repo_key: str, ref: str) -> dict[str, Any]:
+    """Resolve a PR id, nevent or short hex id to the repository's link row."""
+    from . import ngit_fold
+    from .ngit import KIND_PR, NgitError
+
+    text = str(ref or "").strip()
+    if not text:
+        raise NgitError("a PR id, nevent or short id is required")
+    identifier = ngit_fold.event_hex(text)
+    link = store.ngit_link(repo_key, KIND_PR, identifier) if identifier else None
+    if link is None and re.fullmatch(r"[0-9a-fA-F]{8,64}", text):
+        prefix = text.lower()
+        matches = [row for row in store.ngit_links(repo_key, KIND_PR)
+                   if str(row.get("source_id") or "").startswith(prefix)]
+        if len(matches) == 1:
+            link = matches[0]
+        elif len(matches) > 1:
+            raise NgitError(f"{text} matches {len(matches)} PRs; use a longer prefix or"
+                            " the nevent")
+    if link is None:
+        raise NgitError(f"no PR {text!r} is linked for this repository")
+    return link
+
+
+def _preview_manager(cfg: dict[str, Any], store, target, preview_cfg, ngit_cfg):
+    from . import ngit as bridge
+    from . import previews
+    from .kanban import Board, BoardError
+    from .projects import hermes_home
+
+    def board_factory(slug: str):
+        try:
+            return Board(bridge.board_path(slug, home=hermes_home()))
+        except BoardError:
+            return None
+
+    return previews.PreviewManager(
+        store=store, repo_key=target.key, repo_path=target.repo, config=preview_cfg,
+        root=previews.previews_root(ngit_cfg.previews_root), board_factory=board_factory)
+
+
+def _cmd_preview_build(cfg: dict[str, Any], args) -> int:
+    from .ngit import NgitError
+
+    try:
+        target, preview_cfg, ngit_cfg = _preview_target(cfg, args)
+    except _PassRefused as exc:
+        print(f"preview: {exc}", file=sys.stderr)
+        return 2
+    store = _preview_store(cfg)
+    try:
+        try:
+            link = _preview_link(store, target.key, args.pr)
+        except NgitError as exc:
+            print(f"preview: {exc}", file=sys.stderr)
+            return 1
+        state = str(link.get("state") or "")
+        if state in ("merged", "closed", "declined") and not args.force:
+            print(f"preview: PR {str(link.get('source_id'))[:8]} is {state}; pass --force to"
+                  " build a preview anyway", file=sys.stderr)
+            return 1
+        detail = _link_detail(link)
+        pr_id = str(link.get("source_id") or "")
+        tip = str(detail.get("tip") or detail.get("commit") or "")
+        manager = _preview_manager(cfg, store, target, preview_cfg, ngit_cfg)
+        result = manager.build(
+            pr_id, tip=tip, branch=str(detail.get("branch") or ""),
+            nevent=str(detail.get("nevent") or ""), subject=str(detail.get("subject") or ""),
+            task_id=str(link.get("task_id") or ""), board=str(link.get("board") or ""),
+            announce=not args.no_announce, force=True)
+        record = store.preview_get(target.key, pr_id)
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps({
+            **{key: getattr(result, key) for key in (
+                "ok", "status", "pr_id", "tip", "url", "error", "log_tail", "size_bytes",
+                "duration_s", "deferred")},
+            "record": record,
+        }, indent=2))
+        return 0 if result.ok else 1
+    if result.ok:
+        print(f"preview ready: {result.url} (tip {result.tip[:12]},"
+              f" {result.size_bytes / (1024 * 1024):.1f} MB, {result.duration_s:.1f}s)")
+        return 0
+    if result.deferred:
+        print(f"preview deferred: {result.error}", file=sys.stderr)
+        return 1
+    print(f"preview build failed: {result.error}", file=sys.stderr)
+    if result.log_tail:
+        print(result.log_tail, file=sys.stderr)
+    return 1
+
+
+def _cmd_preview_inspect(cfg: dict[str, Any], args) -> int:
+    from . import previews
+    from .ngit import NgitError
+
+    try:
+        target, preview_cfg, ngit_cfg = _preview_target(cfg, args)
+    except _PassRefused as exc:
+        print(f"preview: {exc}", file=sys.stderr)
+        return 2
+    store = _preview_store(cfg)
+    try:
+        try:
+            link = _preview_link(store, target.key, args.pr)
+        except NgitError as exc:
+            print(f"preview: {exc}", file=sys.stderr)
+            return 1
+        pr_id = str(link.get("source_id") or "")
+        manager = _preview_manager(cfg, store, target, preview_cfg, ngit_cfg)
+        row = manager.inspect(pr_id)
+    finally:
+        store.close()
+    if row is None:
+        print(f"preview: no preview for PR {pr_id[:8]}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(row, indent=2))
+        return 0
+    status = str(row.get("status") or "")
+    print(f"PR {pr_id[:8]}: {status}" + (f" ({row.get('reason')})"
+                                         if row.get("reason") else ""))
+    print(f"repo:   {row.get('repo_name')}")
+    print(f"tip:    {str(row.get('tip') or '')[:12] or '-'}")
+    if status == previews.READY and row.get("url"):
+        print(f"url:    {row.get('url')}")
+    else:
+        print(f"url:    (not served while {status})")
+    if row.get("size_bytes"):
+        print(f"size:   {int(row['size_bytes']) / (1024 * 1024):.1f} MB")
+    if row.get("built_at"):
+        print(f"built:  {time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime(int(row['built_at'])))}")
+    if row.get("error"):
+        print(f"error:  {row.get('error')}")
+    if row.get("log_tail"):
+        print("log tail:")
+        for line in str(row["log_tail"]).splitlines()[-20:]:
+            print(f"  {line}")
+    return 0
+
+
+def _cmd_preview_clean(cfg: dict[str, Any], args) -> int:
+    from .ngit import NgitError
+
+    try:
+        target, preview_cfg, ngit_cfg = _preview_target(cfg, args)
+    except _PassRefused as exc:
+        print(f"preview: {exc}", file=sys.stderr)
+        return 2
+    store = _preview_store(cfg)
+    try:
+        try:
+            link = _preview_link(store, target.key, args.pr)
+        except NgitError as exc:
+            print(f"preview: {exc}", file=sys.stderr)
+            return 1
+        pr_id = str(link.get("source_id") or "")
+        manager = _preview_manager(cfg, store, target, preview_cfg, ngit_cfg)
+        row = manager.clean(pr_id)
+    finally:
+        store.close()
+    if row is None:
+        if args.json:
+            print(json.dumps({"removed": None}))
+        else:
+            print(f"preview: no preview for PR {pr_id[:8]}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"removed": row}, indent=2))
+    else:
+        print(f"preview cleaned: PR {pr_id[:8]} (was {row.get('reason') or 'removed'})")
+    return 0
+
+
+def _cmd_preview_list(cfg: dict[str, Any], args) -> int:
+    store = _preview_store(cfg)
+    try:
+        rows = store.previews_list(status=args.status or None)
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no previews")
+        return 0
+    for row in rows:
+        status = str(row.get("status") or "")
+        url = row.get("url") if status == "ready" else "-"
+        print(f"{str(row.get('repo_name') or '-'):<16} {str(row.get('pr_id') or '')[:8]}"
+              f"  {status:<8} tip {str(row.get('tip') or '')[:8] or '-':<8}  {url or '-'}")
+    return 0
+
+
+def _cmd_preview_serve(cfg: dict[str, Any], args) -> int:
+    import signal
+
+    from . import ngit_config, previews
+    from .preview_server import PreviewServer
+
+    configure_logging(verbose=getattr(args, "verbose", False))
+    ngit_cfg = ngit_config.BridgeConfig.from_config(cfg.get("ngit"))
+    listen = str(getattr(args, "listen", None) or ngit_cfg.previews_listen or
+                 previews.DEFAULT_PREVIEWS_LISTEN)
+    try:
+        host, port = previews.parse_listen(listen)
+    except previews.PreviewError as exc:
+        print(f"preview: {exc}", file=sys.stderr)
+        return 2
+    store = _preview_store(cfg)
+    server = PreviewServer(store, host=host, port=port)
+
+    async def run() -> None:
+        await server.start()
+        print(f"preview server listening on {server.address[0]}:{server.address[1]}",
+              flush=True)
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except NotImplementedError:  # pragma: no cover
+                pass
+        await stop.wait()
+        await server.stop()
+        store.close()
+
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        pass
+    return 0
 
 
 def cmd_deps(args) -> int:
@@ -3032,6 +3342,57 @@ def main(argv: list[str] | None = None) -> int:
         "--dry-run", action="store_true",
         help="print the comments it would publish; publish nothing")
     p_ngit_link.set_defaults(func=cmd_ngit)
+
+    p_preview = sub.add_parser(
+        "preview", help="PR preview environments: build, inspect, clean, list, serve")
+    preview_sub = p_preview.add_subparsers(dest="preview_cmd", required=True)
+
+    def add_preview_target(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--channel", default=None,
+                            help="the channel's conversation, concord:<community>:<channel>")
+        parser.add_argument("--repository", default=None,
+                            help="an `ngit.repositories` entry instead of a channel")
+        parser.add_argument("--repo", default=None,
+                            help="checkout override (default: the mapping's path)")
+
+    p_preview_build = preview_sub.add_parser(
+        "build", help="build the static preview for a PR tip and post the link on its card")
+    p_preview_build.add_argument("pr", help="the PR's event id, nevent, or short id")
+    add_preview_target(p_preview_build)
+    p_preview_build.add_argument("--no-announce", action="store_true",
+                                 help="build and store the preview without commenting on "
+                                      "the PR's card")
+    p_preview_build.add_argument("--force", action="store_true",
+                                 help="build even when the PR is closed, merged or declined")
+    p_preview_build.add_argument("--json", action="store_true")
+    p_preview_build.set_defaults(func=cmd_preview)
+
+    p_preview_inspect = preview_sub.add_parser(
+        "inspect", help="show one PR preview: status, tip, URL (only while ready), log tail")
+    p_preview_inspect.add_argument("pr", help="the PR's event id, nevent, or short id")
+    add_preview_target(p_preview_inspect)
+    p_preview_inspect.add_argument("--json", action="store_true")
+    p_preview_inspect.set_defaults(func=cmd_preview)
+
+    p_preview_clean = preview_sub.add_parser(
+        "clean", help="remove a PR's preview files and mark it removed")
+    p_preview_clean.add_argument("pr", help="the PR's event id, nevent, or short id")
+    add_preview_target(p_preview_clean)
+    p_preview_clean.add_argument("--json", action="store_true")
+    p_preview_clean.set_defaults(func=cmd_preview)
+
+    p_preview_list = preview_sub.add_parser("list", help="list every stored preview")
+    p_preview_list.add_argument("--status", default=None,
+                                help="only previews in this state (ready, failed, removed, …)")
+    p_preview_list.add_argument("--json", action="store_true")
+    p_preview_list.set_defaults(func=cmd_preview)
+
+    p_preview_serve = preview_sub.add_parser(
+        "serve", help="run the static preview HTTP server (loopback by default)")
+    p_preview_serve.add_argument("--listen", default=None,
+                                 help="host:port override (default: ngit.previews_listen)")
+    p_preview_serve.add_argument("-v", "--verbose", action="store_true")
+    p_preview_serve.set_defaults(func=cmd_preview)
 
     p_deps = sub.add_parser(
         "deps", help="dependency proposals: scan, gate and push a pr/deps-* branch")

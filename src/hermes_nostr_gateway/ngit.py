@@ -1293,7 +1293,8 @@ def resolve_target(cfg: dict[str, Any], *, channel: str, repo: str | None = None
                 f"the entry or pass --channel concord:<community-id>:{channel_ref}")
         address = (f"concord:{project.community.strip().lower()}:"
                    f"{project.channel.strip().lower()}")
-    return Target(conversation=address, repo=path, board=slug, project=project.project)
+    return Target(conversation=address, repo=path, board=slug, project=project.project,
+                  name=project.name)
 
 
 def resolve_repository(cfg: dict[str, Any], *, name: str) -> Target:
@@ -1323,7 +1324,7 @@ def resolve_repository(cfg: dict[str, Any], *, name: str) -> Target:
     if not path.is_dir():
         raise NgitError(f"checkout {path} does not exist")
     return Target(conversation="", repo=path, board=entry.board, issues=entry.issues,
-                  prs=entry.prs, reviews=entry.reviews)
+                  prs=entry.prs, reviews=entry.reviews, name=entry.name)
 
 
 def board_path(slug: str, *, home: str | Path | None = None) -> Path:
@@ -1404,8 +1405,13 @@ def answer(store: Store, control: ControlConfig, *, ref: str, yes: bool, by: str
                 if not promoted:
                     raise NgitError(f"task {task_id} changed state while answering; "
                                     "nothing was recorded, try again")
-                store.ngit_link_state(link["repo"], kind, link["source_id"],
-                                      "signalled" if kind == KIND_PR else "authorised")
+                if kind == KIND_PR:
+                    store.ngit_link_save(
+                        link["repo"], kind, link["source_id"], state="signalled",
+                        detail={**_detail(link), "authorised": True})
+                else:
+                    store.ngit_link_state(link["repo"], kind, link["source_id"],
+                                          "authorised")
                 return {"task": task_id, "status": "ready", "changed": True,
                         "issue": issue_nevent, "by": npub_of(who)}
             board.comment(task_id, "ngit",

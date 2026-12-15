@@ -62,6 +62,14 @@ ngit:
   #     board: gateway     # the card is the record. `name` is the wake/scheduler token.
   #     reviews: false     # their review card is the deps pipeline's: no second one
   #     issues: false      # and the checkout's own issues are not this queue's work
+  previews_root: ~/.local/state/hermes-nostr-gateway/previews  # where built previews live
+  previews_listen: 127.0.0.1:8477  # `hng preview serve`'s loopback listener
+  previews:              # static PR previews, keyed by repository name; see docs/previews.md
+    mastery:
+      build:
+        command: npm ci && npm run build
+        output: dist
+      public_url: https://preview.example/mastery  # /p/<pr>/<tip>/<token>/ is appended
 ```
 
 Trusted authors are the control pane's (`control.trusted_npubs` unioned with
@@ -605,6 +613,23 @@ same branch and a revision all land on that one card; none of them makes a secon
   own cursor (`ngit_cursors`, stream `prs_reconcile`) so a gap longer than the window is still
   covered, and it never moves `prs`. A relay that is slow or refuses the read costs the pass a
   report line (`sweep: …`), not its news.
+
+## PR previews
+
+A repository with an `ngit.previews` entry also gets a preview environment for its open,
+trusted PRs: a named build command and static output directory, built on a disposable
+`git archive` snapshot of the PR tip inside a bubblewrap sandbox, served at
+`<public_url>/p/<pr>/<tip>/<token>/`, and linked on the PR's kanban card. Revisions rebuild at
+a new tip URL; a failed build clears its output and posts the log tail without advertising a
+URL; closes and merges remove the preview; old previews expire after `retention_hours`. The
+pass builds at most `builds_per_pass` previews per repository per run (the rest stay due for
+the next pass), and reports them under `previews` in `hng ngit sync --json`.
+
+Previews follow the same author gate as review cards (a trusted author or maintainer, a
+trusted `review-required` label, or `hng ngit answer --yes`); a held stranger's PR builds
+nothing. `hng preview build|inspect|clean|list` and `hng preview serve` are the manual side.
+The full configuration, isolation rules, URL/access design and deployment unit are in
+[`previews.md`](previews.md).
 
 ### Auditing: every open root has a row
 

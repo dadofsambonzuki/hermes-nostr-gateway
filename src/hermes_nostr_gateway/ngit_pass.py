@@ -215,6 +215,7 @@ class Sync:
                  verdicts: Optional[VerdictPublisherFn] = None,
                  resolver: Optional[ResolveFn] = None,
                  roles: Sequence[Role] = (),
+                 previews: Any | None = None,
                  now: Callable[[], float] = time.time):
         self.store = store
         self.board = board
@@ -282,6 +283,10 @@ class Sync:
         #: maintainer key to publish it with, and an off-box merge then leaves the issue to
         #: `hng ngit resolved` -- the record it would have written is never guessed at.
         self.resolver = resolver
+        #: The PR preview lifecycle (`previews.PreviewManager`), or None when this repository
+        #: declares no `ngit.previews` entry. It is optional so every pass test that has no
+        #: previews keeps its existing wiring.
+        self.previews = previews
         self._now = now
 
     # -- entry point -----------------------------------------------------
@@ -302,6 +307,7 @@ class Sync:
                 self._issues(report, recreate=recreate, dry_run=dry_run)
             except NgitError as exc:
                 report.errors.append(f"issues: {exc}")
+        feed = None
         if self.config.prs and self.prs is not None:
             if not self.maintainers:
                 report.notes.append(
@@ -314,7 +320,7 @@ class Sync:
                     "finished by one (add ngit.reviewers, or announce the repository with "
                     "maintainers)")
             try:
-                self._read_prs(report, since=since, dry_run=dry_run)
+                feed = self._read_prs(report, since=since, dry_run=dry_run)
             except NgitError as exc:
                 report.errors.append(f"prs: {exc}")
         # Mentions last: the roots it reads are the links the two passes above have just
@@ -328,6 +334,11 @@ class Sync:
         # in the queue is what gets sent, whether it was decided this pass or three passes
         # ago, and the relay being down cannot hold a queued notice back.
         self._deliver(report, dry_run=dry_run)
+        # Previews last, after delivery has settled the link states a merge or close
+        # earned: a new or revised trusted PR is built, a merged/closed one is torn down,
+        # and an older preview is retired or expired. A build failure is recorded on the
+        # card and never holds the cursor -- a revision or an operator retries it.
+        self._previews_pass(report, dry_run=dry_run, feed=feed)
         if not dry_run:
             self._note_stale_pending(report, before=already_pending)
         return report
@@ -1287,7 +1298,7 @@ class Sync:
                 return author or ""
         return ""
 
-    def _read_prs(self, report: Report, *, since: int | None, dry_run: bool) -> None:
+    def _read_prs(self, report: Report, *, since: int | None, dry_run: bool) -> PrFeed:
         """Decide what the channel should hear about, and queue it.
 
         Deciding and sending are separate on purpose: a poll's job is to get the news into
@@ -1430,7 +1441,9 @@ class Sync:
                 self.target.key, KIND_PR, pr.id, board=self.target.board,
                 state=("pending" if str(self.target.conversation or "").strip()
                        else "signalled"),
-                task_id=task_id or None, detail=pr_detail(pr, task_error=problem))
+                task_id=task_id or None,
+                detail={**pr_detail(pr, task_error=problem),
+                        "authorised": bool(authorised)})
             notice = ("merged" if merge is not None else
                       "closed" if stopped is not None else
                       # `ready` is what the message says -- a vouch is an authorisation, not
@@ -1579,6 +1592,162 @@ class Sync:
             edge = min(max(settled), *deferred) if deferred else max(settled)
             if edge - CURSOR_OVERLAP_S > start:
                 self.store.ngit_set_cursor(self.target.key, "prs", edge - CURSOR_OVERLAP_S)
+        return feed
+
+    def _previews_pass(self, report: Report, *, dry_run: bool,
+                       feed: PrFeed | None = None) -> None:
+        """Build eligible PR previews, tear down finished ones, expire old output.
+
+        The preview is a property of an open, authorised PR's current tip. This walk asks
+        the link table and the preview rows -- not the poll's feed -- because a revision, a
+        close, an upgrade or an interrupted build can all leave the two out of step, and the
+        row is the durable record. A failed build for a tip is not retried automatically:
+        the next revision changes the tip, and `hng preview build` retries by hand.
+        """
+        manager = self.previews
+        if manager is None:
+            return
+        p = report.previews
+        try:
+            links = self.store.ngit_links(self.target.key, KIND_PR)
+            by_id = {str(link.get("source_id") or ""): link for link in links}
+            rows = {str(row.get("pr_id") or ""): row
+                    for row in self.store.previews_list(self.target.key)}
+            expired = manager.expire(now=int(self._now()), dry_run=dry_run)
+            expired_ids = {str(row.get("pr_id") or "") for row in expired}
+            if dry_run:
+                p["would_expire"] += len(expired)
+            else:
+                p["expired"] += len(expired)
+            feed_merged = ({str(m.pr_id) for m in feed.merges} if feed is not None else set())
+            feed_closed = ({str(c.pr_id) for c in feed.closed} if feed is not None else set())
+            for pr_id, row in rows.items():
+                if pr_id in expired_ids:
+                    continue
+                if str(row.get("status") or "") in ("removed", "expired"):
+                    continue
+                link = by_id.get(pr_id)
+                reason = ""
+                if pr_id in feed_merged:
+                    reason = "merged"
+                elif pr_id in feed_closed:
+                    reason = "closed"
+                elif link is None:
+                    reason = "link gone"
+                else:
+                    state = str(link.get("state") or "")
+                    if state in ("merged", "closed"):
+                        reason = state
+                    elif state == "declined":
+                        reason = "declined"
+                    elif is_skipped(link):
+                        reason = "skipped"
+                if not reason:
+                    continue
+                if dry_run:
+                    p["would_remove"] += 1
+                    continue
+                if manager.retire(pr_id, reason) is not None:
+                    p["removed"] += 1
+            candidates: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+            untrusted: list[str] = []
+            for link in links:
+                state = str(link.get("state") or "")
+                if state not in ("pending", "signalled") or is_skipped(link):
+                    continue
+                pr_id = str(link.get("source_id") or "")
+                note = _detail(link)
+                tip = str(note.get("tip") or note.get("commit") or "").strip().lower()
+                author = str(note.get("author") or "")
+                if not pr_id or not author or not re.fullmatch(r"[0-9a-f]{40}", tip):
+                    continue
+                if not self._pr_author_trusted(author) and pr_id not in untrusted:
+                    untrusted.append(pr_id)
+                candidates.append((link, note, tip))
+            if dry_run and feed is not None:
+                # A dry run wrote no link for the PRs it would have announced and moved no
+                # revision's tip; the feed is the only place those would-be changes exist.
+                revision_tips = {str(rev.pr_id or ""): str(rev.commit or "").strip().lower()
+                                 for rev in feed.revisions if rev.commit}
+                finished = feed_merged | feed_closed
+                candidates = [
+                    (link, note, revision_tips.get(str(link.get("source_id") or ""), tip))
+                    for link, note, tip in candidates
+                    if str(link.get("source_id") or "") not in finished
+                ]
+                known = set(by_id)
+                extras: list[str] = []
+                for pr in feed.prs:
+                    if pr.id in known or pr.id in finished:
+                        continue
+                    tip = revision_tips.get(pr.id, str(pr.commit or "").strip().lower())
+                    if (not pr.id or not pr.author
+                            or not re.fullmatch(r"[0-9a-f]{40}", tip)):
+                        continue
+                    note = {"author": pr.author, "branch": pr.branch,
+                            "nevent": pr.nevent, "subject": pr.subject, "commit": pr.commit}
+                    link = {"source_id": pr.id, "state": "pending", "task_id": "",
+                            "board": self.target.board, "updated_at": pr.created_at}
+                    if not self._pr_author_trusted(pr.author) and pr.id not in extras:
+                        extras.append(pr.id)
+                    candidates.append((link, note, tip))
+                for pr_id in extras:
+                    if pr_id not in untrusted:
+                        untrusted.append(pr_id)
+            vouches: dict[str, str] = {}
+            if untrusted and self.state is not None:
+                vouches = self._vouches(untrusted, report)
+            due: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+            for link, note, tip in candidates:
+                pr_id = str(link.get("source_id") or "")
+                author = str(note.get("author") or "")
+                allowed = (bool(note.get("authorised")) or self._pr_author_trusted(author)
+                           or bool(vouches.get(pr_id)))
+                if not allowed:
+                    continue
+                row = rows.get(pr_id)
+                if row is not None:
+                    status = str(row.get("status") or "")
+                    same_tip = str(row.get("tip") or "") == tip
+                    if same_tip and status in ("ready", "failed", "expired", "removed"):
+                        continue
+                due.append((link, note, tip))
+            due.sort(key=lambda item: int(item[0].get("updated_at") or 0), reverse=True)
+            budget = max(1, int(getattr(manager.config, "builds_per_pass", 2) or 2))
+            if len(due) > budget:
+                p["deferred"] += len(due) - budget
+            for link, note, tip in due[:budget]:
+                pr_id = str(link.get("source_id") or "")
+                if dry_run:
+                    p["would_build"] += 1
+                    continue
+                try:
+                    result = manager.build(
+                        pr_id, tip=tip, branch=str(note.get("branch") or ""),
+                        nevent=str(note.get("nevent") or ""),
+                        subject=str(note.get("subject") or ""),
+                        task_id=str(link.get("task_id") or ""),
+                        board=str(link.get("board") or ""), announce=True)
+                except Exception as exc:  # noqa: BLE001 - a build must not kill the pass
+                    p["failed"] += 1
+                    report.notes.append(
+                        f"preview build failed for PR {pr_id[:8]}: "
+                        f"{type(exc).__name__}: {exc}"[:200])
+                    continue
+                if result.deferred:
+                    p["deferred"] += 1
+                    report.notes.append(
+                        f"preview deferred for PR {pr_id[:8]}: {result.error}"[:200])
+                elif result.ok:
+                    p["built"] += 1
+                    report.notes.append(f"preview ready for PR {pr_id[:8]}")
+                else:
+                    p["failed"] += 1
+                    report.notes.append(
+                        f"preview build failed for PR {pr_id[:8]}: {result.error}"[:200])
+        except Exception as exc:  # noqa: BLE001 - previews are a side life of the pass
+            report.errors.append(f"previews: {type(exc).__name__}: {exc}"[:200])
+            log.warning("ngit: previews pass failed: %s", exc)
 
     def _with_statuses(self, feed: PrFeed, report: Report) -> PrFeed:
         """Fold in the applied/closed statuses that name a linked root by `e` alone.
@@ -1872,7 +2041,10 @@ class Sync:
                 # The question is answered either way. A card already free is the same
                 # transition a pass was cut off before recording, so the row is moved too:
                 # nothing else can take a held link back into the review walk.
-                self.store.ngit_link_state(self.target.key, KIND_PR, pr_id, "signalled")
+                link = self.store.ngit_link(self.target.key, KIND_PR, pr_id) or {}
+                self.store.ngit_link_save(
+                    self.target.key, KIND_PR, pr_id, state="signalled",
+                    detail={**_detail(link), "authorised": True})
             except (BoardError, sqlite3.Error) as exc:
                 report.prs["review_errors"] += 1
                 report.errors.append(f"release of {task_id}: {exc}"[:200])
