@@ -701,6 +701,22 @@ class Sync:
                 continue
             if self.control.is_trusted(carried.author, TRUSTED_PLANE):
                 return True
+        # NIP-34's own label shape: `t` tags on the issue event, written by whoever filed
+        # the issue. A client that creates the issue with its label (`ngit issue create
+        # --label ready`) publishes no kind-1985 event at all; the label's author is the
+        # issue's pubkey, so the gate trusts it exactly as it trusts a 1985 label.
+        own = getattr(self.state, "issue_own_labels", None)
+        if callable(own):
+            try:
+                tag_labels = own([issue.hex]).get(issue.hex, ())
+            except Exception as exc:  # noqa: BLE001 - a read failure is a report line
+                report.errors.append(f"issue {issue.id[:12]}: labels unreadable ({exc})"[:200])
+                return False
+            for carried in tag_labels:
+                if carried.value != wanted:
+                    continue
+                if self.control.is_trusted(carried.author, TRUSTED_PLANE):
+                    return True
         return False
 
     def _ask(self, issue: Issue, task_id: str, report: Report, *, dry_run: bool) -> bool:

@@ -2004,3 +2004,16 @@ roots, with `limit` 20. `limit` counts events, not roots: each root can carry an
 a closed status and a retry of either, so one filter over fifty roots let a relay answer for
 the first few and stop. The fetch now asks about eight roots at a time, which twenty events
 covers twice over with room for a retry.
+
+## An issue's own `t` tags are labels too
+
+The ready gate read kind-1985 label events only. NIP-34 puts an issue's labels in `t` tags on
+the kind-1621 event itself, and a client that creates an issue with its label
+(`ngit issue create --label ready`, GitWorkshop's issue form) writes that shape and no 1985
+event at all — so `ngit issue view` showed `Labels: #ready` while the bridge held the issue
+`waiting` and told the channel no trusted label existed. The gate now reads both: the 1985
+events by `#e` as before, and the issue event's own `t` tags fetched by the repository's `#a`
+(the grasp relays refuse an ids-only filter), matched back to the issue id. The label's author
+for a `t` tag is the issue's own pubkey, so a trusted author's `t: ready` queues exactly as
+their 1985 label does and a stranger's queues nothing. Reading by `#a` rather than by id also
+matches how issues are announced: every issue event carries its repository address.

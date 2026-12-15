@@ -271,9 +271,11 @@ Two operational notes:
   a comment is instruction-bearing text on the card, and a stranger does not get to write one.
   The rest are recorded as seen and skipped, not re-read every poll.
 - **An issue is queued only when a trusted npub labels it `ready`, not when its author is
-  trusted.** A label is kind 1985, targets the issue (`e`) and is published by someone in the
-  control pane's trusted set for the concord plane. Any NIP-32 namespace counts — the gate reads
-  the `l` tags directly rather than the `#t` rule the PR review column uses, so whichever editor
+  trusted.** A label is either a kind-1985 event targeting the issue (`e`) or a NIP-34 `t` tag
+  on the issue event itself (`ngit issue create --label ready`, GitWorkshop), and either way
+  its author must be in the control pane's trusted set for the concord plane — for a `t` tag
+  that author is the issue's own pubkey. Any NIP-32 namespace counts — the gate reads the `l`
+  tags directly rather than the `#t` rule the PR review column uses, so whichever editor
   a maintainer labels with (`ngit issue label`, a client) is honoured. Until one exists the
   issue is recorded as `waiting` — no task, no worker — and the channel gets one line naming the
   issue and the missing label; the link's own state is what stops that line repeating on every

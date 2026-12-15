@@ -5629,6 +5629,76 @@ def test_issue_labels_ignores_a_label_for_another_repository():
     assert labels[issue_id] == ()
 
 
+def issue_with_tag_label(seed: str, *, author: str = TRUSTED_HEX,
+                         labels: tuple[str, ...] = ("ready",),
+                         a_tag: str = ADDRESS) -> dict:
+    """A kind-1621 with NIP-34 labels on the event itself: `t` tags, no 1985 event."""
+    tags = [["a", a_tag, "wss://relay.example"], ["subject", "Add dark mode"]]
+    tags += [["t", label] for label in labels]
+    return {"id": event_id(seed), "kind": ngit_fold.KIND_ISSUE, "content": "",
+            "created_at": 1000, "pubkey": author, "tags": tags}
+
+
+def test_issue_own_labels_reads_the_t_tags_and_names_the_issue_author():
+    issue_id = event_id("e1")
+    event = issue_with_tag_label("e1", labels=("ready", "feature"))
+    relay = _LabelRelay([event])
+    reader = ngit.RelayLabels(["wss://relay.example"], ADDRESS, fetcher=relay)
+
+    labels = reader.issue_own_labels([issue_id])[issue_id]
+
+    assert [(label.value, label.author) for label in labels] == [
+        ("ready", npub(TRUSTED_HEX)), ("feature", npub(TRUSTED_HEX))]
+    read = [ask for ask in relay.asks if ask["kinds"] == [ngit_fold.KIND_ISSUE]][0]
+    assert read == {"kinds": [ngit_fold.KIND_ISSUE], "tag": "a", "values": [ADDRESS],
+                    "a_tag": None}
+
+
+def test_issue_own_labels_ignores_an_issue_for_another_repository():
+    issue_id = event_id("e2")
+    foreign = issue_with_tag_label("e2", a_tag="30617:" + "99" * 32 + ":other")
+    relay = _LabelRelay([foreign])
+    reader = ngit.RelayLabels(["wss://relay.example"], ADDRESS, fetcher=relay)
+
+    assert reader.issue_own_labels([issue_id]).get(issue_id, ()) == ()
+
+
+def test_a_ready_label_on_the_issue_event_itself_queues(home, store):
+    """NIP-34 labels live in `t` tags on the issue; `ngit issue create --label ready` writes
+    no kind-1985 event, and the issue's trusted author is the label's author."""
+    issue = make_issue("e3", author=TRUSTED_HEX, subject="Add dark mode")
+    event = issue_with_tag_label("e3", author=TRUSTED_HEX, labels=("ready",))
+    relay = _LabelRelay([event])
+    reader = ngit.RelayLabels(["wss://relay.example"], ADDRESS, fetcher=relay)
+    made = Harness(home, store, issues=[issue], state=reader)
+    made.details = {issue.hex: issue}
+    try:
+        report = made.sync()
+
+        assert report.issues["created"] == 1 and report.issues["ready"] == 1
+        task = made.tasks()[0]
+        assert task["status"] == "ready"
+        assert task["idempotency_key"] == f"ngit:issue:{issue.hex}"
+    finally:
+        made.close()
+
+
+def test_a_t_ready_label_from_a_stranger_does_not_queue(home, store):
+    issue = make_issue("e4", author=STRANGER_HEX, subject="Add dark mode")
+    event = issue_with_tag_label("e4", author=STRANGER_HEX, labels=("ready",))
+    relay = _LabelRelay([event])
+    reader = ngit.RelayLabels(["wss://relay.example"], ADDRESS, fetcher=relay)
+    made = Harness(home, store, issues=[issue], state=reader)
+    made.details = {issue.hex: issue}
+    try:
+        report = made.sync()
+
+        assert made.tasks() == []
+        assert report.issues["waiting"] == 1
+    finally:
+        made.close()
+
+
 class _LabelRelay:
     """A relay answering one `#e` filter, conjoined with `#a` when the filter carries one.
 

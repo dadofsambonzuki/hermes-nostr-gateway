@@ -860,6 +860,54 @@ class RelayLabels:
                     author=npub_of(str(event.get("pubkey") or ""))))
         return {root: tuple(labels) for root, labels in found.items()}
 
+    def issue_own_labels(self, ids: Sequence[str]) -> dict[str, tuple[Label, ...]]:
+        """The `t` labels carried on the issue event itself -- NIP-34's own shape.
+
+        NIP-34 puts an issue's labels in `t` tags on the kind-1621 event, so a client that
+        files the issue with a label (`ngit issue create --label ready`, GitWorkshop) leaves
+        no kind-1985 event to read. The author of such a label is the issue's own pubkey,
+        which is the answer the gate's "who said it" question needs.
+
+        Read by the repository address (`#a`) and matched back to the ids asked for: the
+        grasp relays refuse an ids-only filter (a bare `CLOSED:`), while every issue
+        announcement carries the repository's `a` tag.
+        """
+        wanted = [str(root) for root in ids if str(root or "").strip()]
+        if not wanted:
+            return {}
+        if not self.relays:
+            raise NgitError("no relays configured: labels cannot be read")
+        if not self.address:
+            raise NgitError("no repository address: issue labels cannot be read")
+        events = self._fetch(relays=self.relays, kinds=[KIND_ISSUE], tag="a",
+                             values=[self.address], limit=READ_AHEAD, secret=self.secret)
+        by_id: dict[str, dict[str, Any]] = {}
+        for _relay, event in events or ():
+            event_id = str(event.get("id") or "")
+            if event_id in wanted:
+                by_id.setdefault(event_id, event)
+        found: dict[str, tuple[Label, ...]] = {}
+        for root in wanted:
+            event = by_id.get(root)
+            if event is None:
+                continue
+            author = npub_of(str(event.get("pubkey") or ""))
+            created_at = int(event.get("created_at") or 0)
+            relay = str(event.get("relay") or "")
+            labels: list[Label] = []
+            seen: set[str] = set()
+            for tag in event.get("tags") or ():
+                if not isinstance(tag, (list, tuple)) or len(tag) < 2 or tag[0] != "t":
+                    continue
+                value = str(tag[1] or "").strip()
+                if not value or value in seen:
+                    continue
+                seen.add(value)
+                labels.append(Label(value=value, event_id=root, created_at=created_at,
+                                    relay=relay, author=author))
+            found[root] = tuple(labels)
+        return found
+
     def comments(self, ids: Sequence[str]) -> tuple[dict[str, list[dict[str, Any]]],
                                                     tuple[str, ...]]:
         """Raw kind-1111 comments per root, and the relays that answered any of them.
