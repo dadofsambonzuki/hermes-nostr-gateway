@@ -709,3 +709,93 @@ async def test_watch_on_subscribes_only_to_the_mapped_repositories(tmp_path, qui
 def test_a_bad_debounce_is_refused_rather_than_becoming_a_negative_wait():
     with pytest.raises(watch.NgitWatchError):
         watch.NgitWatcher(watch.WatchPlan(targets=(), relays=(), debounce_s=0))
+
+
+async def test_the_watcher_starts_when_joined_channels_arrive_after_boot(tmp_path, quiet_gateway):
+    """The boot race: a plan built before concord has read a community is idle, not final.
+
+    The initial refresh can outlast the startup grace, so the plan is rebuilt when the
+    joined stream set changes; returning on the first empty plan keeps the watcher idle
+    until the next restart, which is what the daemon was doing.
+    """
+    quiet_gateway.setattr(gateway_mod, "PoolWorker", RecordingWorker)
+    RecordingWorker.made.clear()
+    quiet_gateway.setattr(gateway_mod, "NGIT_WATCH_RECHECK_S", 0.01)
+    streams: list = []
+    plan = watch.WatchPlan(targets=(watch.WatchTarget(
+        address=ADDRESS, channel=CONVERSATION, repo=tmp_path, board="example-board",
+        roots=("ab" * 32,)),), relays=(RELAY,), debounce_s=5.0)
+    seen_stream_counts: list[int] = []
+
+    def plan_of(cfg, projects, joined, **kwargs):
+        count = len(list(joined))
+        seen_stream_counts.append(count)
+        if not count:
+            return watch.WatchPlan(debounce_s=5.0,
+                                   reason="no mapped channel has a joined stream yet")
+        return plan
+
+    quiet_gateway.setattr(gateway_mod, "watch_plan", plan_of)
+    gateway = gateway_mod.Gateway(gateway_cfg(tmp_path), socket_path=tmp_path / "gw.sock")
+    quiet_gateway.setattr(gateway.concord, "channels", lambda: list(streams))
+    await gateway.start()
+    try:
+        await asyncio.sleep(0.05)
+        assert gateway.ngit_watch is None
+        state = (await gateway.status())["ngit_watch"]
+        assert state["reason"] == "no mapped channel has a joined stream yet"
+
+        # The concord refresh lands later and a joined stream now names the channel.
+        streams.append(a_stream())
+        await wait_until(lambda: gateway.ngit_watch is not None)
+        await wait_until(lambda: [w for w in RecordingWorker.made if w.purpose == "ngit"])
+        assert seen_stream_counts[-1] == 1
+        assert gateway.ngit_watch.status()["targets"][0]["channel"] == CONVERSATION
+    finally:
+        await gateway.stop()
+
+
+async def test_a_changed_plan_replaces_the_watcher_and_stops_its_old_workers(
+        tmp_path, quiet_gateway):
+    """A later join that changes what is watched replaces the watcher, not just the plan."""
+    quiet_gateway.setattr(gateway_mod, "PoolWorker", RecordingWorker)
+    RecordingWorker.made.clear()
+    quiet_gateway.setattr(gateway_mod, "NGIT_WATCH_RECHECK_S", 0.01)
+    streams: list = [a_stream()]
+    first = watch.WatchPlan(targets=(watch.WatchTarget(
+        address=ADDRESS, channel=CONVERSATION, repo=tmp_path, board="example-board"),),
+        relays=(RELAY,), debounce_s=5.0)
+    second = watch.WatchPlan(targets=(
+        watch.WatchTarget(address=ADDRESS, channel=CONVERSATION, repo=tmp_path,
+                          board="example-board"),
+        watch.WatchTarget(address=OTHER_ADDRESS,
+                          channel=f"concord:{COMMUNITY}:{OTHER_CHANNEL}", repo=tmp_path,
+                          board="other-board"),
+    ), relays=(RELAY,), debounce_s=5.0)
+
+    def plan_of(cfg, projects, joined, **kwargs):
+        return first if len(list(joined)) < 2 else second
+
+    quiet_gateway.setattr(gateway_mod, "watch_plan", plan_of)
+    gateway = gateway_mod.Gateway(gateway_cfg(tmp_path), socket_path=tmp_path / "gw.sock")
+    quiet_gateway.setattr(gateway.concord, "channels", lambda: list(streams))
+    await gateway.start()
+    try:
+        await wait_until(lambda: gateway.ngit_watch is not None)
+        await wait_until(lambda: [w for w in RecordingWorker.made if w.purpose == "ngit"])
+        old_watcher = gateway.ngit_watch
+        old_workers = [w for w in RecordingWorker.made
+                       if w.purpose in ("ngit", "ngit-comments")]
+
+        streams.append(a_stream(channel_id=OTHER_CHANNEL))
+        await wait_until(lambda: gateway.ngit_watch is not None
+                         and gateway.ngit_watch is not old_watcher)
+        await wait_until(lambda: len([w for w in RecordingWorker.made
+                                      if w.purpose == "ngit"]) == 2)
+
+        assert all(not worker.alive for worker in old_workers)
+        newest = [w for w in RecordingWorker.made if w.purpose == "ngit"][-1]
+        assert newest.alive and len(newest.a_tags) == 2
+        assert len(gateway.ngit_watch.status()["targets"]) == 2
+    finally:
+        await gateway.stop()

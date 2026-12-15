@@ -219,6 +219,16 @@ announcement relay hints and then `relays.read`, capped at eight. Listening some
 does not read would wake it for events it will not see; listening only on `relays.read` would miss
 the grasp servers a NIP-34 repository actually publishes to.
 
+**When it starts.** The plan names a conversation per target, and a channel is known only once
+the concord plane has read the community it lives in. That read can outlast the daemon's startup
+grace (it walks every joined community and relay), and later refreshes can bring more channels,
+so the plan is rebuilt whenever the set of joined streams changes: the watcher starts when the
+first plan has targets, and a plan whose targets or relays differ stops the old watcher and its
+read workers and starts a new one. Until then `hng status` reports `ngit_watch` with the reason
+(for example `no mapped channel has a joined stream yet`), and the ten-minute pass is unaffected.
+A plan built once at boot and never rebuilt would idle until the next restart even though the
+channels arrived a minute later.
+
 Debounce and single-flight:
 
 - a channel's events are coalesced for `watch_debounce_s` (30) after the last one, with a ceiling

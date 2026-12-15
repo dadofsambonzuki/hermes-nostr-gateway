@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import time
@@ -44,6 +45,7 @@ from .ngit_watch import (
     NgitWatchConfig,
     NgitWatcher,
     SubprocessPass,
+    WatchPlan,
     watch_plan,
 )
 from .peer_inbox import (
@@ -435,6 +437,21 @@ def _media_error(code: str, message: str) -> dict[str, Any]:
     return {"type": "error", "op": "media.get", "code": code, "error": message[:300]}
 
 
+#: How often the idle watcher re-checks the joined channel set. The concord plane learns
+#: channels on its refresh (once at startup, then every `refresh_minutes`), and the watch
+#: plan maps each target to a conversation only a joined stream can name; a plan built
+#: before that read finishes is an idle watcher until the next restart. Ten seconds is
+#: cheap against a refresh measured in tens of seconds.
+NGIT_WATCH_RECHECK_S = 10.0
+
+
+def _watch_shape(plan: WatchPlan) -> tuple[Any, ...]:
+    """What a watcher would subscribe for; a plan with a different shape replaces it."""
+    return (tuple(sorted((target.address, target.channel, str(target.repo), target.board)
+                         for target in plan.targets)),
+            tuple(plan.relays), float(plan.debounce_s))
+
+
 class Gateway:
     #: Logged and reported whenever the plane is not attached for want of an opt-in.
     #: Kept as one string so the log line, `hng status` and a refused send all tell
@@ -600,6 +617,14 @@ class Gateway:
         #: conversation each mapped channel has) are known.
         self.ngit_watch_cfg = NgitWatchConfig.from_config(cfg)
         self.ngit_watch: NgitWatcher | None = None
+        #: Why `status` says no watcher is up. The watch loop sets it when the plan has no
+        #: targets yet (channels not joined) and clears it once a watcher has started; the
+        #: config's own reason (`ngit.watch: false`, no assignee) is the fallback.
+        self._watch_reason = ""
+        #: The read workers and tasks the current watcher attached. They are the gateway's,
+        #: not the watcher's, so replacing a watcher has to stop these explicitly.
+        self._watch_workers: list[Any] = []
+        self._watch_tasks: list[asyncio.Task[Any]] = []
         # Replay is for "crashed mid-delivery", not "history": minutes, and a floor. The
         # shaping bounds are read once here: a change needs a restart, because the batch
         # they govern is built from this object on every `subscribe`. `max_messages=0`
@@ -861,6 +886,13 @@ class Gateway:
         a worker thread: a slow or missing ngit must not delay the daemon's first message.
         Nothing here decides anything -- the watcher starts `hng ngit sync`, and that pass
         owns the store, the board and the cursor.
+
+        The plan names a conversation per target, and a channel is known only once the
+        concord plane has read the community it lives in. That read can outlast the startup
+        grace and later refreshes can bring more channels, so a plan built once from a
+        partial channel list would idle until the next restart or silently watch a subset.
+        The plan is therefore rebuilt whenever the joined stream set changes, and a watcher
+        whose plan shape changed is stopped (with its read workers) and replaced.
         """
         if not self.ngit_watch_cfg.enabled:
             if self.ngit_watch_cfg.explicit:
@@ -868,25 +900,60 @@ class Gateway:
             else:
                 log.info("ngit watch idle: %s", self.ngit_watch_cfg.reason)
             return
+        seen: object = object()
+        reported_skips: tuple[str, ...] | None = None
+        running: tuple[tuple[Any, ...], asyncio.Task[Any]] | None = None
+        while not self._stopping.is_set():
+            signature = tuple(sorted(
+                (str(getattr(stream, "chat_id", "")), str(getattr(stream, "channel_id", "")),
+                 str(getattr(stream, "community_id", "")))
+                for stream in self.concord.channels()))
+            if signature != seen:
+                seen = signature
+                plan = await self._plan_ngit_watch()
+                if plan is not None:
+                    if plan.skips != reported_skips:
+                        for skip in plan.skips:
+                            log.info("ngit watch: not watching %s", skip)
+                        reported_skips = plan.skips
+                    if plan.enabled:
+                        shape = _watch_shape(plan)
+                        if running is None or running[0] != shape:
+                            await self._stop_ngit_watch(running[1] if running else None)
+                            watcher = NgitWatcher(plan, runner=SubprocessPass(
+                                config_path=self.config_path, socket_path=self.socket_path))
+                            self.ngit_watch = watcher
+                            self._watch_reason = ""
+                            task = asyncio.create_task(self._serve_ngit_watch(watcher))
+                            self._tasks.append(task)
+                            running = (shape, task)
+                            log.info("ngit watch: %d target(s), debounce %.0fs, relays %s",
+                                     len(plan.targets), plan.debounce_s,
+                                     ", ".join(plan.relays))
+                    else:
+                        reason = plan.reason or "nothing to watch"
+                        if reason != self._watch_reason:
+                            log.info("ngit watch idle: %s", reason)
+                            self._watch_reason = reason
+                        if running is not None:
+                            await self._stop_ngit_watch(running[1])
+                            running = None
+                            self.ngit_watch = None
+            await asyncio.sleep(NGIT_WATCH_RECHECK_S)
+
+    async def _plan_ngit_watch(self) -> WatchPlan | None:
+        """One attempt at the watch plan, off the event loop; None when it cannot run."""
         try:
-            plan = await asyncio.wait_for(asyncio.to_thread(
+            return await asyncio.wait_for(asyncio.to_thread(
                 watch_plan, self.cfg, self.projects, self.concord.channels(),
                 read_relays=tuple(self.relays_read),
                 known_roots=self.store.ngit_roots), timeout=120)
         except Exception as exc:  # noqa: BLE001 - the scheduled pass is still the floor
             log.warning("ngit watch: no watch plan (%s); the scheduled pass keeps the bridge "
                         "moving", exc)
-            return
-        for skip in plan.skips:
-            log.info("ngit watch: not watching %s", skip)
-        if not plan.enabled:
-            log.info("ngit watch idle: %s", plan.reason or "nothing to watch")
-            return
-        watcher = NgitWatcher(plan, runner=SubprocessPass(
-            config_path=self.config_path, socket_path=self.socket_path))
-        self.ngit_watch = watcher
-        log.info("ngit watch: %d target(s), debounce %.0fs, relays %s",
-                 len(plan.targets), plan.debounce_s, ", ".join(plan.relays))
+            return None
+
+    async def _serve_ngit_watch(self, watcher: NgitWatcher) -> None:
         try:
             await watcher.run(self._attach_ngit_watch)
         except asyncio.CancelledError:
@@ -894,6 +961,30 @@ class Gateway:
         except Exception:  # noqa: BLE001 - the scheduled pass is still the floor
             log.exception("ngit watch: the watcher stopped; the scheduled pass keeps the "
                           "bridge moving")
+
+    async def _stop_ngit_watch(self, task: asyncio.Task[Any] | None) -> None:
+        """Stop a watcher and the read workers it attached, before a new plan replaces it.
+
+        The workers are built in `_attach_ngit_watch` and owned by the gateway, not the
+        watcher, so cancelling the watcher is not enough: they are stopped and their read
+        tasks cancelled here, or a replaced watcher leaves a second subscription behind.
+        """
+        watcher = self.ngit_watch
+        if watcher is not None:
+            watcher.stop()
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        for worker in self._watch_workers:
+            worker.stop()
+        tasks, self._watch_tasks = self._watch_tasks, []
+        self._watch_workers = []
+        for old in tasks:
+            old.cancel()
+        if tasks:
+            with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 2)
 
     def _attach_ngit_watch(self, addresses: tuple[str, ...],
                            handler: Any) -> list[PoolWorker]:
@@ -915,16 +1006,17 @@ class Gateway:
         for relay in relays:
             worker = self._new_worker(relay, kinds=WATCH_KINDS, a_tags=addresses,
                                       purpose="ngit", since_days=WATCH_SINCE_DAYS)
-            self.workers.append(worker)
-            self._tasks.append(asyncio.create_task(self._guarded(worker, handler)))
-            workers.append(worker)
             comments = self._new_worker(relay, kinds=COMMENT_KINDS,
                                         root_kinds=COMMENT_ROOT_KINDS,
                                         purpose="ngit-comments",
                                         since_days=WATCH_SINCE_DAYS)
-            self.workers.append(comments)
-            self._tasks.append(asyncio.create_task(self._guarded(comments, handler)))
-            workers.append(comments)
+            for made in (worker, comments):
+                self.workers.append(made)
+                self._watch_workers.append(made)
+                task = asyncio.create_task(self._guarded(made, handler))
+                self._tasks.append(task)
+                self._watch_tasks.append(task)
+                workers.append(made)
         return workers
 
     # -- invites: join on a trusted word, hold for a human ----------------
@@ -2381,7 +2473,7 @@ class Gateway:
         return {
             "enabled": False,
             "debounce_s": self.ngit_watch_cfg.debounce_s,
-            "reason": self.ngit_watch_cfg.reason or "not started",
+            "reason": self._watch_reason or self.ngit_watch_cfg.reason or "not started",
             "channels": [], "relays": [], "targets": [],
             "events": 0, "passes": 0, "alive": False,
         }
