@@ -1189,7 +1189,7 @@ class Sync:
             self._regate_ready_prs(report)
             self._release_labelled_holds(report)
             self._requeue_stranded(report)
-            self._release_folds_off_closed_roots(report)
+            self._release_folds_off_closed_roots(report, applied=applied, closed=closed)
         # The gate's vouches, in one read: a PR whose author is not trusted is authorised
         # by a trusted key's `review-required` label, and the poll asks about every such
         # PR in it. Nothing is read while reviews are off -- a vouch authorises a review
@@ -3210,7 +3210,9 @@ class Sync:
                 log.warning("ngit: requeued a notice for PR %s that had none", pr.id[:12])
                 report.notes.append(f"requeued a notice for PR {pr.id[:12]}")
 
-    def _release_folds_off_closed_roots(self, report: Report) -> None:
+    def _release_folds_off_closed_roots(self, report: Report, *,
+                                        applied: Mapping[str, Merge],
+                                        closed: Mapping[str, Closed]) -> None:
         """Undo a fold whose root was closed: the alias is the live proposal now.
 
         A fold is a claim about live work and lasts only while the root can carry it. The
@@ -3228,6 +3230,12 @@ class Sync:
         rewrites is the row that walk then sees: a link with a task, nothing to announce
         twice. A deployment with reviews off makes no card, so the release would only trade
         one silence for another: it does nothing.
+
+        The alias has to be live too. A close this pass carries for the alias itself, or an
+        applied answer (`applied`, which includes what the checkout found on the branch),
+        means the proposal is finished in its own right: releasing it would announce a card
+        for something the same pass is about to close, and leave a `ready` line in the
+        channel for a proposal its author had just withdrawn.
         """
         if not self.config.reviews:
             return
@@ -3237,12 +3245,16 @@ class Sync:
             root_id = folded_into(link)
             if not root_id:
                 continue
+            source = str(link["source_id"])
+            if source in closed or source in applied:
+                continue
+            note = _detail(link)
+            if note.get("merge"):
+                continue
             root = self.store.ngit_link(self.target.key, KIND_PR, root_id)
             if root is not None and str(root.get("state") or "") != "closed":
                 continue
-            note = _detail(link)
-            pr = pr_from_note(str(link["source_id"]), note,
-                              tip=str(note.get("commit") or ""))
+            pr = pr_from_note(source, note, tip=str(note.get("commit") or ""))
             if not pr.subject or not pr.author:
                 continue
             trusted = self._pr_author_trusted(pr.author)
@@ -3250,11 +3262,6 @@ class Sync:
             detail = {key: value for key, value in note.items()
                       if key not in ("folded_into", "folded_at")}
             detail.update(pr_detail(pr, task_error=problem))
-            self.store.ngit_link_save(
-                self.target.key, KIND_PR, pr.id,
-                state=("pending" if str(self.target.conversation or "").strip()
-                       else "signalled"),
-                task_id=task_id or None, board=self.target.board, detail=detail)
             if trusted:
                 text = ready_message(pr, review_task=task_id, problem=problem)
                 notice = "ready"
@@ -3262,7 +3269,16 @@ class Sync:
                 report.prs["held"] += 1
                 text = pr_question_message(pr, task_id, self.target, self.config.assignee)
                 notice = "question"
-            self._enqueue(KIND_PR, pr.id, notice, text)
+            # The queue decides the row's state, not the target's shape: `pending` promises a
+            # delivery, and a deployment can have nowhere to post, or a line for this PR that
+            # went out long ago under a version that treated the alias as a root. A row left
+            # `pending` with nothing queued is stranded in the other direction -- the walk
+            # that heals a lost queue entry retries it for ever, and every pass reports it.
+            queued = self._enqueue(KIND_PR, pr.id, notice, text)
+            self.store.ngit_link_save(
+                self.target.key, KIND_PR, pr.id,
+                state="pending" if queued else "signalled",
+                task_id=task_id or None, board=self.target.board, detail=detail)
             log.warning("ngit: PR %s was folded onto %s, which is closed; read as its"
                         " own proposal and queued for review", pr.id[:8], root_id[:8])
             report.notes.append(

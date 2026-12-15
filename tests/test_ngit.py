@@ -3648,6 +3648,52 @@ def test_a_fold_off_a_closed_root_stays_a_record_when_reviews_are_off(harness):
     assert str(link["state"]).startswith(ngit_fold.SKIPPED_PREFIX)
 
 
+def test_a_fold_off_a_closed_root_is_not_released_when_the_alias_is_closed_too(harness):
+    """The root was closed last pass; the alias's own close arrives with the release pass."""
+    root = make_pr("ra", commit="a" * 40, branch="pr/widget", created_at=1000)
+    again = make_pr("rb", commit="b" * 40, branch="pr/widget", created_at=2000,
+                    subject="Add a widget, from a clean branch")
+    harness.prs_data = ([root, again], [])
+    harness.sync()                      # the fold is made while the root is still live
+
+    harness.prs_data = ngit_fold.PrFeed(closed=[
+        ngit_fold.Closed(pr_id=root.id, created_at=3000, event_id="8" * 64)])
+    harness.sync()                      # the root is now closed; the alias is still folded
+
+    harness.prs_data = ngit_fold.PrFeed(closed=[
+        ngit_fold.Closed(pr_id=again.id, created_at=3100, event_id="9" * 64)])
+    report = harness.sync()             # the pass that would release it, with its close in it
+
+    assert report.prs["tasks"] == 0
+    assert not [text for _, text in harness.messages if "clean branch" in text]
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, again.id)
+    assert str(link["state"]) == "closed"
+
+
+def test_a_released_fold_whose_ready_line_went_out_before_is_signalled(harness):
+    """A line the channel already had cannot be pending: the row must not promise a send."""
+    root = make_pr("sa", commit="a" * 40, branch="pr/widget", created_at=1000)
+    again = make_pr("sb", commit="b" * 40, branch="pr/widget", created_at=2000)
+    harness.prs_data = ([root, again], [])
+    harness.sync()
+
+    # The alias was announced as its own proposal once, under a version that had no fold.
+    harness.store.ngit_notice_put(ADDRESS, ngit_fold.KIND_PR, again.id, "ready",
+                                  conversation=harness.target.conversation, text="old line")
+    harness.store.ngit_notice_sent(ADDRESS, ngit_fold.KIND_PR, again.id, "ready", state="")
+
+    harness.prs_data = ngit_fold.PrFeed(
+        closed=[ngit_fold.Closed(pr_id=root.id, created_at=3000, event_id="a" * 64)])
+    harness.sync()
+    harness.prs_data = ngit_fold.PrFeed()
+    report = harness.sync()
+
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, again.id)
+    assert link["state"] == "signalled"
+    assert link["task_id"]
+    assert report.prs["tasks"] == 1
+
+
 def test_a_revision_does_not_edit_a_card_that_is_still_running(harness):
     """A worker reading the old tip is told the tip moved; its claim is not taken away."""
     pr = make_pr("f9", commit="a" * 40)

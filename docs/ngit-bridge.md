@@ -616,7 +616,11 @@ the root's row, so merging the alias checks the card the work is actually sittin
 
 A fold lasts only while its root is open: when the root's row is `closed`, the pass releases
 the alias — the row becomes a root's row (card, notice, task id) on the next pass, because a
-skipped row that outlived a close is a proposal nothing would ever read.
+skipped row that outlived a close is a proposal nothing would ever read. The alias has to be
+live too: a close, or an applied answer, that the same pass carries for the alias itself
+leaves the fold alone, and a release whose `ready` line already went out is written
+`signalled` rather than `pending` — a row that promises a delivery the queue does not hold is
+stranded in the other direction.
 
 ## The verdict on the PR
 
