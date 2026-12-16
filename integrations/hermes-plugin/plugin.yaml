@@ -2,7 +2,7 @@ manifest_version: 1
 name: nostr
 label: Nostr
 kind: platform
-version: 0.1.0
+version: 0.2.0
 description: Nostr DM platform adapter backed by the local Hermes Nostr Gateway socket
 author: Hermes Nostr Gateway contributors
 api_version: 1
