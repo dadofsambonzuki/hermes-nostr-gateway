@@ -526,6 +526,7 @@ One socket, one normalised event, N planes behind it:
 | `nip04` | kind 4 | kind 4 | legacy, allowlist-gated, never dual-sent by default |
 | `concord` | 1059 with inner 3313 (invites) + Concord control/chat kinds | invites, chat, rekey | serverless E2EE communities; own control plane |
 | `marmot` | via the wn-agent socket | via the wn-agent socket | **proxy**, not an implementation — MLS stays theirs; **one owner**, opt-in until the flip (see below) |
+| `iris` | via the `iris` CLI (`listen`) | via the `iris` CLI (`send`) | **proxy**, not an implementation — NDR, device keys and ratchet state stay the Iris profile's; opt-in, separate Iris identity, kind 14, `iris:<chat id>` |
 
 Normalised event on the wire:
 
@@ -567,6 +568,14 @@ the Hermes plugin is the carrier only until a clean week has been carried here. 
 at once is a startup error rather than a log line — the guard reads
 `platforms.marmot.enabled` out of Hermes' own config and refuses to build, because a
 duplicate delivery is not something an operator can notice from a status line.
+
+`iris` is the other opt-in proxy (`iris.enabled: true` with `iris.data_dir`): the `iris` CLI
+owns the Nostr Double Ratchet profile — identity, device keys, ratchet state, invites and
+groups — and the plane drives its `--json listen` / `send` / `service run` surface instead of
+implementing NDR twice. The profile is a separate Iris identity, never the gateway's key or a
+person's own profile; direct chats are kind 14 with `dm: true` and `iris:<chat id>`, group
+chats are `iris:group:<group id>` and need a rule naming `plane: iris`. See `docs/decisions.md`,
+"Iris Chat is a proxied plane, not a second NDR implementation".
 
 ---
 

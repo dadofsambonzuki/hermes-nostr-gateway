@@ -439,6 +439,10 @@ def cmd_send(args) -> int:
     cfg = load_config(args.config)
     if is_concord_conversation(args.to):
         return send_to_channel(args, cfg, str(args.to).strip())
+    if str(args.to or "").strip().lower().startswith("iris:"):
+        # The Iris profile/service belongs to the daemon; a one-shot CLI cannot hold
+        # it, so route the send over the socket like a Concord channel reply.
+        return send_to_channel(args, cfg, str(args.to).strip())
     crypto, store, policy, plane = build(cfg)
     secret = secret_from(cfg)
     peer = to_hex(args.to)
@@ -702,7 +706,8 @@ def cmd_health(args) -> int:
         now = time.time()
         frame = health_report(
             planes=default_planes(
-                marmot=(cfg.get("marmot") or {}).get("enabled") is True),
+                marmot=(cfg.get("marmot") or {}).get("enabled") is True,
+                iris=(cfg.get("iris") or {}).get("enabled") is True),
             plane_rows=store.plane_report(),
             verdicts=relay_verdicts(None, relays=relays, now=now,
                                     quiet_minutes=args.quiet_minutes),
@@ -1135,6 +1140,8 @@ def _plane_for(cfg: dict[str, Any], conversation: str, explicit: str) -> tuple[s
         return chosen, "asked for with --plane"
     if conversation.strip().lower().startswith("concord:"):
         return "concord", "the conversation's shape"
+    if conversation.strip().lower().startswith("iris:"):
+        return "iris", "the conversation's shape"
     path = Path(os.path.expanduser(str(cfg.get("store") or "gateway.db")))
     if not path.exists():
         return "", "unknown (no store to read)"
@@ -3064,7 +3071,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_drops = sub.add_parser("drops", help="messages policy refused, with reason and time")
     p_drops.add_argument("--plane", default=None,
-                         help="nip17, nip01, nip04, marmot or concord")
+                         help="nip17, nip01, nip04, iris, marmot or concord")
     p_drops.add_argument("--reason", default=None,
                          help="not_allowlisted, rate_limited or digest_quota")
     p_drops.add_argument("--since", type=int, default=None, help="epoch seconds")
@@ -3165,8 +3172,9 @@ def main(argv: list[str] | None = None) -> int:
     p_route = sub.add_parser(
         "route", help="which profile (and, when configured, model) a turn uses")
     p_route.add_argument("conversation", nargs="?", default="",
-                         help="a conversation: concord:<community>:<channel>, a peer hex/npub "
-                              "or a marmot group id; omit for the whole table")
+                         help="a conversation: concord:<community>:<channel>, "
+                              "iris:<chat id>, a peer hex/npub or a marmot group id; "
+                              "omit for the whole table")
     p_route.add_argument("--plane", default="", choices=("", *PLANES),
                          help="ask for a plane directly, when the store cannot say")
     p_route.add_argument("--check", action="store_true",
@@ -3442,7 +3450,7 @@ def main(argv: list[str] | None = None) -> int:
                           help="judge the sender as a bot peer (kind-0 bot: true)")
     p_policy.add_argument("--plane", default="",
                           help="the plane the event would arrive on: nip17, nip01, nip04, "
-                               "concord or marmot (rules scoped to a plane need it)")
+                               "concord, marmot or iris (rules scoped to a plane need it)")
     p_policy.set_defaults(func=cmd_policy_test)
 
     args = parser.parse_args(argv)

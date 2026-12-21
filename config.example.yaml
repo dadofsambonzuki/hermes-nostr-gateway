@@ -146,6 +146,25 @@ marmot:
   # label: hermes-agent             # only needed when that home holds more than one account
   # group: fcc995ef9affe55608ff3fe9f917de51   # narrow the inbound subscription to one group
 
+# Iris Chat: proxied to the `iris` CLI, never reimplemented — NDR, device keys, ratchet
+# state and groups stay Iris's (the same shape as Marmot and wn-agent). The profile is a
+# SEPARATE Iris identity, not this gateway's Nostr key and never a person's own Iris
+# profile: create it once with
+#   IRIS_DATA_DIR=<data_dir> iris --json --no-background-sync account create --name "<name>"
+# then exchange a full invite with `iris invite create --full` and have the trusted
+# correspondent send the first message. Inbound direct chats arrive as kind 14 with
+# dm: true (so a DM rule that names the group already admits them); group chats are
+# `iris:group:<id>` and need a rule naming `plane: iris`. Conversations are
+# `iris:<chat id>`; `hng send --to iris:<chat id> --text ...` replies through the daemon.
+iris:
+  enabled: false
+  data_dir: ~/.local/share/iris-agent   # the agent's own IRIS_DATA_DIR; required
+  # binary: iris                        # path or name on PATH
+  # manage_service: true                # start `iris --json service run` when none is
+  #                                     # running for this profile; false = attach only
+  #                                     # to a service someone else supervises
+  # request_timeout: 45                 # seconds for a one-shot CLI command
+
 # Public feeds. Without rules, kind-1 events other than mentions are ignored.
 feeds:
   - name: example-watch
@@ -258,6 +277,12 @@ policies:
     match: {group: operator, kinds: [9], plane: marmot}
     reach: immediate
     authority: instructions
+  # Iris Chat group messages are kind 14 like a DM, but they are not addressed to the
+  # agent the way a direct chat is; name the plane so a DM rule cannot admit a group.
+  # - name: operator-iris-groups
+  #   match: {group: operator, kinds: [14], plane: iris}
+  #   reach: immediate
+  #   authority: instructions
   # A reaction is a decision: somebody trusted answering the question that was just asked,
   # whichever plane it arrives on (a DM, a note reply, a group). Named below `strangers`, so
   # a stranger's reaction is still refused before this rule can see it.
@@ -482,6 +507,7 @@ defaults:
 #   concord: concord:<community>:<channel>   # e.g. the #ops channel
 #   nip17: npub1...                          # a DM peer that answers confirmations
 #   marmot: <group id>                       # a White Noise group
+#   iris: iris:<chat id>                     # an Iris Chat conversation
 #   trusted_npubs:                           # trusted in every plane
 #     - npub1...                             # a public mention from one is answered in
 #                                            # public; anyone else's publishes nothing

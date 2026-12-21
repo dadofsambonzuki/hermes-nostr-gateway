@@ -2109,3 +2109,45 @@ own claim, and a claim written by the worker and a verdict written by the review
 two keys racing over one column. The bridge's pass already reads the board and owns the
 reconcile, so the claim is derived there: the board's claim lease is the lock, the label is
 its shadow, and the shadow is repainted whenever the two disagree.
+
+## Iris Chat is a proxied plane, not a second NDR implementation
+
+Iris Chat (https://irischat.org/) is another Nostr chat protocol, not a NIP-17 client: its
+outer wire kind is 1060, its 1:1 sessions are twofold — NIP-44 plus a Double Ratchet — and a
+profile carries device keys, AppKeys, invites, group roster facts and per-sender key chains.
+A reimplementation here would be a second writer for one profile's ratchet state and a
+second implementation of a protocol whose reference code is the `iris` CLI itself. So the
+plane is a **proxy**, the same decision the Marmot plane made about MLS and wn-agent: the
+`iris` CLI owns the profile and everything cryptographic, and this module owns only the
+transport between the two processes. `iris --json listen` becomes ordinary `Inbound` rows on
+plane `iris`; `iris --json send` is the outbound path; `iris --json service run` keeps the
+profile online as its single owner (attached to a service already running, started by the
+gateway when none is, or left external with `iris.manage_service: false`).
+
+**The profile is a separate Iris identity.** It is not `identity.secret_file` and never a
+person's own Iris profile: a group message's sender is an Iris owner pubkey, and a person
+using Iris has a different key from their NIP-17 one, so the trusted npubs belong in the
+policy's `groups:` as the Iris identities they actually are. The plane is opt-in
+(`iris.enabled: true` plus an explicit `iris.data_dir`) for the same reason Marmot is: an
+identity and a profile are not a default. A missing binary, missing profile or a `whoami`
+failure disables only this plane and is reported in `status.iris` / `health` notes; the
+other planes keep running.
+
+**Conversations are namespaced `iris:<chat id>`.** An Iris direct chat id is the peer's
+64-hex pubkey, exactly the shape of a NIP-17 DM peer, so a bare hex conversation could not
+be routed back to the right plane on `send`. The prefix is what names the plane for the
+adapter, `hng send --to iris:<chat id>` and `routing`/`profiles` rules. Group chats are
+`iris:group:<group id>`. Inbound messages carry kind 14 (`CHAT_MESSAGE_KIND`), with
+`dm: true` for a direct chat — so an existing DM rule that names the sender's group admits
+them — and `dm: false`/`mention: false` for a group, which needs a rule naming
+`plane: iris` so a DM rule cannot accidentally admit a room. A group message's author is
+resolved from the chat's member list by display name after `iris --json read` (the `listen`
+row is deliberately thin); a message whose author matches no unique member is logged and
+skipped rather than guessed into someone's authority.
+
+**What deliberately stays out.** No `iris seen` receipts (the gateway's contract is that
+receipts leak presence and stay out of scope), no attachment transfer (Iris attachments are
+Hashtree links, the gateway's media plane is NIP-92/Blossom), no `iris link` or invite
+management (the operator exchanges an invite once, and the chat appears as an ordinary
+conversation). The worker stops the service process it started and leaves an external
+service running; the gateway never edits an Iris profile.

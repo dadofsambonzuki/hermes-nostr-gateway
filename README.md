@@ -1,9 +1,9 @@
 # Hermes Nostr Gateway
 
 A Nostr transport hub for Hermes agents: every Nostr surface — DMs, public mentions, Concord
-communities, Marmot groups — arrives on one local socket as one event stream, and one policy
-decides what is worth waking an agent for. It also carries work the other way: a channel's
-repository is reconciled into kanban tasks and channel notices on a schedule.
+communities, Marmot groups, Iris Chat conversations — arrives on one local socket as one event
+stream, and one policy decides what is worth waking an agent for. It also carries work the other
+way: a channel's repository is reconciled into kanban tasks and channel notices on a schedule.
 
 ## Two engines
 
@@ -38,9 +38,9 @@ as a pump" in [`docs/decisions.md`](docs/decisions.md#the-gateway-is-a-bridge-as
 ## Planes
 
 Hermes has no Nostr platform of its own. This gives it one without pretending Nostr is a single
-protocol: a NIP-17 DM, a legacy NIP-04 DM, a Concord channel message and a Marmot group post all
-become the same `message` frame, carrying the same sender, conversation, reach and authority
-fields.
+protocol: a NIP-17 DM, a legacy NIP-04 DM, a Concord channel message, a Marmot group post and an
+Iris Chat conversation all become the same `message` frame, carrying the same sender,
+conversation, reach and authority fields.
 
 | plane | carries |
 |---|---|
@@ -49,6 +49,7 @@ fields.
 | `nip01` | kind-1 mentions and NIP-22 (1111) comments on our threads, answered in public; the authors and keywords in `feeds` |
 | `concord` | serverless end-to-end encrypted communities: invites, channels, reactions |
 | `marmot` | MLS groups, proxied to `wn-agent`'s control socket |
+| `iris` | Iris Chat private chats (Nostr Double Ratchet), proxied to the `iris` CLI |
 
 A digest batch arrives as an ordinary `message` frame on plane `digest`.
 
@@ -381,8 +382,16 @@ the board and appears on the PR, so a reader of either one sees the same thing.
 - **Policy** — `groups`, `policies` (match on group, kind, DM or mention; decide `reach` and
   `authority`) and `defaults`, plus the bounded exceptions `rate_limit` and `bots`.
 - **`control`** — where a confirmation is asked (`control.concord`, `control.nip17`,
-  `control.marmot`) and whose word needs none (`trusted_npubs`, global plus per plane, a union of
-  the two). A plane with no destination is reported as unconfigured, never guessed.
+  `control.marmot`, `control.iris`) and whose word needs none (`trusted_npubs`, global plus per
+  plane, a union of the two). A plane with no destination is reported as unconfigured, never
+  guessed.
+- **`iris`** — the Iris Chat plane, opt-in: `enabled`, `data_dir` (the agent's own Iris profile —
+  a separate Iris identity, never the gateway's key), `binary`, `manage_service` (start
+  `iris --json service run` when none is running) and `request_timeout`. Conversations are
+  `iris:<chat id>` for a direct chat and `iris:group:<group id>` for a group; inbound direct
+  messages are kind 14 with `dm: true`, so a DM rule that names the sender's group admits them,
+  while groups need a rule naming `plane: iris`. NDR, device keys and ratchet state stay the
+  `iris` CLI's; the plane is a transport, like `marmot`.
 - **`profiles`** — which Hermes profile a conversation's turn runs as.
 - **`routing`** — which provider, model and *named* environment variable it uses. `routing`
   resolves `channel > project > plane > default` and `profiles` resolves `channel > plane >
@@ -503,6 +512,13 @@ readers on that socket deliver every group message twice, so `hng serve` refuses
 `marmot.enabled` is true and Hermes' own Marmot platform is also enabled —
 `marmot.hermes_platform: auto` reads that from Hermes' config rather than copying the flag.
 [`docs/marmot-ownership.md`](docs/marmot-ownership.md) has the flip and its rollback.
+
+**Iris Chat is the `iris` CLI's.** NDR, device keys, ratchet state and groups are the Iris
+profile's, so the `iris` plane drives the `iris` CLI rather than reimplementing any of it: it
+runs `iris --json listen` for inbound rows, `iris --json send` for replies, and (unless
+`iris.manage_service: false`) keeps `iris --json service run` online as the single owner of the
+profile. Point `iris.data_dir` at the agent's own Iris profile — a separate Iris identity, never
+`identity.secret_file` and never a person's own profile.
 
 **A Concord invite joins only on a trusted word or a human's.** An invite from a
 `control.trusted_npubs` key is accepted and the Guestbook join published; anyone else's is held,

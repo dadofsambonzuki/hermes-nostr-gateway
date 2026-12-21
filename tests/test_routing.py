@@ -421,6 +421,8 @@ def test_a_reported_project_rule_is_kept():
 def test_the_plane_is_read_from_the_conversation_shape():
     assert conversation_plane(chat(OPS)) == "concord"
     assert conversation_plane("marmot:group") == "marmot"
+    assert conversation_plane("iris:" + "cd" * 32) == "iris"
+    assert conversation_plane("iris:group:g1") == "iris"
     assert conversation_plane("ab" * 32) == "nip17"
     assert conversation_plane("npub1" + "q" * 58) == "nip17"
     assert conversation_plane("something else") == ""
