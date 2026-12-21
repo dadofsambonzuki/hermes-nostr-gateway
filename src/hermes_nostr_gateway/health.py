@@ -388,14 +388,19 @@ def render(verdicts: Iterable[Verdict], *, indent: str = "  ") -> list[str]:
 #: stuck, not in flight: a healthy adapter acks in milliseconds.
 DEFAULT_PENDING_STALE_MINUTES = 10
 
-#: The planes a gateway attaches without being asked. `marmot` is opt-in, so it joins
-#: the list only when that plane is actually attached.
+#: The planes a gateway attaches without being asked. `marmot` and `iris` are opt-in,
+#: so each joins the list only when that plane is actually attached.
 BASE_PLANES = ("nip17", "nip04", "nip01", "concord")
 
 
-def default_planes(*, marmot: bool = False) -> list[str]:
-    """The planes to report on, in a stable order."""
-    return list(BASE_PLANES) + (["marmot"] if marmot else [])
+def default_planes(*, marmot: bool = False, iris: bool = False) -> list[str]:
+    """The planes to report on, in a stable order.
+
+    `marmot` and `iris` are opt-in proxies, so each joins the list only when that
+    plane is actually attached.
+    """
+    return (list(BASE_PLANES) + (["marmot"] if marmot else [])
+            + (["iris"] if iris else []))
 
 
 @dataclass(frozen=True)

@@ -68,6 +68,16 @@ from .planes.concord.channels import is_conversation as is_concord_conversation
 from .planes.concord.channels import stream_key as concord_stream_key
 from .planes.concord.plane import ConcordPlane, InviteVerdict, channel_notice, npub_of
 from .planes.concord.threads import ThreadSettings
+from .planes.iris import (
+    IrisControl,
+    IrisError,
+    IrisPlane,
+    IrisWorker,
+    is_iris_conversation,
+)
+from .planes.iris import (
+    resolve_binary as resolve_iris_binary,
+)
 from .planes.marmot import (
     MarmotControl,
     MarmotError,
@@ -462,6 +472,10 @@ class Gateway:
         "so both attached deliver every group message to the agent twice; see "
         "docs/marmot-ownership.md for the ownership decision"
     )
+    IRIS_OPT_IN_REASON = (
+        "opt-in only: set iris.enabled: true and iris.data_dir to the agent's own Iris "
+        "profile to attach the Iris Chat plane (the `iris` CLI must be installed)"
+    )
 
     def __init__(self, cfg: dict[str, Any], *, socket_path: str | Path | None = None,
                  peer_resolver: InboxResolver | None = None,
@@ -564,6 +578,14 @@ class Gateway:
         #: missing socket. `marmot_error` is for failures; this is for "not asked".
         self.marmot_idle: str | None = None
         self._setup_marmot(cfg.get("marmot") or {})
+        # The Iris Chat plane proxies the `iris` CLI for the same reason: NDR, device
+        # keys and ratchet state are the Iris profile's, not this process's.
+        self.iris: IrisPlane | None = None
+        self.iris_worker: IrisWorker | None = None
+        self.iris_error: str | None = None
+        self.iris_idle: str | None = None
+        self.iris_requested = (cfg.get("iris") or {}).get("enabled") is True
+        self._setup_iris(cfg.get("iris") or {})
         self.follows: tuple[str, ...] = self._load_follows()
         self.relays_read, self.relay_kinds = relay_read_plan(cfg)
         # What config asked for, kept separately: `relays_read` grows with peer inboxes.
@@ -662,7 +684,8 @@ class Gateway:
         plane the cron will never mention, which is how a whole transport goes quiet
         without anyone noticing.
         """
-        return default_planes(marmot=self.marmot is not None)
+        return default_planes(marmot=self.marmot is not None,
+                              iris=self.iris is not None)
 
     def _guard_marmot_ownership(self, cfg: dict[str, Any]) -> dict[str, Any]:
         """Refuse to start with two readers on one socket (plan P0).
@@ -747,6 +770,75 @@ class Gateway:
         self.marmot_worker = MarmotWorker(plane, resolver=self.marmot_resolver,
                                           group_id_hex=cfg.get("group"))
         log.info("marmot plane via %s (account %s…)", socket, account[:12])
+
+    def _setup_iris(self, cfg: dict[str, Any]) -> None:
+        """Attach the Iris Chat proxy only when asked for and a profile is usable.
+
+        Plane-scoped on purpose: a missing binary, a missing profile or a CLI that
+        cannot answer `whoami` disables only Iris and records why in `iris_error`;
+        NIP-17, Concord, Marmot and ngit keep running. The profile is the agent's own
+        Iris identity — never this process's key, and never a person's app profile.
+        """
+        if cfg.get("enabled") is not True:
+            self.iris_idle = self.IRIS_OPT_IN_REASON
+            log.info("iris plane idle: %s", self.iris_idle)
+            return
+        binary = resolve_iris_binary(cfg.get("binary"))
+        if not binary:
+            self.iris_error = (
+                f"iris binary not found: {cfg.get('binary') or 'iris'!r}; install the Iris "
+                "CLI or set iris.binary to its path"
+            )
+            log.error("iris plane disabled: %s", self.iris_error)
+            return
+        raw_dir = str(cfg.get("data_dir") or "").strip()
+        if not raw_dir:
+            self.iris_error = (
+                "iris.data_dir is required: point it at the agent's own Iris profile "
+                "(create one with `IRIS_DATA_DIR=<dir> iris --json --no-background-sync "
+                "account create --name <name>`); never a person's own Iris profile"
+            )
+            log.error("iris plane disabled: %s", self.iris_error)
+            return
+        data_dir = Path(os.path.expanduser(raw_dir))
+        if not data_dir.is_dir():
+            self.iris_error = (
+                f"no Iris profile directory at {data_dir}: create one with "
+                f"`IRIS_DATA_DIR={data_dir} iris --json --no-background-sync account "
+                "create --name <name>` and exchange an invite with `iris invite create --full`"
+            )
+            log.error("iris plane disabled: %s", self.iris_error)
+            return
+        try:
+            control = IrisControl(
+                binary=binary, data_dir=data_dir,
+                request_timeout=float(cfg.get("request_timeout", 45.0)),
+            )
+            account = control.whoami_sync()
+            account_id = str(account.get("user_id") or "").strip().lower()
+            npub = str(account.get("npub") or "").strip()
+            plane = IrisPlane(self.store, self.policy, control=control,
+                              account_id=account_id, account_npub=npub)
+        except IrisError as exc:
+            if exc.code == "no_account":
+                self.iris_error = (
+                    f"no Iris identity in {data_dir}: create one with "
+                    f"`IRIS_DATA_DIR={data_dir} iris --json --no-background-sync account "
+                    "create --name <name>` and exchange an invite"
+                )
+            else:
+                self.iris_error = f"iris profile at {data_dir} is not usable: {exc}"
+            log.error("iris plane disabled: %s", self.iris_error)
+            return
+        except Exception as exc:  # noqa: BLE001 - a broken CLI must not take the daemon down
+            self.iris_error = f"iris plane setup failed: {type(exc).__name__}: {exc}"[:300]
+            log.error("iris plane disabled: %s", self.iris_error)
+            return
+        self.iris = plane
+        self.iris_worker = IrisWorker(
+            plane, manage_service=cfg.get("manage_service", True) is not False,
+        )
+        log.info("iris plane via %s (%s, account %s…)", binary, data_dir, account_id[:12])
 
     # -- lifecycle ------------------------------------------------------
     async def refresh_concord(self) -> int:
@@ -1324,6 +1416,8 @@ class Gateway:
             self._tasks.append(asyncio.create_task(self._peer_relay_loop()))
         if self.marmot_worker is not None:
             self._tasks.append(asyncio.create_task(self._guard_marmot(self.marmot_worker)))
+        if self.iris_worker is not None:
+            self._tasks.append(asyncio.create_task(self._guard_iris(self.iris_worker)))
         # The identity as a person recognises it. The log filter keeps eight characters
         # of the npub at INFO — the relay count still identifies the line — and
         # `hng serve -v` prints it whole for the operator who needs to name the key.
@@ -1537,10 +1631,21 @@ class Gateway:
         except Exception:  # noqa: BLE001 - the proxy must not take the daemon down
             log.exception("marmot worker died")
 
+    async def _guard_iris(self, worker: IrisWorker) -> None:
+        """The Iris worker is a CLI subprocess stream, not a relay: no relay counters."""
+        try:
+            await worker.run(self._on_iris)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - the proxy must not take the daemon down
+            log.exception("iris worker died")
+
     async def stop(self) -> None:
         self._stopping.set()
         for worker in self.workers:
             worker.stop()
+        if self.iris_worker is not None:
+            self.iris_worker.stop()
         for task in self._tasks:
             task.cancel()
         self.bots.cancel()
@@ -1630,9 +1735,14 @@ class Gateway:
         """Our own text to one peer since `since` — evidence for the echo rule.
 
         The store, not a process buffer: a bounce survives a restart, and `hng send`
-        writes the same rows as the daemon, so one rule covers both senders.
+        writes the same rows as the daemon, so one rule covers both senders. An Iris
+        direct chat is stored under `iris:<peer hex>`, not the bare peer, so both
+        namespaces are consulted: a bot echoing our Iris text is still our text.
         """
-        return [row["content"] or "" for row in self.store.recent_outbound(peer, since)]
+        rows = list(self.store.recent_outbound(peer, since))
+        if peer and not str(peer).lower().startswith("iris:"):
+            rows.extend(self.store.recent_outbound(f"iris:{peer}", since))
+        return [row["content"] or "" for row in rows]
 
     def _on_event(self, relay: str, event: dict) -> None:
         kind = event.get("kind")
@@ -1802,6 +1912,19 @@ class Gateway:
             return
         self._deliver_inbound(msg)
 
+    async def _on_iris(self, event: dict) -> None:
+        """One message row from ``iris --json listen``. Group author lookup is async."""
+        if self.iris is None:
+            return
+        try:
+            msg = await self.iris.handle(event)
+        except Exception:  # noqa: BLE001 - one bad message must not kill the stream
+            log.exception("iris event rejected")
+            return
+        if msg is None:
+            return
+        self._deliver_inbound(msg)
+
 
     def _handle_nip04(self, relay: str, event: dict) -> Any:
         """Legacy kind-4 DM: decrypt with the binding, then the same policy path."""
@@ -1886,6 +2009,13 @@ class Gateway:
             group = self.marmot_resolver.parse(target)
             if group is not None:
                 return await self._send_marmot(group, text, reply_to, cid)
+        if is_iris_conversation(target):
+            if self.iris is None:
+                detail = self.iris_error or self.iris_idle
+                suffix = f": {detail}" if detail else ""
+                return {"type": "delivery", "id": cid, "ok": False,
+                        "error": f"iris plane is not enabled{suffix}"}
+            return await self._send_iris(target, text, reply_to, cid)
         if public_reply.is_public_conversation(target):
             # A public mention is answered in public: the conversation names the thread, and
             # the row named by `reply_to` is the note or comment that asked.
@@ -2201,6 +2331,24 @@ class Gateway:
                 "conversation": group, "message_id": result["message_id"],
                 "message_ids": result["message_ids"], "relays": {}}
 
+    async def _send_iris(self, target: str, text: str, reply_to: str | None,
+                         cid: str | None) -> dict[str, Any]:
+        """Send through the Iris CLI; the target still carries its ``iris:`` prefix."""
+        assert self.iris is not None
+        try:
+            result = await self.iris.send(
+                target, text, reply_to=reply_to, idempotency_key=cid or None
+            )
+        except IrisError as exc:
+            return {"type": "delivery", "id": cid, "ok": False,
+                    "error": f"{exc.code}: {exc}"[:300], "conversation": target}
+        except Exception as exc:  # noqa: BLE001 - report, do not kill the socket
+            return {"type": "delivery", "id": cid, "ok": False, "error": str(exc)[:300]}
+        return {"type": "delivery", "id": cid, "ok": True, "plane": "iris",
+                "conversation": result["conversation"],
+                "message_id": result["message_id"], "message_ids": [result["message_id"]],
+                "delivery_state": result.get("delivery") or "", "relays": {}}
+
     def _build_wraps(self, text: str, peer: str, reply_to: str | None) -> tuple[dict, dict]:
         rumor = self.crypto.build_rumor(text, peer, reply_to=reply_to)
         return rumor, {"peer": self.crypto.wrap(rumor, peer), "self": self.crypto.wrap(rumor, self.me)}
@@ -2457,6 +2605,16 @@ class Gateway:
                       "reason": self.marmot_idle,
                       "hermes_platform": dict(self.hermes_marmot)}
             ),
+            # The Iris Chat proxy: the CLI's own counters, plus the conversations this
+            # gateway has stored rows for (the CLI has no cheap chat-list call worth a
+            # status round trip on every read).
+            "iris": (
+                {"worker": self.iris_worker.stats(),
+                 "conversations": self.store.conversations("iris", limit=50)}
+                if self.iris and self.iris_worker
+                else {"enabled": False, "error": self.iris_error,
+                      "reason": self.iris_idle}
+            ),
             "workers": [self._worker_state(w) for w in self.workers],
             "uptime_s": self.uptime_s(),
         }
@@ -2502,6 +2660,14 @@ class Gateway:
             why = self.marmot_error or self.marmot_idle
             if why:
                 notes.append(f"marmot plane not attached: {why}")
+        if self.iris is None and (self.iris_requested or self.iris_error):
+            why = self.iris_error or self.iris_idle
+            if why:
+                notes.append(f"iris plane not attached: {why}")
+        elif self.iris_worker is not None and not self.iris_worker.connected:
+            detail = self.iris_worker.last_error or self.iris_worker.service_last_error
+            if detail:
+                notes.append(f"iris plane not connected: {detail}")
         # The watcher is an accelerator, so its absence is a note, not a degraded plane --
         # but an operator who asked for it should not have to read a journal to find out.
         if self.ngit_watch is not None and not self.ngit_watch.status().get("alive"):
@@ -2619,6 +2785,14 @@ class Gateway:
                                                   mention=True, dm=False, plane="concord")
             return {"type": "authorized", "authorized": authority == "instructions",
                     "authority": authority, "why": f"addressed in {stream.label}"}
+        if is_iris_conversation(target):
+            chat = target[len("iris:"):]
+            is_group = chat.startswith("group:")
+            authority = self.policy.authority_for(
+                sender=sender, kind=kind or 14, dm=not is_group, plane="iris")
+            return {"type": "authorized", "authority": authority,
+                    "authorized": authority == "instructions",
+                    "why": "iris group message" if is_group else "iris dm"}
         authority = self.policy.authority_for(sender=sender, kind=kind or 14, dm=True)
         return {"type": "authorized", "authority": authority,
                 "authorized": authority == "instructions", "why": "dm"}

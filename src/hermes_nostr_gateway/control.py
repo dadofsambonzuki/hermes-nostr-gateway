@@ -8,6 +8,7 @@ control:
   concord: concord:<community>:<channel>   # a Concord channel: where #ops lives
   nip17: npub1...                          # a DM peer that answers confirmations
   marmot: <group id>                       # a White Noise group
+  iris: iris:<chat id>                     # an Iris Chat conversation
   trusted_npubs:                           # trusted everywhere, whatever the plane
     - npub1...
   planes:
@@ -38,7 +39,7 @@ log = logging.getLogger("hng.control")
 
 #: The planes a gateway knows how to ask through. Not a closed set: a new plane only
 #: needs a destination string here and a caller that can deliver to it.
-PLANES: tuple[str, ...] = ("nip17", "marmot", "concord")
+PLANES: tuple[str, ...] = ("nip17", "marmot", "concord", "iris")
 
 
 def as_hex(who: str) -> str:

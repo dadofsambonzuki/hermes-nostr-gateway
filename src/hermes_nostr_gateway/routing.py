@@ -87,7 +87,7 @@ log = logging.getLogger("hng.routing")
 
 #: The planes a route may name. This is the set the daemon attaches, and a config naming
 #: anything else is a load error rather than a route that silently never applies.
-PLANES: tuple[str, ...] = ("nip17", "nip04", "nip01", "concord", "marmot")
+PLANES: tuple[str, ...] = ("nip17", "nip04", "nip01", "concord", "marmot", "iris")
 
 #: `concord:<community>:<channel>` — the conversation an agent sees for a channel.
 CONCORD_PREFIX = "concord:"
@@ -742,13 +742,17 @@ def _holds(known: dict[str, dict[str, str]], community: str, channel: str) -> bo
 def conversation_plane(conversation: str) -> str:
     """The plane a conversation string names, as far as its shape says.
 
-    `concord:...` is a channel, `marmot:...` a group, a 64-hex or `npub…` a DM peer. Anything
-    else is left to the caller: guessing a plane is how a route is applied to the wrong thing.
+    `concord:...` is a channel, `iris:...` is an Iris chat (a direct chat id is the same
+    64-hex shape as a DM peer, so the prefix is what names the plane), `marmot:...` a
+    group, a 64-hex or `npub…` a DM peer. Anything else is left to the caller: guessing
+    a plane is how a route is applied to the wrong thing.
     """
     text = str(conversation or "").strip()
     lowered = text.lower()
     if lowered.startswith(CONCORD_PREFIX):
         return "concord"
+    if lowered.startswith("iris:"):
+        return "iris"
     if lowered.startswith("marmot:"):
         return "marmot"
     if len(text) == 64 and all(c in "0123456789abcdef" for c in lowered):

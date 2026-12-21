@@ -85,8 +85,8 @@ from .health import BASE_PLANES
 
 log = logging.getLogger("hng.profiles")
 
-#: Every plane a route may name: the ones the daemon attaches, plus the opt-in Marmot plane.
-PLANES: tuple[str, ...] = (*BASE_PLANES, "marmot")
+#: Every plane a route may name: the ones the daemon attaches, plus the opt-in proxies.
+PLANES: tuple[str, ...] = (*BASE_PLANES, "marmot", "iris")
 
 #: `concord:<community>:<channel>` -- the conversation an agent sees for a channel.
 CONCORD_PREFIX = "concord:"

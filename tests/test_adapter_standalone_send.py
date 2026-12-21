@@ -194,12 +194,13 @@ def test_a_hex_pubkey_is_a_native_target():
 
 
 def test_the_daemons_conversation_shapes_are_native_targets():
-    for ref in ("npub1" + "q" * 58, "concord:community:channel", "marmot:group-1"):
+    for ref in ("npub1" + "q" * 58, "concord:community:channel", "marmot:group-1",
+                "iris:" + "ab" * 32, "iris:group:group-1"):
         assert adapter.parse_target_ref(ref) == (ref, None), ref
 
 
 def test_anything_else_falls_through_target_resolution():
-    for ref in ("", "   ", "hello", "#ops", "concord:only-one", "marmot:"):
+    for ref in ("", "   ", "hello", "#ops", "concord:only-one", "marmot:", "iris:"):
         assert adapter.parse_target_ref(ref) is None, ref
 
 

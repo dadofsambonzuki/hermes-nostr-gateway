@@ -243,8 +243,9 @@ def socket_path(config: Any) -> Path:
 
 
 #: A Nostr target is a pubkey (hex or bech32), or a conversation the daemon addresses itself
-#: (`concord:<community>:<channel>`, `marmot:<group>`). Anything else is not this platform's
-#: target syntax and must fall through Hermes' own resolution rather than be sent somewhere.
+#: (`concord:<community>:<channel>`, `marmot:<group>`, `iris:<chat id>`). Anything else is
+#: not this platform's target syntax and must fall through Hermes' own resolution rather
+#: than being sent somewhere.
 _PUBKEY_HEX = re.compile(r"[0-9a-fA-F]{64}")
 
 
@@ -266,6 +267,8 @@ def parse_target_ref(target_ref: str) -> Optional[tuple[str, Optional[str]]]:
     if ref.lower().startswith("concord:") and len(ref.split(":")) >= 3:
         return ref, None
     if ref.lower().startswith("marmot:") and ref.split(":", 1)[1].strip():
+        return ref, None
+    if ref.lower().startswith("iris:") and ref.split(":", 1)[1].strip():
         return ref, None
     return None
 
