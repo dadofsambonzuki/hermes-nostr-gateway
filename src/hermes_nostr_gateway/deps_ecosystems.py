@@ -371,5 +371,9 @@ def _newer(candidate: str, current: str) -> bool:
 
 
 def at_least(version: str, floor: str) -> bool:
-    """True when *version* is *floor* or newer by the same ordering."""
-    return version == floor or _newer(version, floor)
+    """True when *version* is *floor* or newer by the same ordering.
+
+    Compare numeric parts rather than the strings: a Go module pins `v0.40.0` while the
+    advisory floor names `0.40.0`, and string equality called that exact fix stale.
+    """
+    return _parts(version) >= _parts(floor)

@@ -315,3 +315,16 @@ def test_go_versions_ignores_a_replace_block(tmp_path):
         "module example.com/example\n\nrequire golang.org/x/net v0.40.0\n\n"
         "replace (\n\tgolang.org/x/net => ../net\n)\n", encoding="utf-8")
     assert eco.GO.versions(directory, "golang.org/x/net") == ["v0.40.0"]
+
+
+def test_at_least_compares_numeric_parts_not_strings():
+    """A Go module pins `v0.40.0` while the advisory's floor names `0.40.0`.
+
+    String equality called the exact fix stale, so every Go bump in per-package mode
+    was discarded after its gates ran.
+    """
+    assert eco.at_least("v0.40.0", "0.40.0")
+    assert eco.at_least("0.40.0", "v0.40.0")
+    assert eco.at_least("v0.41.0", "0.40.0")
+    assert eco.at_least("1.2.3", "1.2.3")
+    assert not eco.at_least("v0.39.0", "0.40.0")

@@ -1359,6 +1359,13 @@ class Pipeline:
             # lockfile is what the proposal is, so read the resolved version back before
             # gating anything — a bump that did not reach the fix is a person's decision.
             landed = ecosystem.versions(directory, package)
+            if not landed:
+                # Empty means the lockfile could not be read or stopped naming the package:
+                # no evidence is not the same as fixed, so it cannot be proposed.
+                self.say(f"    {package}: cannot tell what version landed after the bump "
+                         f"(wanted {version} or newer) - a human decision")
+                self._discard_bump(directory)
+                continue
             stale = [seen for seen in landed if not deps_ecosystems.at_least(seen, version)]
             if stale:
                 self.say(f"    {package}: still {', '.join(sorted(set(stale)))} after the bump "
