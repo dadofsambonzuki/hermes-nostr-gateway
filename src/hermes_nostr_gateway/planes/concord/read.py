@@ -39,6 +39,7 @@ __all__ = [
     "discover_invite", "open_wrap", "control_keys", "channel_keys", "Channel",
     "Community", "load_community", "Message", "Member", "guestbook_key",
     "read_guestbook", "read_channel", "parse_channel_wrap", "fetch_events",
+    "community_identity", "same_identity", "same_community",
 ]
 
 
@@ -136,12 +137,36 @@ def verify_bundle(bundle: dict[str, Any]) -> None:
 
 
 def bundle_identity(bundle: dict[str, Any]) -> tuple[str, str, int, tuple[str, ...]]:
-    """The part of a bundle that must not change under a joined community."""
+    """The part of a bundle that must not change under a joined community.
+
+    Includes the relay list so that a re-invite which only moves the transport is still a
+    change a distrusting caller can hold (see `same_community`). The community's own
+    identity is `community_identity`; the relay set is metadata (CORD-02 §6) and may
+    legitimately differ between two invites to the same community.
+    """
     return (str(bundle.get("community_root") or "").lower(),
             str(bundle.get("control_pk") or "").lower(),
             int(bundle.get("root_epoch") or 0),
             tuple(sorted({str(url).strip().lower().rstrip("/")
                           for url in (bundle.get("relays") or []) if str(url).strip()})))
+
+
+def community_identity(bundle: dict[str, Any]) -> tuple[str, str, int]:
+    """A community's identity: root, control key and root epoch — never its relays.
+
+    Relays are transport, and an owner changing them (Armada: Settings → Network) is a
+    metadata edition delivered by re-invites that differ only in `relays`. A bundle with
+    the same identity and a different relay list is the same community on new relays, so
+    its channel grants still count.
+    """
+    return (str(bundle.get("community_root") or "").lower(),
+            str(bundle.get("control_pk") or "").lower(),
+            int(bundle.get("root_epoch") or 0))
+
+
+def same_identity(bundle: dict[str, Any], other: dict[str, Any]) -> bool:
+    """Whether two bundles are the same community, regardless of their relay lists."""
+    return community_identity(bundle) == community_identity(other)
 
 
 def same_community(bundle: dict[str, Any], pinned: dict[str, Any]) -> bool:
@@ -228,12 +253,13 @@ async def discover_invite(keys: sdk.Keys, relays: Iterable[str],
     # channel grants (newest first) while keeping the newest bundle's roots/relays -- but
     # only from invites that are the same community and from the same inviter. Otherwise a
     # member's bundle could ride on the owner's trusted `inviter` and inject a room key.
+    # Same community is root + control key + epoch, not the relay list: an owner moving the
+    # community to new relays (CORD-02 §6) re-invites with a different `relays` only.
     if merge_channels:
-        identity = bundle_identity(bundle)
         granted: dict[str, dict[str, Any]] = {}
         for candidate in candidates:
             if (str(candidate["inviter"]) != str(head["inviter"])
-                    or bundle_identity(candidate["bundle"]) != identity):
+                    or not same_identity(candidate["bundle"], bundle)):
                 continue
             for channel in candidate["bundle"].get("channels") or []:
                 if channel.get("id"):

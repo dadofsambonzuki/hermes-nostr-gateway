@@ -27,7 +27,7 @@ from . import read as c
 from .channels import ChannelStream, decides, has_mention
 from .channels import streams as channel_streams
 from .derive import ConcordError, GroupKey
-from .read import Invite, open_wrap, same_community, verify_bundle
+from .read import Invite, open_wrap, same_identity, verify_bundle
 from .threads import ThreadSessions, ThreadSettings
 
 log = logging.getLogger("hng.plane.concord")
@@ -149,10 +149,13 @@ def joined_communities(rows: Iterable[dict[str, Any]]) -> list[JoinedCommunity]:
     The store keeps one row per invite and one owner action mints one invite per room, so
     the grants a store holds for a community are only ever the union of its joined invites'
     grants — the channel list itself comes from the Control plane. The newest accepted row
-    is the pin (its roots, control key, epoch and relays are this community's identity); a
-    row that disagrees with it is skipped, and the union keeps the first grant it sees for
-    each channel id. `Gateway.refresh_concord` and `hng concord channels` both start here,
-    so neither can act on a community — or a grant — the other cannot see.
+    is the pin: its root, control key and epoch are the community's identity, and its
+    relays are the transport the daemon follows. A row that disagrees with that identity is
+    skipped; a row that differs only in relays (an owner moving the community to a new
+    relay set, CORD-02 §6) still contributes its grants, and the union keeps the first
+    grant it sees for each channel id. `Gateway.refresh_concord` and
+    `hng concord channels` both start here, so neither can act on a community — or a
+    grant — the other cannot see.
     """
     by_community: dict[str, list[dict[str, Any]]] = {}
     for row in rows or ():
@@ -168,7 +171,7 @@ def joined_communities(rows: Iterable[dict[str, Any]]) -> list[JoinedCommunity]:
         grants: dict[str, dict[str, Any]] = {}
         for row in joined:
             row_bundle = row["bundle"]
-            if not same_community(row_bundle, pinned["bundle"]):
+            if not same_identity(row_bundle, pinned["bundle"]):
                 log.warning("concord: ignoring a re-invite for %s… that changes the "
                             "community identity", community_id[:12])
                 continue

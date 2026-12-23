@@ -325,6 +325,33 @@ def test_channels_with_no_store_is_an_error_not_an_invention(tmp_path, capsys):
     assert "nothing has been joined yet" in capsys.readouterr().err
 
 
+def test_joined_communities_keeps_grants_across_a_relay_change(tmp_path, caplog):
+    """An owner's relay-set change is the same community, not a new identity.
+
+    The pin's relays are followed, but an older invite that differs only in `relays` still
+    contributes its channel grants — and is not reported as a hostile identity change on
+    every refresh.
+    """
+    owner = sdk.Keys.generate()
+    invite, _channels = make_invite(owner.public_key().to_hex(), name="Work",
+                                    relays=["wss://old.example"])
+    later = c.Invite(
+        bundle=dict(invite.bundle,
+                    relays=["wss://new.example", "wss://concord.day.ag"],
+                    channels=[{"id": EXTRA, "name": "later", "epoch": 0}]),
+        inviter=owner.public_key().to_hex(), relay="", wrap_id="b" * 64)
+    with Store(tmp_path / "relays.db") as store:
+        joined(store, invite)
+        store.db.execute("UPDATE concord_invites SET decided_at = 1 WHERE id = ?",
+                         (invite.wrap_id,))
+        joined(store, later)
+        caplog.set_level("WARNING", logger="hng.plane.concord")
+        (community,) = joined_communities(store.concord_invites(50))
+    assert community.invite.relays == ["wss://new.example", "wss://concord.day.ag"]
+    assert {ch["id"] for ch in community.invite.bundle["channels"]} == {OPS, GENERAL, EXTRA}
+    assert "ignoring a re-invite" not in caplog.text
+
+
 def test_joined_communities_skips_a_reinvite_that_changes_the_identity(tmp_path):
     """The same rule the daemon refreshes under: a hostile re-invite is not a grants source."""
     owner = sdk.Keys.generate()
