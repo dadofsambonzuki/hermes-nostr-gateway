@@ -965,17 +965,29 @@ esac
 exit 0
 """
 
-#: `npm install --package-lock-only --no-save <pkg>@<ver>` bumps the lockfile and settles
-#: the scan (`.fixed`), which is what the per-package fixer is asked to do.
-NPM_BUMPER = """#!/bin/sh
-set -eu
-case "$1" in
-  install)
-    printf '\\n// bumped\\n' >> package-lock.json
-    : > .fixed
-    ;;
-esac
-exit 0
+#: `npm update --package-lock-only <pkg>` (transitive) and `npm install --package-lock-only
+#: <pkg>@<ver>` (direct) write the version into the lockfile and settle the scan (`.fixed`),
+#: which is what the per-package fixer is asked to do.
+NPM_BUMPER = """#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+verb = args[0] if args else ""
+if verb in ("install", "update"):
+    specs = [a for a in args[1:] if not a.startswith("-")]
+    target = specs[-1] if specs else ""
+    if target.startswith("@") and target.count("@") == 1:
+        name, version = target, ""
+    elif "@" in target:
+        name, _, version = target.rpartition("@")
+    else:
+        name, version = target, ""
+    lock = json.load(open("package-lock.json"))
+    packages = lock.setdefault("packages", {})
+    packages.setdefault("node_modules/" + name, {})["version"] = version or "1.0.1"
+    json.dump(lock, open("package-lock.json", "w"))
+    open(".fixed", "w").close()
+sys.exit(0)
 """
 
 #: `ngit pr list` from a fixture file, and `ngit pr view` answering with the labels named in
@@ -1149,19 +1161,28 @@ for name, fixed in (("left-pad", "1.0.1"), ("right-pad", "2.0.1")):
 json.dump({"results": [{"packages": packages}]}, open(out, "w"))
 """
 
-#: `npm install` bumps the lockfile and marks that package fixed; `npm test` fails while
-#: left-pad's bump is in the tree -- the gate whose failure has to discard the bump.
+#: `npm update` (or `install`) bumps the named package in the lockfile and marks that
+#: package fixed; `npm test` fails while left-pad's bump is in the tree -- the gate whose
+#: failure has to discard the bump.
 NPM_TWO_PACKAGE = """#!/usr/bin/env python3
-import sys
+import json, sys
 
+VERSIONS = {"left-pad": "1.0.1", "right-pad": "2.0.1"}
 args = sys.argv[1:]
-if args and args[0] == "install":
-    name = args[-1].rsplit("@", 1)[0]
-    with open("package-lock.json", "a") as fh:
-        fh.write("// " + name + "\\n")
+if args and args[0] in ("install", "update"):
+    spec = [a for a in args[1:] if not a.startswith("-")][-1]
+    if "@" in spec.lstrip("@"):
+        name, _, version = spec.rpartition("@")
+    else:
+        name, version = spec, ""
+    lock = json.load(open("package-lock.json"))
+    lock.setdefault("packages", {})["node_modules/" + name] = {
+        "version": version or VERSIONS.get(name, "1.0.1")}
+    json.dump(lock, open("package-lock.json", "w"))
     open(".fix-" + name, "w").close()
 elif args and args[0] == "test":
-    if "left-pad" in open("package-lock.json").read():
+    lock = json.load(open("package-lock.json"))
+    if any(key.endswith("left-pad") for key in lock.get("packages", {})):
         sys.exit(1)
 sys.exit(0)
 """
@@ -1197,3 +1218,64 @@ def test_a_failed_bump_does_not_ride_into_the_next_packages_proposal(tmp_path):
         capture_output=True, text=True, check=True).stdout
     assert "right-pad" in pushed
     assert "left-pad" not in pushed
+
+
+#: One advisory whose only fix is a major jump, and a scanner that never stops reporting it:
+#: nothing marks the scan settled, because the bump cannot reach the version named.
+CAPPED_OSV = """#!/bin/sh
+set -eu
+case "$1" in
+  scan)
+    out=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--output-file" ]; then out="$2"; fi
+      shift
+    done
+    printf '%s' '{"results":[{"packages":[{"package":{"name":"capped-pad","version":"1.0.0"},"groups":[{"max_severity":"9.0","ids":["GHSA-test-0002"]}],"vulnerabilities":[{"id":"GHSA-test-0002","affected":[{"ranges":[{"events":[{"introduced":"1.0.0"},{"fixed":"2.0.0"}]}]}]}]}]}]}' > "$out"
+    ;;
+esac
+exit 0
+"""
+
+#: The real `npm update` on a package whose parent caps its range: exit 0, the lockfile is
+#: rewritten (metadata only) and the version does not move. The command's word is not the
+#: answer -- the resolved version is, which is why the pipeline reads the lockfile back.
+NPM_CAPPED = """#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+if args and args[0] == "update":
+    lock = json.load(open("package-lock.json"))
+    lock["metadata"] = {"rewritten": True}
+    json.dump(lock, open("package-lock.json", "w"))
+sys.exit(0)
+"""
+
+
+def test_a_bump_that_cannot_reach_the_fixed_version_is_a_human_decision(tmp_path):
+    """`npm update` exits 0 when the manifest caps the package below the fix.
+
+    The lockfile still resolves 1.0.0, so there is nothing to propose: the run has to say
+    so (a person decides the major jump) rather than commit a diff that does not fix it.
+    """
+    checkout = a_repository(
+        tmp_path,
+        {"package.json": '{"name":"example","version":"1.0.0"}\n',
+         "package-lock.json": '{"lockfileVersion":3,"packages":{"node_modules/capped-pad":{"version":"1.0.0"}}}\n'},
+        {"osv-scanner": CAPPED_OSV, "npm": NPM_CAPPED, "npx": QUIET, "node": QUIET})
+    prs = tmp_path / "prs.json"
+    prs.write_text("[]")
+    install_ngit_per_package(checkout, prs, tmp_path / "closed.log")
+    cfg = config(checkout, tmp_path, proposals="per-package")
+    repo = cfg.workspace / "example-repo"
+    before = head(repo)
+
+    out = io.StringIO()
+    assert run_deps(cfg, out=out, env=env_for(checkout)) == 0, out.getvalue()
+    text = out.getvalue()
+
+    assert ("capped-pad: still 1.0.0 after the bump (wanted 2.0.0 or newer) - a human"
+            " decision") in text
+    assert "-> 2.0.0 on pr/deps-npm-capped-pad" not in text
+    assert not any("pr/deps" in name for name in remote_branches(repo))
+    assert head(repo) == before
