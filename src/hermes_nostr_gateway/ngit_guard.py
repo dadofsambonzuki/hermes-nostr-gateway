@@ -142,16 +142,31 @@ def guard(conn: sqlite3.Connection, task_id: str, *, pr_id: str, state: str,
         (task_id, pr_id, str(state), str(tip or ""), str(merge_commit or ""),
          str(detail or ""), str(evidence or ""), int(time.time())),
     )
-    conn.execute(f"DROP TRIGGER IF EXISTS {_trigger(task_id)}")
+    name = _trigger(task_id)
     if state in (APPLIED, APPROVED):
+        # The PR is finished: nothing is left for a trigger to refuse.
+        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
         return
     message = _q(refusal(pr_id, state, tip, detail, evidence))
-    conn.execute(
-        f"CREATE TRIGGER {_trigger(task_id)} BEFORE UPDATE OF status ON tasks"
+    wanted = (
+        f"CREATE TRIGGER {name} BEFORE UPDATE OF status ON tasks"
         " WHEN NEW.status = 'done' AND OLD.status != 'done'"
         f" AND OLD.id = {_q(task_id)}"
         f" BEGIN SELECT RAISE(ABORT, {message}); END"
     )
+    existing = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", (name,),
+    ).fetchone()
+    if existing is not None and str(existing[0] or "") == wanted:
+        # The refusal has not moved: leave the trigger alone. DROP+CREATE is a schema
+        # change, so re-guarding every open PR on every pass bumped `PRAGMA schema_version`
+        # twice per card per pass -- and a reader treats a moved `schema_version` as an
+        # externally migrated board (the kernel drops its cached init and re-probes the
+        # file, and a long-lived worker's stale WAL sidecars turn that probe into a
+        # spurious "database disk image is malformed"). Only rebuild it when it changes.
+        return
+    conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+    conn.execute(wanted)
 
 
 def release(conn: sqlite3.Connection, task_id: str, *, merge_commit: str = "",

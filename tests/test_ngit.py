@@ -2567,6 +2567,40 @@ def test_a_pass_with_no_news_still_holds_an_open_guard(harness):
     assert "open at c0ffee" in str(refused.value)
 
 
+def test_re_guarding_an_unchanged_pr_does_not_bump_the_schema_version(harness):
+    """A quiet pass leaves the trigger alone: DROP+CREATE is a schema change.
+
+    The kernel includes `PRAGMA schema_version` in the board file's identity, so a pass
+    that moved it made every long-lived session treat the board as migrated externally and
+    re-probe it -- and the re-probe is where a worker's stale WAL sidecars turn into a
+    spurious "database disk image is malformed". An unchanged refusal is not worth that.
+    """
+    pr, task_id = pr_with_review_task(harness)
+    schema_before = harness.board.db.execute("PRAGMA schema_version").fetchone()[0]
+
+    harness.prs_data = ([], [])
+    harness.sync()
+    harness.sync()
+
+    assert harness.board.db.execute("PRAGMA schema_version").fetchone()[0] == schema_before
+    assert guard_triggers(harness) == [f"ngit_pr_done_{task_id}"]
+    with pytest.raises(sqlite3.IntegrityError) as refused:
+        harness.board.db.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (task_id,))
+    assert "open at c0ffee" in str(refused.value)
+
+
+def test_a_moved_refusal_still_rebuilds_the_guard_trigger(harness):
+    """The skip is on unchanged SQL only: a moved tip re-arms the refusal at the new tip."""
+    pr, task_id = pr_with_review_task(harness)
+
+    harness.board.guard_pr(task_id, pr_id=pr.id, state="open", tip="d" * 40,
+                           evidence="nothing applied")
+
+    with pytest.raises(sqlite3.IntegrityError) as refused:
+        harness.board.db.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (task_id,))
+    assert "open at " + "d" * 12 in str(refused.value)
+
+
 # -- the acceptance command runs on a host, and the host may not be ready ----------
 #
 # The test below runs the real `hermes kanban complete` against the harness board, so it is
