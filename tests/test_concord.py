@@ -218,6 +218,40 @@ def test_bad_invite_is_not_stored(tmp_path):
         assert store.concord_invites() == []
 
 
+async def test_discover_invite_merges_grants_across_a_relay_change(monkeypatch):
+    """An owner's relay-set change is the same community: an older invite's channel grant
+    still counts when the newest bundle names a different relay list (CORD-02 §6)."""
+    keys = sdk.Keys.generate()
+    owner = sdk.Keys.generate()
+    first = make_invite(owner)
+    extra_id = os.urandom(32).hex()
+    later = c.Invite(
+        bundle=dict(first.bundle,
+                    relays=["wss://new.example", "wss://concord.day.ag"],
+                    channels=[{"id": extra_id, "key": os.urandom(32).hex(),
+                               "epoch": 0, "name": "later"}]),
+        inviter=first.inviter, relay="", wrap_id="")
+    by_id = {"a" * 64: later.bundle, "b" * 64: first.bundle}
+
+    async def fetch_events(relays, filters, **kwargs):
+        return [{"id": "a" * 64, "created_at": 200},
+                {"id": "b" * 64, "created_at": 100}]
+
+    def unwrap_gift(_keys, event):
+        return {"kind": 3313, "pubkey": first.inviter,
+                "content": json.dumps(by_id[event["id"]])}
+
+    monkeypatch.setattr(c, "fetch_events", fetch_events)
+    monkeypatch.setattr(c.crypto, "unwrap_gift", unwrap_gift)
+
+    got = await c.discover_invite(keys, ["wss://relay.example"], include_inbox=False)
+
+    assert got is not None
+    assert got.relays == ["wss://new.example", "wss://concord.day.ag"]
+    assert {ch["id"] for ch in got.bundle["channels"]} == {
+        first.bundle["channels"][0]["id"], extra_id}
+
+
 async def test_load_community_lists_granted_channels_without_the_network(monkeypatch):
     owner = sdk.Keys.generate()
     invite = make_invite(owner)
