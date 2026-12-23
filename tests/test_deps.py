@@ -965,17 +965,29 @@ esac
 exit 0
 """
 
-#: `npm install --package-lock-only --no-save <pkg>@<ver>` bumps the lockfile and settles
-#: the scan (`.fixed`), which is what the per-package fixer is asked to do.
-NPM_BUMPER = """#!/bin/sh
-set -eu
-case "$1" in
-  install)
-    printf '\\n// bumped\\n' >> package-lock.json
-    : > .fixed
-    ;;
-esac
-exit 0
+#: `npm update --package-lock-only <pkg>` (transitive) and `npm install --package-lock-only
+#: <pkg>@<ver>` (direct) write the version into the lockfile and settle the scan (`.fixed`),
+#: which is what the per-package fixer is asked to do.
+NPM_BUMPER = """#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+verb = args[0] if args else ""
+if verb in ("install", "update"):
+    specs = [a for a in args[1:] if not a.startswith("-")]
+    target = specs[-1] if specs else ""
+    if target.startswith("@") and target.count("@") == 1:
+        name, version = target, ""
+    elif "@" in target:
+        name, _, version = target.rpartition("@")
+    else:
+        name, version = target, ""
+    lock = json.load(open("package-lock.json"))
+    packages = lock.setdefault("packages", {})
+    packages.setdefault("node_modules/" + name, {})["version"] = version or "1.0.1"
+    json.dump(lock, open("package-lock.json", "w"))
+    open(".fixed", "w").close()
+sys.exit(0)
 """
 
 #: `ngit pr list` from a fixture file, and `ngit pr view` answering with the labels named in
@@ -1149,19 +1161,28 @@ for name, fixed in (("left-pad", "1.0.1"), ("right-pad", "2.0.1")):
 json.dump({"results": [{"packages": packages}]}, open(out, "w"))
 """
 
-#: `npm install` bumps the lockfile and marks that package fixed; `npm test` fails while
-#: left-pad's bump is in the tree -- the gate whose failure has to discard the bump.
+#: `npm update` (or `install`) bumps the named package in the lockfile and marks that
+#: package fixed; `npm test` fails while left-pad's bump is in the tree -- the gate whose
+#: failure has to discard the bump.
 NPM_TWO_PACKAGE = """#!/usr/bin/env python3
-import sys
+import json, sys
 
+VERSIONS = {"left-pad": "1.0.1", "right-pad": "2.0.1"}
 args = sys.argv[1:]
-if args and args[0] == "install":
-    name = args[-1].rsplit("@", 1)[0]
-    with open("package-lock.json", "a") as fh:
-        fh.write("// " + name + "\\n")
+if args and args[0] in ("install", "update"):
+    spec = [a for a in args[1:] if not a.startswith("-")][-1]
+    if "@" in spec.lstrip("@"):
+        name, _, version = spec.rpartition("@")
+    else:
+        name, version = spec, ""
+    lock = json.load(open("package-lock.json"))
+    lock.setdefault("packages", {})["node_modules/" + name] = {
+        "version": version or VERSIONS.get(name, "1.0.1")}
+    json.dump(lock, open("package-lock.json", "w"))
     open(".fix-" + name, "w").close()
 elif args and args[0] == "test":
-    if "left-pad" in open("package-lock.json").read():
+    lock = json.load(open("package-lock.json"))
+    if any(key.endswith("left-pad") for key in lock.get("packages", {})):
         sys.exit(1)
 sys.exit(0)
 """
@@ -1197,3 +1218,184 @@ def test_a_failed_bump_does_not_ride_into_the_next_packages_proposal(tmp_path):
         capture_output=True, text=True, check=True).stdout
     assert "right-pad" in pushed
     assert "left-pad" not in pushed
+
+
+#: One advisory whose only fix is a major jump, and a scanner that never stops reporting it:
+#: nothing marks the scan settled, because the bump cannot reach the version named.
+CAPPED_OSV = """#!/bin/sh
+set -eu
+case "$1" in
+  scan)
+    out=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--output-file" ]; then out="$2"; fi
+      shift
+    done
+    printf '%s' '{"results":[{"packages":[{"package":{"name":"capped-pad","version":"1.0.0"},"groups":[{"max_severity":"9.0","ids":["GHSA-test-0002"]}],"vulnerabilities":[{"id":"GHSA-test-0002","affected":[{"ranges":[{"events":[{"introduced":"1.0.0"},{"fixed":"2.0.0"}]}]}]}]}]}]}' > "$out"
+    ;;
+esac
+exit 0
+"""
+
+#: The real `npm update` on a package whose parent caps its range: exit 0, the lockfile is
+#: rewritten (metadata only) and the version does not move. The command's word is not the
+#: answer -- the resolved version is, which is why the pipeline reads the lockfile back.
+NPM_CAPPED = """#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+if args and args[0] == "update":
+    lock = json.load(open("package-lock.json"))
+    lock["metadata"] = {"rewritten": True}
+    json.dump(lock, open("package-lock.json", "w"))
+sys.exit(0)
+"""
+
+
+def test_a_bump_that_cannot_reach_the_fixed_version_is_a_human_decision(tmp_path):
+    """`npm update` exits 0 when the manifest caps the package below the fix.
+
+    The lockfile still resolves 1.0.0, so there is nothing to propose: the run has to say
+    so (a person decides the major jump) rather than commit a diff that does not fix it.
+    """
+    checkout = a_repository(
+        tmp_path,
+        {"package.json": '{"name":"example","version":"1.0.0"}\n',
+         "package-lock.json": '{"lockfileVersion":3,"packages":{"node_modules/capped-pad":{"version":"1.0.0"}}}\n'},
+        {"osv-scanner": CAPPED_OSV, "npm": NPM_CAPPED, "npx": QUIET, "node": QUIET})
+    prs = tmp_path / "prs.json"
+    prs.write_text("[]")
+    install_ngit_per_package(checkout, prs, tmp_path / "closed.log")
+    cfg = config(checkout, tmp_path, proposals="per-package")
+    repo = cfg.workspace / "example-repo"
+    before = head(repo)
+
+    out = io.StringIO()
+    assert run_deps(cfg, out=out, env=env_for(checkout)) == 0, out.getvalue()
+    text = out.getvalue()
+
+    assert ("capped-pad: still 1.0.0 after the bump (wanted 2.0.0 or newer) - a human"
+            " decision") in text
+    assert "-> 2.0.0 on pr/deps-npm-capped-pad" not in text
+    assert not any("pr/deps" in name for name in remote_branches(repo))
+    assert head(repo) == before
+
+
+#: One advisory on a Go module: the floor is OSV's bare `0.40.0`, while go.mod resolves
+#: `v0.40.0` -- the same version with the prefix Go writes.
+GO_PER_PACKAGE_OSV = """#!/bin/sh
+set -eu
+case "$1" in
+  scan)
+    out=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--output-file" ]; then out="$2"; fi
+      shift
+    done
+    if [ -f .fixed ]; then
+      printf '%s' '{"results": []}' > "$out"
+    else
+      printf '%s' '{"results":[{"packages":[{"package":{"name":"golang.org/x/net","version":"v0.39.0"},"groups":[{"max_severity":"9.0","ids":["GHSA-test-0003"]}],"vulnerabilities":[{"id":"GHSA-test-0003","affected":[{"ranges":[{"events":[{"introduced":"0"},{"fixed":"0.40.0"}]}]}]}]}]}]}' > "$out"
+    fi
+    ;;
+esac
+exit 0
+"""
+
+#: `go get <module>@v0.40.0` rewrites go.mod to the exact fix; `go mod tidy` and the
+#: gates do nothing. Marks the scan settled so the proposal's after-count is measured.
+GO_BUMPER = """#!/usr/bin/env python3
+import pathlib, sys
+
+args = sys.argv[1:]
+if args[:1] == ["get"]:
+    path = pathlib.Path("go.mod")
+    path.write_text(path.read_text().replace("v0.39.0", "v0.40.0"))
+    pathlib.Path(".fixed").write_text("")
+sys.exit(0)
+"""
+
+
+#: The Go checkout's go.mod: the vulnerable module pinned with Go's `v` prefix.
+GO_PER_PACKAGE_MOD = """module example.com/example
+
+go 1.22
+
+require golang.org/x/net v0.39.0
+"""
+
+
+def test_a_per_package_go_bump_that_lands_the_fix_is_published(tmp_path):
+    """A Go module's `v` prefix must not make the exact fix read as stale.
+
+    `_go_versions` returns `v0.40.0` while the advisory floor is `0.40.0`; a string
+    comparison discarded the bump as "still vulnerable", so a Go repository could never
+    publish in per-package mode.
+    """
+    checkout = a_repository(
+        tmp_path,
+        {"go.mod": GO_PER_PACKAGE_MOD, "go.sum": ""},
+        {"osv-scanner": GO_PER_PACKAGE_OSV, "go": GO_BUMPER})
+    branch = "pr/deps-go-golang-org-x-net"
+    prs = tmp_path / "prs.json"
+    prs.write_text(prs_document(branch, subject="Bump golang.org/x/net to 0.40.0"))
+    install_ngit_per_package(checkout, prs, tmp_path / "closed.log")
+    cfg = config(checkout, tmp_path, proposals="per-package")
+    repo = cfg.workspace / "example-repo"
+
+    out = io.StringIO()
+    assert run_deps(cfg, out=out, env=env_for(checkout)) == 0, out.getvalue()
+    text = out.getvalue()
+
+    assert f"golang.org/x/net -> 0.40.0 on {branch}" in text
+    assert "still" not in text
+    published = subprocess.run(
+        ["git", "-C", str(repo), "show", f"origin/{branch}:go.mod"],
+        capture_output=True, text=True, check=True).stdout
+    assert "golang.org/x/net v0.40.0" in published
+
+
+#: `npm update` exits 0 having rewritten the lockfile into @LOCK@: a lockfile that no
+#: longer names the package (or cannot be parsed). Either way the read-back is empty.
+VANISH_BUMPER = """#!/usr/bin/env python3
+import sys
+
+if sys.argv[1:2] and sys.argv[1] in ("install", "update"):
+    open("package-lock.json", "w").write(@LOCK@)
+sys.exit(0)
+"""
+
+
+@pytest.mark.parametrize("lockfile", [
+    '{"lockfileVersion":3,"packages":{}}',
+    '{"lockfileVersion":3,"packages":',
+])
+def test_a_read_back_that_cannot_name_the_package_is_not_treated_as_fixed(tmp_path, lockfile):
+    """No evidence is not success: an empty read-back must discard, not publish.
+
+    The lockfile either stopped naming the package after the bump or cannot be parsed.
+    `Ecosystem.versions` returns empty ("cannot tell"), and treating that as "nothing is
+    stale" would publish an unfixed bump on the exit code alone.
+    """
+    checkout = a_repository(
+        tmp_path,
+        {"package.json": '{"name":"example","version":"1.0.0"}',
+         "package-lock.json": '{"lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"1.0.0"}}}'},
+        {"osv-scanner": scan_with("2.0.0"),
+         "npm": VANISH_BUMPER.replace("@LOCK@", repr(lockfile)), "npx": QUIET, "node": QUIET})
+    prs = tmp_path / "prs.json"
+    prs.write_text("[]")
+    install_ngit_per_package(checkout, prs, tmp_path / "closed.log")
+    cfg = config(checkout, tmp_path, proposals="per-package")
+    repo = cfg.workspace / "example-repo"
+    before = head(repo)
+
+    out = io.StringIO()
+    assert run_deps(cfg, out=out, env=env_for(checkout)) == 0, out.getvalue()
+    text = out.getvalue()
+
+    assert ("left-pad: cannot tell what version landed after the bump "
+            "(wanted 2.0.0 or newer) - a human decision") in text
+    assert "-> 2.0.0 on pr/deps-npm-left-pad" not in text
+    assert not any("pr/deps" in name for name in remote_branches(repo))
+    assert head(repo) == before

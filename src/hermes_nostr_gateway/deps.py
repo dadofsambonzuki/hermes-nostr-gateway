@@ -1181,7 +1181,7 @@ class Pipeline:
             self.restore(repo, directory)
             return
         for package, version in pinned:
-            for argv in ecosystem.fix_commands(package, version):
+            for argv in ecosystem.fix_commands(directory, package, version):
                 bumped = self.run_cmd(list(argv), cwd=directory, timeout=900, to_log=True)
                 if not bumped.ok:
                     self.say(f"    could not bump {package} ({bumped.detail()})")
@@ -1345,13 +1345,31 @@ class Pipeline:
                 self.restore(repo, directory)
                 return
             bump_failed = ""
-            for argv in ecosystem.fix_commands(package, version):
+            for argv in ecosystem.fix_commands(directory, package, version):
                 bumped = self.run_cmd(list(argv), cwd=directory, timeout=900, to_log=True)
                 if not bumped.ok:
                     bump_failed = " ".join(argv)
                     break
             if bump_failed:
                 self.say(f"    {package}: could not bump ({bump_failed} failed)")
+                self._discard_bump(directory)
+                continue
+            # The command's exit code is not the answer: `npm update` on a package its
+            # manifest caps below the fix exits 0 and rewrites lockfile metadata only. The
+            # lockfile is what the proposal is, so read the resolved version back before
+            # gating anything — a bump that did not reach the fix is a person's decision.
+            landed = ecosystem.versions(directory, package)
+            if not landed:
+                # Empty means the lockfile could not be read or stopped naming the package:
+                # no evidence is not the same as fixed, so it cannot be proposed.
+                self.say(f"    {package}: cannot tell what version landed after the bump "
+                         f"(wanted {version} or newer) - a human decision")
+                self._discard_bump(directory)
+                continue
+            stale = [seen for seen in landed if not deps_ecosystems.at_least(seen, version)]
+            if stale:
+                self.say(f"    {package}: still {', '.join(sorted(set(stale)))} after the bump "
+                         f"(wanted {version} or newer) - a human decision")
                 self._discard_bump(directory)
                 continue
             untouched = self.run_cmd(["git", "diff", "--quiet", "--", *self._paths],
