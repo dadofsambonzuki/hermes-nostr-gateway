@@ -5993,14 +5993,19 @@ def test_a_merged_pr_is_not_given_a_verdict_after_the_fact(harness):
 
 
 def test_the_channel_gets_one_review_line_naming_the_card(harness):
-    """`review <pr> -> approved (task <id>)`, through the queue, and only once."""
+    """`review <pr nevent> -> approved (task <id>)`, through the queue, and only once.
+
+    The PR is named by its nevent, not its bare hex id: the notice lands in a Nostr plane,
+    where a client renders the referenced event according to its own logic.
+    """
     pr, task_id = pr_with_review_task(harness)
     review_task_comment(harness, task_id, "Verdict: approved")
 
     harness.sync()
 
-    line = f"review {pr.id} -> approved (task {task_id})"
+    line = f"review {pr.nevent} -> approved (task {task_id})"
     assert [text for _who, text in harness.messages].count(line) == 1
+    assert pr.id not in line
 
     # The notice is a receipt in the outbox, not a link state: the PR's lifecycle did not
     # move because a message about it went out.
@@ -6010,6 +6015,32 @@ def test_the_channel_gets_one_review_line_naming_the_card(harness):
     harness.prs_data = ([], [])
     harness.sync()
     assert [text for _who, text in harness.messages].count(line) == 1
+
+
+def test_a_review_line_builds_the_nevent_when_the_link_row_never_stored_one(harness):
+    """A row saved before the stored reference existed still yields a renderable reference."""
+    pr, task_id = pr_with_review_task(harness)
+    link = harness.store.ngit_link(ADDRESS, ngit_fold.KIND_PR, pr.id)
+    note = json.loads(link["detail"] or "{}")
+    note.pop("nevent", None)
+    harness.store.ngit_link_save(ADDRESS, ngit_fold.KIND_PR, pr.id, state=link["state"],
+                                 task_id=link["task_id"], board=link["board"], detail=note)
+    review_task_comment(harness, task_id, "Verdict: approved")
+
+    harness.sync()
+
+    line = f"review {pr.nevent} -> approved (task {task_id})"
+    assert line in [text for _who, text in harness.messages]
+
+
+def test_an_event_reference_is_built_from_whatever_the_row_holds():
+    """The id, author and kind are enough to encode a reference a client can render."""
+    ident = event_id("ab")
+    built = ngit_fold.nevent_for(ident, author=npub(TRUSTED_HEX), kind=ngit_fold.KIND_PR)
+    assert built == nevent(ident, kind=ngit_fold.KIND_PR, author=TRUSTED_HEX)
+    # A value that is not an event id stays as it was, so a message can always print it.
+    assert ngit_fold.nevent_for("not-an-event-id") == "not-an-event-id"
+    assert ngit_fold.nevent_for(ident, kind=ngit_fold.KIND_PR).startswith("nevent1")
 
 
 def test_a_verdict_with_no_publisher_configured_publishes_nothing(harness):

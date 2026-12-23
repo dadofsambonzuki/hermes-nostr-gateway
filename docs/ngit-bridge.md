@@ -713,8 +713,8 @@ Three properties the pass keeps:
 - **Read back before it is recorded.** A relay's OK is not the thread: the pass fetches the
   PR's comments again and records the verdict only when the event is on the PR. A failure is
   reported as an error and retried on the next poll; it never holds the cursor.
-- **One line in the channel.** `review <pr> -> approved|changes-requested (task <id>)` is
-  queued through the same outbox as every other notice, so it is delivered once and a busy
+- **One line in the channel.** `review <pr nevent> -> approved|changes-requested (task <id>)`
+  is queued through the same outbox as every other notice, so it is delivered once and a busy
   daemon is a delay rather than a loss.
 
 `ngit.verdicts: false` turns the publication off; with no `review_secret_file` the pass
@@ -1009,7 +1009,9 @@ before:
 
 Messages go through the daemon's existing `send` op, so they are published as the gateway's
 identity with the same signing, NIP-42 and recording as any other reply. There is no second
-transport.
+transport. Every notice names the issue or PR it is about by an `nevent` — never only a bare
+hex id — so a Nostr client renders the referenced event as its own artifact instead of showing
+the id as text.
 
 ## State and recovery
 

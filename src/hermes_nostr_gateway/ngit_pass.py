@@ -2862,7 +2862,10 @@ class Sync:
             self._save_detail(link, detail, task_id=task_id)
             report.prs["verdicts"] += 1
             self._enqueue(KIND_PR, pr_id, f"review:{task_id}",
-                          review_verdict_message(pr_id, found.label, task_id))
+                          review_verdict_message(
+                              pr_id, found.label, task_id,
+                              nevent=str(detail.get("nevent") or ""),
+                              author=str(detail.get("author") or "")))
             log.info("ngit: PR %s verdict published from %s as %s",
                      pr_id[:8], task_id, (result.event or "")[:8])
 
