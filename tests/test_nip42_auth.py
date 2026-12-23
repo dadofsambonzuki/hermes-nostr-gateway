@@ -244,6 +244,39 @@ def _gateway_config(tmp_path) -> dict:
     }
 
 
+async def test_a_slow_initial_concord_refresh_keeps_running_after_startup(tmp_path, monkeypatch):
+    """Startup must not cancel a Concord refresh that outlasts the grace.
+
+    The old `wait_for` cancelled the refresh mid-read, skipping `_sync_concord_workers`:
+    the channel streams were not subscribed until the next `refresh_minutes` tick, ten
+    minutes blind after one slow relay handshake. The refresh now finishes in the
+    background and subscribes them when it does.
+    """
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def slow_refresh(self) -> int:
+        entered.set()
+        await release.wait()
+        finished.set()
+        return 1
+
+    monkeypatch.setattr(Gateway, "refresh_concord", slow_refresh)
+    monkeypatch.setattr(Gateway, "_load_follows", lambda self: ())
+    monkeypatch.setattr(Gateway, "_setup_marmot", lambda self, _cfg: None)
+    monkeypatch.setattr("hermes_nostr_gateway.gateway.CONCORD_INITIAL_REFRESH_S", 0.05)
+
+    gateway = Gateway(_gateway_config(tmp_path), socket_path=tmp_path / "gw.sock")
+    try:
+        await asyncio.wait_for(gateway.start(), timeout=10)
+        assert entered.is_set()
+        assert not finished.is_set(), "start() waited out the slow refresh instead of the grace"
+        release.set()
+        await asyncio.wait_for(finished.wait(), timeout=5)
+    finally:
+        release.set()
+        await gateway.stop()
+
+
 async def test_the_daemon_declares_its_loop_before_it_awaits(tmp_path, monkeypatch):
     """The first thing `start()` does is say which loop the bindings belong to.
 
