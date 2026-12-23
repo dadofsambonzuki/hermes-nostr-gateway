@@ -365,6 +365,34 @@ def nevent_of(event: dict[str, Any]) -> str:
         return str(event.get("id") or "")
 
 
+def nevent_for(event_id: str, *, author: str = "", kind: int = 0) -> str:
+    """An event reference from an id and whatever else is known about the event.
+
+    A record built from a link row's parts holds the hex id, the author npub and the kind
+    rather than the nevent `ngit` printed. Those are all a client needs to render the
+    event as its own artifact, which is what a channel notice on a Nostr plane wants.
+    Anything that is not a full event id is returned unchanged, so a caller can always
+    print the result where it would have printed the id.
+    """
+    ident = str(event_id or "").strip().lower()
+    if len(ident) != 64 or set(ident) - _HEX:
+        return str(event_id or "")
+    author_key = None
+    if author:
+        try:
+            author_key = sdk.PublicKey.parse(str(author))
+        except Exception:  # noqa: BLE001 - a bad author still leaves the id and kind
+            author_key = None
+    try:
+        return sdk.Nip19Event(
+            sdk.EventId.parse(ident),
+            author=author_key,
+            kind=sdk.Kind(int(kind)) if kind else None,
+        ).to_bech32()
+    except Exception:  # noqa: BLE001 - a message with a hex id is still useful
+        return ident
+
+
 def _as_list(value: Any) -> list[Any]:
     return list(value) if isinstance(value, (list, tuple)) else []
 

@@ -25,7 +25,17 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
 from .ngit_config import Target
-from .ngit_fold import KIND_PR, Closed, Issue, Merge, PullRequest, Revision, npub_of
+from .ngit_fold import (
+    KIND_ISSUE,
+    KIND_PR,
+    Closed,
+    Issue,
+    Merge,
+    PullRequest,
+    Revision,
+    nevent_for,
+    npub_of,
+)
 from .ngit_labels import CHANGES_REQUESTED
 from .roles import GATEWAY, Role
 
@@ -314,11 +324,30 @@ def notice_state(kind: int, notice: str) -> str:
 
 
 # -- the messages -------------------------------------------------------------
+#
+# A notice lands in a Nostr plane, where a client renders an event reference as the event
+# itself. Every message here therefore names its issue or PR by an `nevent`, never by a
+# bare hex id: the stored reference when the link row has one, otherwise encoded from the
+# id, author and kind the row does hold.
+
+
+def _issue_ref(issue: Issue) -> str:
+    """The issue as a renderable reference: its stored nevent, else one built from its parts."""
+    if str(issue.id or "").startswith("nevent1"):
+        return issue.id
+    return nevent_for(issue.hex or issue.id, author=issue.author, kind=KIND_ISSUE)
+
+
+def _pr_ref(pr: PullRequest) -> str:
+    """The PR as a renderable reference: its stored nevent, else one built from its parts."""
+    if pr.nevent:
+        return pr.nevent
+    return nevent_for(pr.id, author=pr.author, kind=KIND_PR)
 
 
 def notice_message(issue: Issue, task_id: str) -> str:
     """The one line a trusted author's issue gets. A notice, not a question."""
-    return f"issue {issue.id} -> {task_id}"
+    return f"issue {_issue_ref(issue)} -> {task_id}"
 
 
 def question_message(issue: Issue, task_id: str, target: Target, assignee: str) -> str:
@@ -326,7 +355,7 @@ def question_message(issue: Issue, task_id: str, target: Target, assignee: str) 
     return "\n".join([
         f'Unrecognised author for "{issue.subject}"',
         f"author: {issue.author}",
-        f"issue: {issue.id}",
+        f"issue: {_issue_ref(issue)}",
         f"task: {task_id} (held, not queued)",
         "",
         f"Reply yes to queue it on board {target.board} for {assignee}, or no to leave it out.",
@@ -342,7 +371,7 @@ def waiting_message(issue: Issue, label: str) -> str:
     """
     return "\n".join([
         f'issue "{issue.subject}" by {issue.author}',
-        issue.id,
+        _issue_ref(issue),
         f"no task yet: a trusted author adds the `{label}` label to queue it",
     ])
 
@@ -431,7 +460,7 @@ def pr_question_message(pr: PullRequest, task_id: str, target: Target,
         f'Unrecognised author for PR "{pr.subject}"',
         f"author: {pr.author}{where}",
         f"PR: {pr.id}",
-        f"nevent: {pr.nevent}",
+        f"nevent: {_pr_ref(pr)}",
         f"task: {task_id or '(none)'} (held, not queued)",
         "",
         "Nothing reviews or runs this proposal until someone trusts its author.",
@@ -448,7 +477,7 @@ def ready_message(pr: PullRequest, *, review_task: str = "", problem: str = "") 
     second post. When no task could be made the message says so, and why.
     """
     where = f" on {pr.branch}" if pr.branch else ""
-    lines = [f'PR "{pr.subject}" by {pr.author}{where} - ready for review', pr.nevent]
+    lines = [f'PR "{pr.subject}" by {pr.author}{where} - ready for review', _pr_ref(pr)]
     if review_task:
         lines.append(f"review task {review_task}")
     elif problem:
@@ -878,31 +907,36 @@ def applied_how(merge: Merge) -> str:
 def merged_message(pr: PullRequest | None, merge: Merge, nevent: str = "") -> str:
     how = applied_how(merge)
     if pr is None:
-        return f"PR {nevent or merge.pr_id} {how}"
-    return f'PR "{pr.subject}" by {pr.author} {how}\n{pr.nevent or nevent}'
+        return f"PR {nevent or nevent_for(merge.pr_id, kind=KIND_PR)} {how}"
+    return f'PR "{pr.subject}" by {pr.author} {how}\n{_pr_ref(pr) or nevent}'
 
 
 def resolved_message(issue: Issue | None, merge: Merge) -> str:
     """One line for an issue a maintainer's status record resolved: the merge, in words.
 
     It says *what* landed, not just that something did: the commit is the fact a reader can
-    check, and the issue's own reference is what the line is about.
+    check, and the issue's own nevent is what the line is about.
     """
     how = f"resolved as {merge.commit}" if merge.commit else "resolved"
     if issue is None or not issue.subject:
-        where = issue.id if issue is not None and issue.id else merge.pr_id
+        where = (_issue_ref(issue) if issue is not None and issue.id
+                 else nevent_for(merge.pr_id, kind=KIND_ISSUE))
         return f"issue {where} {how}"
-    return f'issue "{issue.subject}" by {issue.author} {how}\n{issue.id}'
+    return f'issue "{issue.subject}" by {issue.author} {how}\n{_issue_ref(issue)}'
 
 
-def review_verdict_message(pr_id: str, verdict: str, task_id: str) -> str:
+def review_verdict_message(pr_id: str, verdict: str, task_id: str, *,
+                           nevent: str = "", author: str = "") -> str:
     """The one line a published verdict puts in the channel.
 
-    The PR's own event id, not its subject: the line is read next to the label and the card,
-    and the id is what all three have in common. The card is named because that is where the
-    reasoning lives, and the verdict word is the label's word.
+    The PR as an nevent, not its bare hex id, so a client on the Nostr plane renders the
+    proposal itself and decides how to show it -- the same form the issue notice uses. The
+    id, its author and its kind are enough to build the reference when the link row did not
+    store one. The card is named because that is where the reasoning lives, and the verdict
+    word is the label's word.
     """
-    return f"review {pr_id} -> {verdict} (task {task_id})"
+    reference = nevent or nevent_for(pr_id, author=author, kind=KIND_PR)
+    return f"review {reference} -> {verdict} (task {task_id})"
 
 
 def closed_message(pr: PullRequest, stopped: Closed) -> str:
@@ -914,7 +948,7 @@ def closed_message(pr: PullRequest, stopped: Closed) -> str:
     """
     by = f" (event {stopped.event_id})" if stopped.event_id else ""
     return (f'PR "{pr.subject}" by {pr.author} was closed without a merge{by}\n'
-            f"{pr.nevent}")
+            f"{_pr_ref(pr)}")
 
 
 def task_body(issue: Issue, target: Target) -> str:

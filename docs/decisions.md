@@ -2151,3 +2151,16 @@ Hashtree links, the gateway's media plane is NIP-92/Blossom), no `iris link` or 
 management (the operator exchanges an invite once, and the chat appears as an ordinary
 conversation). The worker stops the service process it started and leaves an external
 service running; the gateway never edits an Iris profile.
+
+## A channel notice names its issue or PR by its nevent
+
+A bridge notice is posted into a Nostr plane, where a client renders a referenced event as an
+artifact and decides how to show it. The issue notice already named the issue by its nevent
+(`ngit issue list` prints one), but the review verdict line printed the PR's bare 64-hex event
+id: to a reader that renders references it was text, not the PR. Every notice now carries an
+`nevent` for the event it is about — the stored reference when the link row has one, otherwise
+one encoded from the id, its author and its kind (which is all an nevent needs) — so the client
+can render it according to its own logic. A link row missing its stored `nevent` still gets a
+renderable line; a value that is not an event id is printed as-is rather than invented. The
+repository is an addressable event, so a reference to it would be an `naddr`; these notices are
+about a specific issue (1621) or PR (1618) event, so `nevent` is the form they use.
