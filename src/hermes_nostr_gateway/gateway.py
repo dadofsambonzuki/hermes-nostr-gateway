@@ -454,6 +454,22 @@ def _media_error(code: str, message: str) -> dict[str, Any]:
 #: cheap against a refresh measured in tens of seconds.
 NGIT_WATCH_RECHECK_S = 10.0
 
+#: How long startup waits for the first Concord read before starting the rest of the daemon.
+#: On timeout the refresh is not cancelled: it keeps running and `_sync_concord_workers`
+#: subscribes the channel streams when it finishes, instead of leaving them unwatched until
+#: the next `refresh_minutes` tick (one slow relay handshake in the invite's list is enough
+#: to outlast the grace).
+CONCORD_INITIAL_REFRESH_S = 30.0
+
+
+def _log_concord_refresh_failure(task: asyncio.Task) -> None:
+    """Log a background Concord refresh's exception; a task nobody awaits fails silently."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        log.warning("concord: initial refresh failed", exc_info=exc)
+
 
 def _watch_shape(plan: WatchPlan) -> tuple[Any, ...]:
     """What a watcher would subscribe for; a plan with a different shape replaces it."""
@@ -1364,11 +1380,16 @@ class Gateway:
         await self.store_writer.start()
         self.store.attach_writer(self.store_writer)
         # Concord: learn the channel streams before the relay workers are built, so the very
-        # first subscription already carries their addresses.
-        try:
-            await asyncio.wait_for(self.refresh_concord(), timeout=30)
-        except Exception:  # noqa: BLE001 - a slack relay must not delay the daemon
-            log.warning("concord: initial refresh did not finish in 30s", exc_info=True)
+        # first subscription already carries their addresses. A slow relay must not delay the
+        # daemon, but it must not lose the read either: past the grace the refresh keeps
+        # running in the background and subscribes the channel streams when it finishes.
+        refresh = asyncio.create_task(self.refresh_concord())
+        refresh.add_done_callback(_log_concord_refresh_failure)
+        self._tasks.append(refresh)
+        done, _ = await asyncio.wait({refresh}, timeout=CONCORD_INITIAL_REFRESH_S)
+        if not done:
+            log.warning("concord: initial refresh still running after %ss; channel streams "
+                        "start when it finishes", CONCORD_INITIAL_REFRESH_S)
         self._tasks.append(asyncio.create_task(self._concord_refresh_loop()))
         # The publish set is known up front: connect it once, rather than paying a
         # handshake per relay on the first message.
