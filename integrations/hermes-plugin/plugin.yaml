@@ -2,7 +2,7 @@ manifest_version: 1
 name: nostr
 label: Nostr
 kind: platform
-version: 0.2.0
+version: 0.2.1
 description: Nostr DM platform adapter backed by the local Hermes Nostr Gateway socket
 author: Hermes Nostr Gateway contributors
 api_version: 1
@@ -19,6 +19,9 @@ optional_env:
     password: false
   - name: NOSTR_CONTROL_CHANNEL
     description: "Comma-separated npubs (or hex keys) that may receive control-plane notices; naming one is the only exception to dropping control text"
+    password: false
+  - name: NOSTR_PEERS_FILE
+    description: "File where destinations that have written to the adapter are remembered across restarts (default $HERMES_HOME/state/nostr-adapter-peers.json; last 30 days, newest 500, mode 0600)"
     password: false
   - name: NOSTR_ALLOWED_USERS
     description: "Comma-separated pubkeys allowed to message Hermes (advisory; the gateway policy is authoritative)"
@@ -58,3 +61,7 @@ config_schema:
       triggering message, roughly two thousand tokens per room turn. Set false to pay
       nothing, or a mapping with enabled, max_messages, max_chars and max_age_secs to
       change the cost radius. DMs and Marmot groups never carry it.
+  peers_file:
+    type: string
+    default: ""
+    description: File that remembers destinations that have written to the adapter across restarts (default $HERMES_HOME/state/nostr-adapter-peers.json; last 30 days, newest 500, mode 0600)
