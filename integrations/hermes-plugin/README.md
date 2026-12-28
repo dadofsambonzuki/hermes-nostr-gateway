@@ -52,7 +52,7 @@ hermes config set plugins.nostr.home_channel <peer-hex>
 | `home_channel` | The peer a message with no conversation goes to, and where cron delivery lands |
 | `dedupe_window_s` | Seconds inside which an identical message to the same peer is a replay and is dropped (default 60). `0` disables the windowed rule and leaves only the recovered-reply one |
 | `channel_context` | Room history that rides with a channel turn as background, never as a trigger: on by default at 20 messages / 8 000 characters / 2 hours. `false` pays nothing; a mapping changes `max_messages`, `max_chars`, `max_age_secs`. DMs and Marmot groups never carry it |
-| `peers_file` | Where destinations that have written to this adapter are remembered across restarts. Default `$HERMES_HOME/state/nostr-adapter-peers.json`; `NOSTR_PEERS_FILE` does the same and wins. A JSON object of chat id → last seen (unix seconds), kept to the last 30 days and the newest 500 entries, written at mode 0600 |
+| `peers_file` | Where destinations that have written to this adapter are remembered across restarts. Default `$HERMES_HOME/state/nostr-adapter-peers.json`. Precedence: a profile-scoped `NOSTR_PEERS_FILE` wins over this setting; a plain shell `NOSTR_PEERS_FILE` is used only when neither is set. The file is a JSON object with a `peers` mapping of chat id → last seen (unix seconds) and a `version` field, kept to the last 30 days and the newest 500 entries, written at mode 0600 |
 
 ## Environment
 
@@ -86,8 +86,9 @@ All optional. A value set here beats the setting of the same name.
   (`/approve once|session|always`, `/deny`) and the reactions that stand for them — 👍 (or
   ❤️ / ✅ / +) for approve once, 👎 (or -) for deny — listing only the choices the host
   actually offers.
-- **Reactions can answer a question — and only some do.** A 👍 ✅ ✔ ☑️ + reaction is a yes and a
-  👎 ❌ ✖ ✗ - reaction is a no. From a sender the daemon grants `instructions` authority, either
+- **Reactions can answer a question — and only some do.** A reaction in the yes set
+  (`👍 ✅ ✔ ✔️ ☑️ + ＋`) is a yes and one in the no set (`👎 ❌ ✖ ✖️ ✗ - －`) is a no. From a
+  sender the daemon grants `instructions` authority, either
   is delivered as a short turn — `[reaction] 👍 — yes (to message 1a2b3c4d)` — in a DM, on a
   note or in a Concord channel; any other emoji, or a reaction from a sender without that
   authority, is acknowledged and dropped, never a turn. A reaction that answered an approval
@@ -112,8 +113,9 @@ All optional. A value set here beats the setting of the same name.
   `NOSTR_GATEWAY_COMMANDS` names the catalogue file or `NOSTR_GATEWAY_SOCKET` moves the default
   beside that socket. And it keeps a peer-memory file, by default
   `$HERMES_HOME/state/nostr-adapter-peers.json` (or the path in `NOSTR_PEERS_FILE` / the
-  `peers_file` setting): a JSON object of chat ids that have written to the adapter → the last
-  time each was seen (unix seconds), written at mode 0600, pruned on load to entries from the
+  `peers_file` setting): a JSON object with `version: 1` and a `peers` mapping of chat ids that
+  have written to the adapter → the last time each was seen (unix seconds), written at mode
+  0600, pruned on load to entries from the
   last 30 days and the newest 500, and written only when a new destination appears. It is what
   lets a scheduled send to a room that has written before survive a restart; deleting it is
   safe — the set re-learns from whoever writes in. Each write stages a `*.tmp` beside its
