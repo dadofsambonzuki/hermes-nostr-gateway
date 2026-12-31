@@ -659,6 +659,152 @@ def test_a_newer_label_supersedes_an_older_verdict_comment():
     assert found.source == "label"
 
 
+# -- the maintainer's word as a verdict ---------------------------------------
+
+@pytest.mark.parametrize("body", [
+    "Rebase and merge",
+    "  rebase and merge.  ",
+    "LGTM",
+    "Approved!",
+    "approve",
+    "merge it",
+    "ship it",
+    "Merge",
+])
+def test_a_permitted_reviewer_s_plain_approval_on_the_current_tip_permits_the_merge(body):
+    """The operator's word on the PR is enough: no `Verdict:` syntax, no second signature."""
+    view = {**a_view(AUTHOR, a_comment(REVIEWER, body, created_at=2000)),
+            "tip": TIP, "tip_at": 1000}
+
+    found = verdicts.check_authorship(view, reviewers=[key(REVIEWER)], tip=TIP)
+
+    assert found.ok, found.why
+    assert found.source == "comment" and found.label == "approved"
+    assert found.signer == REVIEWER.public_key().to_bech32()
+    assert found.covers == TIP and found.verdict is not None and found.verdict.plain
+
+
+@pytest.mark.parametrize("body", [
+    "changes-requested", "changes requested", "Don't merge", "not yet", "NOT YET!",
+])
+def test_a_permitted_reviewer_s_plain_refusal_blocks_the_merge(body):
+    """A refusal is a verdict too: it overrules an earlier approval instead of being prose."""
+    view = {**a_view(
+        AUTHOR,
+        a_comment(REVIEWER, "Rebase and merge", created_at=1000, event_id="a" * 64),
+        a_comment(REVIEWER, body, created_at=2000, event_id="b" * 64),
+    ), "tip": TIP, "tip_at": 100}
+
+    found = verdicts.check_authorship(view, reviewers=[key(REVIEWER)], tip=TIP)
+
+    assert not found.ok
+    assert "asks for changes" in found.why and found.source == "comment"
+
+
+def test_a_stranger_s_plain_merge_comment_is_not_an_approval():
+    view = {**a_view(AUTHOR, a_comment(STRANGER, "Rebase and merge", created_at=2000)),
+            "tip": TIP, "tip_at": 1000}
+
+    found = verdicts.check_authorship(view, reviewers=[key(REVIEWER)], tip=TIP)
+
+    assert not found.ok
+    assert STRANGER.public_key().to_bech32() in found.why
+    assert "not a configured reviewer" in found.why
+
+
+def test_the_pr_authors_own_plain_merge_comment_is_refused():
+    view = {**a_view(AUTHOR, a_comment(AUTHOR, "Rebase and merge", created_at=2000)),
+            "tip": TIP, "tip_at": 1000}
+
+    found = verdicts.check_authorship(view, reviewers=[key(AUTHOR), key(REVIEWER)], tip=TIP)
+
+    assert not found.ok
+    assert "own" in found.why and "different npub" in found.why
+
+
+def test_a_plain_approval_older_than_the_tip_does_not_cover_it():
+    """A bare phrase says nothing about a commit; it covers the head it was written on."""
+    view = {**a_view(AUTHOR, a_comment(REVIEWER, "Rebase and merge", created_at=1000)),
+            "tip": TIP, "tip_at": 2000}
+
+    found = verdicts.check_authorship(view, reviewers=[key(REVIEWER)], tip=TIP)
+
+    assert not found.ok
+    assert "published before" in found.why and "new tip" in found.why
+
+
+def test_a_plain_approval_that_names_a_tip_covers_that_tip_even_when_older():
+    body = f"Rebase and merge\n\nTip: {TIP}"
+    view = {**a_view(AUTHOR, a_comment(REVIEWER, body, created_at=1000)),
+            "tip": TIP, "tip_at": 2000}
+
+    found = verdicts.check_authorship(view, reviewers=[key(REVIEWER)], tip=TIP)
+
+    assert found.ok, found.why
+    assert found.covers == TIP
+
+
+def test_a_plain_approval_that_names_an_earlier_tip_is_still_refused():
+    body = f"Rebase and merge\n\nTip: {EARLIER}"
+    view = {**a_view(AUTHOR, a_comment(REVIEWER, body, created_at=2000)),
+            "tip": TIP, "tip_at": 1000}
+
+    found = verdicts.check_authorship(view, reviewers=[key(REVIEWER)], tip=TIP)
+
+    assert not found.ok
+    assert EARLIER[:8] in found.why and TIP[:8] in found.why
+
+
+def test_a_later_plain_refusal_comment_overrules_an_earlier_plain_approval():
+    view = {**a_view(
+        AUTHOR,
+        a_comment(REVIEWER, "Rebase and merge", created_at=1000, event_id="a" * 64),
+        a_comment(REVIEWER, "Don't merge", created_at=2000, event_id="b" * 64),
+    ), "tip": TIP, "tip_at": 100}
+
+    found = verdicts.check_authorship(view, reviewers=[key(REVIEWER)], tip=TIP)
+
+    assert not found.ok
+    assert "asks for changes" in found.why and found.source == "comment"
+
+
+def test_a_later_changes_requested_label_overrules_a_plain_approval():
+    view = {**a_view(AUTHOR, a_comment(REVIEWER, "Rebase and merge", created_at=1000)),
+            "tip": TIP, "tip_at": 100}
+    found = verdicts.check_authorship(
+        view, reviewers=[key(REVIEWER)], tip=TIP,
+        labels=[a_label(REVIEWER, "changes-requested", created_at=2000)])
+
+    assert not found.ok
+    assert "asks for changes" in found.why and found.source == "label"
+
+
+@pytest.mark.parametrize("body", [
+    "Preview ready: https://preview.example/mastery/p/ab/token",
+    "Rebase is needed — it won't apply as it stands: docs/ngit-bridge.md conflicts.",
+    "Looks fine to me.",
+])
+def test_prose_on_the_pr_root_is_not_a_verdict(body):
+    view = {**a_view(AUTHOR, a_comment(REVIEWER, body, created_at=2000)),
+            "tip": TIP, "tip_at": 1000}
+
+    found = verdicts.check_authorship(view, reviewers=[key(REVIEWER)], tip=TIP)
+
+    assert not found.ok
+    assert "no verdict" in found.why
+
+
+def test_the_check_exits_zero_for_a_maintainers_merge_comment(monkeypatch, capsys):
+    guard_env(monkeypatch)
+    view = {**a_view(AUTHOR, a_comment(REVIEWER, "Rebase and merge", created_at=2000)),
+            "tip": TIP, "tip_at": 1000}
+    monkeypatch.setattr(verdicts, "read_view", lambda pr: view)
+
+    assert verdicts.main([PR, "--tip", TIP]) == 0
+    out = capsys.readouterr().out
+    assert "OK" in out and REVIEWER.public_key().to_bech32() in out
+
+
 def test_the_guard_s_label_read_keeps_the_signer():
     """`ngit pr view` renders a label as a string; the guard needs the key that signed it."""
     label = a_label(REVIEWER, created_at=2000)
@@ -1062,6 +1208,17 @@ def test_the_merge_route_lets_a_permitted_approval_of_the_current_tip_through(me
     past = run_merge(merge_route, a_view(AUTHOR, an_approval(REVIEWER, tip=merge_route.tip), tip=merge_route.tip))
 
     assert "REFUSED" not in past.stdout
+    assert past.returncode == 1 and "CONFLICT" in past.stdout
+
+
+def test_the_merge_route_lets_a_maintainer_s_merge_comment_through(merge_route):
+    """The done-when: a maintainer's plain comment is the only approval, and no override."""
+    view = a_view(AUTHOR, a_comment(REVIEWER, "Rebase and merge", created_at=2000),
+                  tip=merge_route.tip)
+    view["tip_at"] = 1000
+    past = run_merge(merge_route, view)
+
+    assert "REFUSED" not in past.stdout, past.stdout + past.stderr
     assert past.returncode == 1 and "CONFLICT" in past.stdout
 
 

@@ -35,10 +35,13 @@ retracted by a different key, and `approved` beside `stale` is a legible history
 
 The verdict is read from the **PR root**, not from the board. A reviewer publishes its
 verdict as a NIP-22 kind-1111 comment on the PR (root `E` = the PR id), and the newest one
-wins. The board card is the queue; the PR is the record. A reader who never sees the board
-still sees the verdict the label is derived from, and a verdict the reviewer recorded on
-the card but never published leaves the label where it is rather than inventing a state the
-PR's own readers cannot check.
+wins. A comment states that verdict either with a `Verdict:` line or with nothing but a
+bare approval or refusal phrase (`Rebase and merge`, `LGTM`, `don't merge`); a permitted
+reviewer's plain word is an approval or a refusal on its own. The board card is the queue;
+the PR is the record. A reader who never sees the board still sees the verdict the label
+is derived from, and a verdict the reviewer recorded on the card but never published
+leaves the label where it is rather than inventing a state the PR's own readers cannot
+check.
 
 Three things about the format were measured against ngit 3.0.5 rather than assumed, because
 each one decides how the bridge must publish:
@@ -142,6 +145,26 @@ TIP_LINE = "Tip:"
 _VERDICT_LINE = re.compile(
     r"^\s*(?:#+\s*)?\**\s*verdict\s*\**\s*:?\s*\**\s*(?P<rest>.*)$", re.IGNORECASE)
 
+#: A `Tip:` line names the revision a verdict covers; a bare phrase ignores it when reading
+#: the words of the comment.
+_TIP_LINE = re.compile(r"^\s*tip\s*:", re.IGNORECASE)
+
+#: Bare phrases a permitted reviewer may comment instead of writing a `Verdict:` line. The
+#: whole body (minus an optional `Tip:` line) has to be one of these after normalisation:
+#: a paragraph that merely contains "merge" is prose, not a verdict. Refusals are listed
+#: explicitly so a comment saying "don't merge" or "not yet" blocks rather than falls back
+#: to an earlier approval.
+APPROVAL_PHRASES = frozenset({
+    "approved", "approve", "lgtm", "merge", "rebase and merge", "merge it", "ship it",
+})
+REFUSAL_PHRASES = frozenset({
+    "changes-requested", "changes requested", "changes-needed", "changes needed",
+    "request changes", "requested changes",
+    "don't merge", "do not merge", "dont merge",
+    "don't merge yet", "do not merge yet", "dont merge yet",
+    "not yet", "hold", "hold off", "reject", "rejected", "needs work",
+})
+
 
 @dataclass(frozen=True)
 class Verdict:
@@ -171,6 +194,10 @@ class Verdict:
     #: Who signed the comment. The merge guard reads it: a verdict written by the PR's own
     #: author is not a second opinion, and publishing it as one would be a lie.
     author: str = ""
+    #: True when the comment said the word in a bare phrase ("Rebase and merge", "LGTM")
+    #: rather than in a `Verdict:` line. A plain phrase says yes or no without naming a
+    #: revision, so the guard applies the same revision rule it applies to a label.
+    plain: bool = False
 
 
 @dataclass(frozen=True)
@@ -449,15 +476,47 @@ def _classify(text: str) -> str:
     return ""
 
 
-def _verdict_in(body: str) -> Optional[str]:
-    """The verdict stated in one comment: a label, "" for a verdict we cannot read, or None.
+def _normalise_phrase(text: str) -> str:
+    """One line of prose as the phrase it says: case, whitespace and punctuation folded."""
+    folded = re.sub(r"\s+", " ", str(text or "").strip().lower()).replace("’", "'")
+    folded = folded.strip("\"'`*_ ")
+    folded = folded.rstrip(".,!?;:)}]\"'`*_ ")
+    return folded.strip()
+
+
+def _phrase_in(body: str) -> Optional[str]:
+    """The verdict a comment states as a bare phrase, or None for prose.
+
+    The whole body -- minus a `Tip:` line, which names a revision rather than saying the
+    word -- has to be the phrase. A review's reasoning, a preview link, or a reply starting
+    "Rebase is needed" is prose and stays ignored; only a comment that says yes or no and
+    nothing else becomes a verdict.
+    """
+    said = " ".join(line for line in str(body or "").splitlines()
+                    if line.strip() and not _TIP_LINE.match(line))
+    phrase = _normalise_phrase(said)
+    if not phrase:
+        return None
+    if phrase in APPROVAL_PHRASES:
+        return APPROVED
+    if phrase in REFUSAL_PHRASES:
+        return CHANGES_REQUESTED
+    return None
+
+
+def _stated(body: str) -> Optional[tuple[str, bool]]:
+    """A comment's verdict and whether it was a bare phrase, or None for prose.
 
     The three answers matter. None is "this comment is not a verdict" and the search moves
     on; "" is "this comment states a verdict and we cannot read it", which must stop the
     search -- otherwise an older verdict would be published over a newer one nobody parsed.
+    The boolean is True for a bare phrase ("Rebase and merge", "LGTM") and False for a
+    `Verdict:` line: only a phrase lacks a syntax that says a revision must be named.
 
-    Only the first few lines are searched: a review's prose contains both words sooner or
-    later ("not approved until ..."), so a whole-body search turns reasoning into a verdict.
+    Only the first few lines are searched for a `Verdict:` line: a review's prose contains
+    both words sooner or later ("not approved until ..."), so a whole-body search turns
+    reasoning into a verdict. A bare phrase is matched against the whole body instead, which
+    is what keeps a paragraph that mentions merging from becoming an approval.
     """
     lines = [line for line in (body or "").splitlines() if line.strip()][:6]
     for line in lines:
@@ -466,9 +525,23 @@ def _verdict_in(body: str) -> Optional[str]:
             continue
         verdict = _classify(found.group("rest"))
         if verdict:
-            return verdict
-        return ""
+            return verdict, False
+        return "", False
+    phrase = _phrase_in(body)
+    if phrase:
+        return phrase, True
     return None
+
+
+def _verdict_in(body: str) -> Optional[str]:
+    """The verdict stated in one comment: a label, "" for a verdict we cannot read, or None.
+
+    A comment is a verdict either because it carries a `Verdict:` line or because its whole
+    body (minus a `Tip:` line) is a bare approval or refusal phrase. Prose that is neither
+    stays None, so a preview link or a review's reasoning is never read as permission.
+    """
+    stated = _stated(body)
+    return None if stated is None else stated[0]
 
 
 def _author_hex(value: Any) -> str:
@@ -496,8 +569,9 @@ def newest_verdict(events: Iterable[Mapping[str, Any]],
     not outrank a newer one, and two comments stamped the same second need an order that
     does not depend on which relay answered first. Prose comments are skipped -- that is
     what lets a review's reasoning, and the bridge's own merge line, sit above a verdict
-    without erasing it. A verdict-looking line nobody can parse stops the search and comes
-    back marked unreadable.
+    without erasing it. A comment whose whole body is a bare approval or refusal phrase
+    ("Rebase and merge", "LGTM", "don't merge") states a verdict too, marked `plain`. A
+    verdict-looking line nobody can parse stops the search and comes back marked unreadable.
 
     `authors` is the reviewer allowlist. `None` means "this is a pure parse" and filters
     nothing -- the module's own tests use that shape. A sequence is the caller's configured
@@ -521,14 +595,16 @@ def newest_verdict(events: Iterable[Mapping[str, Any]],
     comments.sort(key=lambda event: (int(event.get("created_at") or 0),
                                      str(event.get("id") or "")), reverse=True)
     for event in comments:
-        stated = _verdict_in(str(event.get("content") or ""))
+        stated = _stated(str(event.get("content") or ""))
         if stated is None:
             continue
-        return Verdict(label=stated, event_id=str(event.get("id") or ""),
+        label, plain = stated
+        return Verdict(label=label, event_id=str(event.get("id") or ""),
                        created_at=int(event.get("created_at") or 0),
-                       relay=str(event.get("relay") or ""), readable=bool(stated),
-                       body=str(event.get("content") or "") if stated else "",
-                       author=_author_hex(event.get("pubkey") or event.get("author")))
+                       relay=str(event.get("relay") or ""), readable=bool(label),
+                       body=str(event.get("content") or "") if label else "",
+                       author=_author_hex(event.get("pubkey") or event.get("author")),
+                       plain=plain and bool(label))
     return None
 
 
@@ -560,17 +636,19 @@ def verdict_history(events: Iterable[Mapping[str, Any]],
                                     or _author_hex(event.get("pubkey")) not in allowed):
             continue
         body = str(event.get("content") or "")
-        stated = _verdict_in(body)
+        stated = _stated(body)
         if stated is None:
             continue
+        label, plain = stated
         event_id = str(event.get("id") or "")
         if not event_id or event_id in found:
             continue
         found[event_id] = Verdict(
-            label=stated, event_id=event_id,
+            label=label, event_id=event_id,
             created_at=int(event.get("created_at") or 0),
-            relay=str(event.get("relay") or ""), readable=bool(stated),
-            body=body if stated else "", author=_author_hex(event.get("pubkey")))
+            relay=str(event.get("relay") or ""), readable=bool(label),
+            body=body if label else "", author=_author_hex(event.get("pubkey")),
+            plain=plain and bool(label))
     return tuple(sorted(found.values(),
                         key=lambda verdict: (verdict.created_at, verdict.event_id),
                         reverse=True))
