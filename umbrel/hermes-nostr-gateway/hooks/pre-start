@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Before the containers start: make sure the gateway has an identity, and that the
+# directory its socket lives in exists inside Hermes Agent's data folder.
+#
+# The daemon refuses to start without a key, and nothing in the image can generate one
+# without baking a key into an image. So a fresh install generates its own 32-byte Nostr
+# key once, here, into the gateway's data folder — the file survives restarts, updates
+# and backups, and is never printed.
+#
+# The socket directory is Hermes's own ~/.local/state/hermes-nostr-gateway: the Nostr
+# plugin's default socket path when HOME=/opt/data in the Hermes Agent container. The
+# gateway mounts Hermes's data folder at /hermes-agent and puts the socket there, so the
+# plugin finds the daemon with no configuration at all. The hook runs as root, the
+# containers run as 1000:1000, so what it creates is handed to that uid.
+set -euo pipefail
+
+APP_DIR="${APP_DATA_DIR:-$(readlink -f "$(dirname "${BASH_SOURCE[0]}")/..")}"
+DATA_DIR="${APP_DATA_ROOT:-${APP_DIR}/data}"
+GATEWAY_DIR="${DATA_DIR}/gateway"
+IDENTITY_DIR="${GATEWAY_DIR}/identity"
+HERMES_DATA_DIR="${APP_HERMES_AGENT_DATA_DIR:-${UMBREL_ROOT:-/home/umbrel/umbrel}/app-data/hermes-agent/data/hermes}"
+HERMES_SOCKET_DIR="${HERMES_DATA_DIR}/.local/state/hermes-nostr-gateway"
+
+mkdir -p "${GATEWAY_DIR}" "${IDENTITY_DIR}" "${HERMES_SOCKET_DIR}"
+
+if [ ! -s "${IDENTITY_DIR}/secret.json" ]; then
+  umask 077
+  key="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+  printf '{"secret_key_hex": "%s"}\n' "${key}" > "${IDENTITY_DIR}/secret.json.tmp"
+  chmod 600 "${IDENTITY_DIR}/secret.json.tmp"
+  mv "${IDENTITY_DIR}/secret.json.tmp" "${IDENTITY_DIR}/secret.json"
+  unset key
+fi
+
+if [ "$(id -u)" = 0 ]; then
+  chown 1000:1000 "${GATEWAY_DIR}" "${IDENTITY_DIR}" "${HERMES_SOCKET_DIR}" 2>/dev/null || true
+  chown -R 1000:1000 "${IDENTITY_DIR}" 2>/dev/null || true
+fi

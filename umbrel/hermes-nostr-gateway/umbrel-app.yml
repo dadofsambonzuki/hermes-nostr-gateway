@@ -1,0 +1,41 @@
+manifestVersion: 1
+id: hermes-nostr-gateway
+storage:
+  dataRoot: data
+category: ai
+name: Hermes Nostr Gateway
+version: "0.1.0"
+tagline: Nostr DMs and mentions for Hermes Agent
+description: >-
+  Hermes Nostr Gateway gives Hermes Agent a Nostr address of its own. Direct messages,
+  mentions and replies that people send to that address arrive in Hermes as ordinary
+  chats, and the agent answers them there.
+
+
+  Install Hermes Agent first. This app adds the gateway beside it: it holds the Nostr key,
+  talks to the relays, and passes what is addressed to your agent across to Hermes.
+
+
+  Open the app's page to add your own Nostr address — only the addresses you list can
+  message your agent, and everyone else is refused before the agent ever sees them. The
+  page also shows the gateway's address to share and whether Hermes Agent has its Nostr
+  plugin yet.
+
+
+  Then install the Nostr plugin in Hermes Agent (Hermes Market → Plugins → Nostr): the two
+  find each other, and nothing needs a terminal.
+releaseNotes: ""
+developer: Nathan Day
+website: https://github.com/dadofsambonzuki/hermes-nostr-gateway
+dependencies:
+  - hermes-agent
+repo: https://github.com/dadofsambonzuki/hermes-nostr-gateway
+support: https://github.com/dadofsambonzuki/hermes-nostr-gateway/issues
+port: 8137
+gallery: []
+path: ""
+defaultUsername: "admin"
+deterministicPassword: true
+submitter: Nathan Day
+# Set to the pull request URL when the submission PR is opened (see umbrel/README.md).
+submission: ""

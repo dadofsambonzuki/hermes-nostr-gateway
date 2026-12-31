@@ -2164,3 +2164,74 @@ can render it according to its own logic. A link row missing its stored `nevent`
 renderable line; a value that is not an event id is printed as-is rather than invented. The
 repository is an addressable event, so a reference to it would be an `naddr`; these notices are
 about a specific issue (1621) or PR (1618) event, so `nevent` is the form they use.
+
+## The Umbrel package is the app's own image, one dependency, and Hermes's own socket
+
+`umbrel/hermes-nostr-gateway/` is the official App Store package, kept in this repository
+because it encodes two facts about the code that must change with it: the socket path the
+Hermes plugin uses, and the policy a fresh install starts with. `tests/test_umbrel_package.py`
+pins both, so moving either side fails the suite instead of quietly disagreeing on an Umbrel.
+
+**One dependency, no second Hermes.** `dependencies: [hermes-agent]` names the app that is
+already in the store instead of bundling a Hermes of this app's own. The Hermes Agent app is
+where the owner's agents, chats and models live; Murmur bundles its built-in Hermes because
+Murmur *is* a chat face, while this app is a transport. Umbrel requires the dependency first
+and sources its `exports.sh` before this app's environment, which is how the package learns
+where Hermes's data folder is: the submission carries one line in `hermes-agent/exports.sh`
+(`export APP_HERMES_AGENT_DATA_DIR="${EXPORTS_APP_DATA_DIR}/hermes"`, the shape
+`namecoin/exports.sh` uses for `APP_NAMECOIN_DATA_DIR`). Hard-coding
+`${UMBREL_ROOT}/app-data/hermes-agent/data/hermes` would break as soon as the owner moves
+the Hermes app's data to another disk.
+
+**The socket is at the plugin's default, so nothing is typed.** The gateway mounts Hermes's
+data folder (`/opt/data` in the Hermes container) at `/hermes-agent` and sets its socket to
+`/hermes-agent/.local/state/hermes-nostr-gateway/gateway.sock`. That is exactly
+`DEFAULT_SOCKET` in `integrations/hermes-plugin/adapter.py` (`~/.local/state/hermes-nostr-gateway/gateway.sock`)
+resolved with the Hermes container's `HOME=/opt/data` (upstream's `useradd -d /opt/data`,
+and `docker/main-wrapper.sh` exports it). The Nostr plugin — installed from Hermes's own
+plugin catalog in the Hermes Agent app, never written into Hermes's tree by this package —
+therefore connects to the daemon with no path configured anywhere. It still works across
+the two containers because both run as uid 1000 (the gateway image's user is 1000; umbrelOS
+remaps Hermes's user to 1000), so the `SO_PEERCRED` check passes and the `0600` socket is
+readable by the peer it checks. The web service mounts Hermes's folder read-only, only to
+report whether the plugin is installed (`plugins/nostr/`).
+
+**The browser face is a separate process.** The App Store requires an app to open in a
+browser and an Umbrel owner has no shell; the daemon has no network listener by design. So
+`hng web` (`status_page.py`) runs as its own compose service from the same image behind
+app_proxy: it renders the same health frame `hng health --json` prints (falling back to the
+store's history labelled `daemon: false`), the gateway's npub, the plugin state, and the
+operator npubs; its only write is `groups.operator` in the shipped config, behind its own
+HTTP Basic login plus a per-process CSRF token. It builds no Gateway and starts no relay
+worker. Why not a route on the daemon: an HTTP listener on the process that holds the
+identity key and the relays would widen the thing the socket-only posture exists to keep
+narrow.
+
+**The page guards itself, not only through the proxy.** umbreld puts every app on the shared
+`umbrel_main_network`, and app_proxy's login covers browser traffic on the host route only:
+any peer app container can reach `hermes-nostr-gateway_web_1:8099` directly. The setting the
+page edits *is* the gateway's trust boundary — the operator group is what gets
+`authority: instructions` — and a CSRF token is not a credential (`GET /` returns it to
+anyone). The manifest therefore declares `defaultUsername: "admin"` and
+`deterministicPassword: true` (Umbrel shows the owner the per-install `APP_PASSWORD`),
+compose passes `${APP_PASSWORD}` as `HNG_WEB_PASSWORD`, and `hng web` requires HTTP Basic
+auth — constant-time compare, 401 with `WWW-Authenticate` before any route renders or writes
+— whenever that variable is set; the CSRF gate stays on top. Unset, a plain local `hng web`
+on loopback behaves as before. That follows the App Store standard: the shared Docker
+network is untrusted, and "no host-published port" is not the protection for an admin API.
+
+**Identity is generated once, as a key — not derived.** `hooks/pre-start` writes a 32-byte
+Nostr key to `${APP_DATA_DIR}/data/gateway/identity/secret.json` on first start and leaves
+it alone afterwards. `APP_SEED`/`derive_entropy` are for local app secrets, not for
+cryptocurrency keys. The shipped `data/gateway/config.yaml` follows `nostr-relay`'s shape
+(committed config under `data/`, seeded on install): paths on the volume, `socket:` at the
+Hermes-side path, three public relays, `groups.operator: []`, and `config.example.yaml`'s
+policy set — stranger refusal first, then operator DMs, mentions and reactions — so a fresh
+install refuses everyone until the owner adds their npub on the page.
+
+**What is left is outside the repository.** The package is complete but cannot be submitted
+until a public multi-architecture image exists: the App Store lint wants a
+`tag@sha256:<digest>` manifest for linux/amd64 and linux/arm64, and the patched `nostr-sdk`
+wheel the Dockerfile pins is published only for x86_64. `umbrel/README.md` lists the
+publish, pin, lint and PR steps and the two values (image digest, submission URL) that
+exist only at submission; `docs/umbrel.md` is the design.

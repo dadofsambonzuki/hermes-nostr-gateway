@@ -7,3 +7,5 @@ __pycache__/
 *.db-shm
 config.local.yaml
 config.yaml
+# The live config is never tracked; the one the Umbrel package ships is part of the package.
+!umbrel/hermes-nostr-gateway/data/gateway/config.yaml

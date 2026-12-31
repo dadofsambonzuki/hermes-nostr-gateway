@@ -564,6 +564,16 @@ the config, store, media cache and socket, and the identity secret at
 when the host user that owns those files is not 1000. The entrypoint is `hng`, so
 `docker run <image> status` is a one-off check and the default argument is `serve`.
 
+## Umbrel
+
+`umbrel/hermes-nostr-gateway/` is the official Umbrel App Store package, depending on the
+`hermes-agent` app: the daemon and `hng web` (the status and setup page behind Umbrel's
+`app_proxy`, with its own HTTP Basic login from the per-install app password) from the same
+image, with the control socket placed inside Hermes's own data
+folder where its Nostr plugin looks by default. The design is in
+[`docs/umbrel.md`](docs/umbrel.md) and the submission runbook — including the image and
+arm64 wheel the store PR still needs — in [`umbrel/README.md`](umbrel/README.md).
+
 ## Docs
 
 | | |
@@ -575,6 +585,7 @@ when the host user that owns those files is not 1000. The entrypoint is `hng`, s
 | [`docs/deps.md`](docs/deps.md) | the Deps Bot: daily scan, per-package proposals, gates, cards and the merge reconcile |
 | [`docs/previews.md`](docs/previews.md) | PR previews: static builds, capability URLs, isolation and the preview server |
 | [`docs/marmot-ownership.md`](docs/marmot-ownership.md) | the one-owner rule and the flip |
+| [`docs/umbrel.md`](docs/umbrel.md) | the Umbrel app: the Hermes dependency, the Hermes-side socket, the status page |
 | [`docs/publish.md`](docs/publish.md) | the write path and its retry guarantees |
 | [`docs/transport-pool.md`](docs/transport-pool.md) | the read path: one client, one subscription per filter |
 | [`docs/store-writes.md`](docs/store-writes.md) | WAL, batching, and the measured latency |

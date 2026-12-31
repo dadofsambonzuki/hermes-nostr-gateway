@@ -1,0 +1,13 @@
+diff --git a/hermes-agent/exports.sh b/hermes-agent/exports.sh
+index 1decc2e..57203f1 100644
+--- a/hermes-agent/exports.sh
++++ b/hermes-agent/exports.sh
+@@ -2,3 +2,8 @@
+ # same identifier, so both apps have it without depending on each other. umbrelOS 1.x sources
+ # every app's exports.sh for every app: both define this one name, to the same value.
+ export APP_HERMES_AGENT_WEBAPP_KEY="$(derive_entropy "app-hermes-agent-seed-webapp-key")"
++
++# Hermes's home (/opt/data in the container), for apps that depend on this one. The Nostr
++# gateway mounts it to keep its control socket where Hermes's Nostr plugin looks by default
++# (~/.local/state/hermes-nostr-gateway/gateway.sock).
++export APP_HERMES_AGENT_DATA_DIR="${EXPORTS_APP_DATA_DIR}/hermes"
