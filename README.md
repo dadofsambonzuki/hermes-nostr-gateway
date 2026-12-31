@@ -7,48 +7,27 @@ workflow that turns a repository into cards and merges, and the bot helpers that
 
 **Comms.** Every Nostr surface — DMs, public mentions, Concord communities, Marmot groups, Iris
 Chat conversations — arrives on one local socket as one event stream, and one policy decides
-what is worth waking an agent for.
+what is worth waking an agent for. A message is live: it is decided one at a time, and a failure
+touches only that message.
 
 **The ngit-kanban workflow.** A channel's NIP-34 repository is read to a cursor and reconciled
 into that channel's board and notices: an issue becomes a task, a PR becomes a review card, a
 verdict opens a fix card or finishes it, a merge closes it. **The card is the queue, the PR is
-the record.**
+the record.** It is batch work: a pass stops at the event it could not deal with, and the next
+pass carries on from the cursor.
 
 **Bot helpers.** Two roles with identities of their own work that queue: the **review bot**
-writes the verdict on a PR's review card (the bridge publishes it on the PR as a signed kind-1111
-comment) and the **Deps Bot** scans the repositories daily and pushes one `pr/deps-*` proposal
-per vulnerable package, each with its review card. Neither merges — the merge is the operator's.
-See "Bots and roles".
+writes the verdict on a PR's review card (the ngit pass publishes it on the PR as a signed
+kind-1111 comment) and the **Deps Bot** scans the repositories daily and pushes one `pr/deps-*`
+proposal per vulnerable package, each with its review card. Neither merges — the merge is the
+operator's. See "Bots and roles".
 
-## Two engines
-
-**Planes are live.** A message arrives, policy decides, a frame goes to Hermes — one message at a
-time, over one socket. A digest batch arrives the same way. A plane fails **per message**: one
-message can be blocked by policy, dropped, or left undelivered and replayed when the adapter
-reconnects, and nothing else waits on it.
-
-**Bridges are batch.** A scheduled pass reads repository events to a cursor and reconciles them into
-kanban tasks and channel notices. Their durable state is their own — links, cursors, an outbox —
-so a pass can stop halfway and the next one carries on. A bridge fails **per pass**: the cursor
-stays behind the first event it could not deal with, an undelivered notice stays queued, and a
-board that is locked or missing is reported as that pass's error rather than a silent gap.
-
-| | **planes** | **bridges** |
-|---|---|---|
-| triggered by | a message arriving | a timer tick |
-| rhythm | one message at a time, live | batch, up to a cursor |
-| writes to | the socket (`message`, `blocked`, `delivery`) | kanban tasks, channel notices |
-| state | the store, replayed on reconnect | links, cursors and an outbox of its own |
-| fails | per message | per pass |
-
-Both run on one spine: the same `identity`, the same `relays`, the same `control` pane and the same
-`concord.projects` mapping — channel → checkout → project → board. What they do not share is the
-message policy: a bridge event is not a message, so nothing scores its reach or authority, and
-whether an issue author's work is queued is that pane's `trusted_npubs` (in *Bridges*, below), not
-a verdict on a message. A second home for the bridge would mean a second identity, a second relay
-set and a second copy of that map, which is why the two live in one repository. That is a decision,
-with the invariants that keep the two engines apart, recorded as "The gateway is a bridge as well
-as a pump" in [`docs/decisions.md`](docs/decisions.md#the-gateway-is-a-bridge-as-well-as-a-pump).
+All three run on one spine: the same `identity`, the same `relays`, the same `control` pane and
+the same `concord.projects` mapping — channel → checkout → project → board. What the workflow
+does not share is the message policy: an issue is not a message, so nothing scores its reach or
+authority, and whether an issue author's work is queued is `control.trusted_npubs`, not a verdict
+on a message. The invariants that keep the live planes and the batch passes apart are recorded in
+[`docs/decisions.md`](docs/decisions.md#the-gateway-is-a-bridge-as-well-as-a-pump).
 
 ## Planes
 
@@ -173,12 +152,11 @@ instructions` and `reach: immediate`** can use them: anyone else's prefix is sto
 typed and reaches the agent as data, because a stranger must not be able to queue work or steer a
 turn by typing a word.
 
-## Bridges: the work half
+## The ngit-kanban workflow
 
-The bridge in this repository is the ngit one. `hng ngit sync --channel <conversation>` reads a
-channel's NIP-34 repository to a cursor and reconciles what it finds into that channel's board and
-that channel; the conversation is the only address a pass needs, because `concord.projects`
-supplies the checkout and the board:
+`hng ngit sync --channel <conversation>` reads a channel's NIP-34 repository to a cursor and
+reconciles what it finds into that channel's board and that channel; the conversation is the
+only address a pass needs, because `concord.projects` supplies the checkout and the board:
 
 | event | becomes |
 |---|---|
@@ -196,8 +174,8 @@ aimed at the bot. `ready_label: ""` restores the older rule (a trusted author's 
 `ready` on sight; anyone else's is `blocked` and asked about, answered with
 `hng ngit answer <task-id|nevent> --yes|--no --by <npub>`).
 
-A verdict the pass has already gone past — one that arrived while the bridge was down, or before
-the bridge applied verdicts to cards — is read again by `hng ngit reconcile --channel
+A verdict the pass has already gone past — one that arrived while the pass was down, or before
+the pass applied verdicts to cards — is read again by `hng ngit reconcile --channel
 <conversation>`, which applies it to the card parked on it: `approved` finishes the card,
 `changes-requested` queues the fix card its verdict asks for. `--dry-run` names every card and the
 transition first, and a second run moves nothing.
@@ -222,9 +200,9 @@ review card stays parked on the verdict and a revision reopens it for the fixed 
 this instance speaks for are queued (`ngit.owns`, default: its own identity), and
 `ngit.review_fix_assignee` picks the profile that fixes them instead of `ngit.assignee`.
 
-A PR's review task ends in a verdict — the reviewer writes it once, on the task, and the bridge
+A PR's review task ends in a verdict — the reviewer writes it once, on the task, and the pass
 publishes it on the PR itself as a kind-1111 comment signed by the review identity, with one line
-in the channel; it never merges, and the merge event closes the task. The bridge chooses no model
+in the channel; it never merges, and the merge event closes the task. The pass chooses no model
 for it: the board's default, then the assignee profile's own model, decides, and one task can be
 moved with `hermes kanban set-model`. A bot host points `review_assignee` at the review role's own
 profile and `ngit.review_secret_file` at its key — see "Bot identities and profiles" in
@@ -261,7 +239,7 @@ two from becoming three state machines for one fact.
 - **`done` requires applied, or an approval.** A card that reviews a PR is finished by the merge,
   or by the reviewer's approving verdict on the PR — never by a worker's word. An approved PR is
   a finished card and an unmerged PR: the merge is still the operator's. *Applied* is the status
-  record or the content: `ngit pr apply` re-signs the commits, so the bridge compares patch ids
+  record or the content: `ngit pr apply` re-signs the commits, so the pass compares patch ids
   with `master` (`applied.py`) and a PR whose patches are already in finishes its card even when
   no status event names it.
 - **A merge requires the card finished.** The route reads the card before it applies anything and
@@ -290,7 +268,7 @@ profiles" in [`docs/ngit-bridge.md`](docs/ngit-bridge.md).
 | **review** | The verdict on a PR's review card: `approved` finishes the card, `changes-requested` opens a fix card; written once on the card and published on the PR as a kind-1111 comment signed by the review identity. It never merges. | `ngit.review_assignee: review`, `ngit.review_secret_file` |
 | **deps** | `hng deps run` on its daily timer: scan each repository, bump the minimum for each finding at or above `min_severity`, run the repo's gates, and push one `pr/deps-<ecosystem>-<package>` proposal per vulnerable package, each with its review card. | the `deps:` block, `deploy/nostr-deps.service` and `.timer` — [`docs/deps.md`](docs/deps.md) |
 
-Both end in the same queue the ngit bridge runs:
+Both end in the same queue the ngit workflow runs:
 
 ```
 issue ──▶ card ──▶ branch ──▶ PR ──▶ review card ──▶ verdict ──▶ approved: card done (operator merges)
@@ -382,7 +360,7 @@ long-running daemon a destination stays addressable until the next restart, so t
 
 The work half queues onto a **kanban board**, so the install is not finished until Hermes has the
 plugin that renders it. `plugins.enabled` in `~/.hermes/config.yaml` must include `kanban`; a
-`hermes` install without it queues work nobody can see — the cards exist, the bridge behaves, and
+`hermes` install without it queues work nobody can see — the cards exist, the pass behaves, and
 the dashboard has no tab to show them. The board is then at `/kanban` on the dashboard, which is
 the operator's view: which profile is running what, and which cards are waiting on a decision.
 
@@ -451,7 +429,7 @@ the board and appears on the PR, so a reader of either one sees the same thing.
   answers. The trade is stated in `docs/decisions.md`, "A thread is its own session when the
   channel says so": tight context and no cross-talk, at the cost of channel-wide awareness.
   `hng status` prints the posture and every live thread session by id.
-- **`ngit`** — the bridge, a sibling block rather than a corner of Concord: `assignee`, `reviews`,
+- **`ngit`** — the ngit-kanban workflow, a sibling block rather than a corner of Concord: `assignee`, `reviews`,
   `review_assignee`, `relays`, `lookback_hours`, `sweep_hours`, `issues`, `prs`, `priority`,
   `max_new`, `max_prs`, `labels`, `ready_label`, `mentions`, `mention_assignee`,
   `reply_secret_file`, `previews` (`previews_root`, `previews_listen`, and the per-repo
@@ -478,7 +456,7 @@ every read relay dead or refused, which means nothing is delivering — not on a
 `--json` gives either as a frame for a script, `--check` exits non-zero on a down relay, an
 unreachable daemon or a degraded plane, and `--quiet-minutes` sets the silence window.
 
-**The bridge** is a systemd timer pass per channel (`deploy/hermes-nostr-gateway-ngit@.timer`),
+**The ngit pass** is a systemd timer pass per channel (`deploy/hermes-nostr-gateway-ngit@.timer`),
 staggered so two passes do not reach for the same board at the same moment. The two units ship as
 a template pair; `docs/ngit-bridge.md`, "Running it", has the install and the cutover. One instance
 per mapped channel id:
@@ -492,7 +470,7 @@ way: the unit carries `LoadCredential=nostr_secret:...`, which a user crontab ca
 is still counted by `hng doctor` for a host that prefers one, but it only works with
 `identity.secret_file`.
 
-The bridge shells out to `ngit`, so that binary is a pinned dependency: a version at or above
+The pass shells out to `ngit`, so that binary is a pinned dependency: a version at or above
 **3.0.4** must be on `PATH` (the same floor `hng doctor` checks and names, with the install hint).
 A missing or older binary fails at the preflight of `hng ngit sync`, before any pass work — and
 after the configuration has been checked, because a bad config does not depend on what is
@@ -593,7 +571,7 @@ when the host user that owns those files is not 1000. The entrypoint is `hng`, s
 | [`docs/gateway-spec.md`](docs/gateway-spec.md) | planes, relay policy, socket API and trust model — the design |
 | [`docs/decisions.md`](docs/decisions.md) | calls already made, and why |
 | [`docs/queue-and-prs.md`](docs/queue-and-prs.md) | the card is the queue, the PR is the record: statuses, transitions, and what enforces each rule |
-| [`docs/ngit-bridge.md`](docs/ngit-bridge.md) | the bridge: issues as work, PRs signalled in a channel, the verdict and the roles |
+| [`docs/ngit-bridge.md`](docs/ngit-bridge.md) | the ngit-kanban workflow: issues as work, PRs, the verdict and the roles |
 | [`docs/deps.md`](docs/deps.md) | the Deps Bot: daily scan, per-package proposals, gates, cards and the merge reconcile |
 | [`docs/previews.md`](docs/previews.md) | PR previews: static builds, capability URLs, isolation and the preview server |
 | [`docs/marmot-ownership.md`](docs/marmot-ownership.md) | the one-owner rule and the flip |
