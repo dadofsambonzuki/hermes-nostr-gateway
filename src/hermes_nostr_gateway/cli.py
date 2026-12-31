@@ -762,13 +762,15 @@ def cmd_web(args) -> int:
     """The packaged app's status and setup page over HTTP (see status_page.py).
 
     A separate process from the daemon on purpose: the daemon keeps its socket-only
-    posture and this is the one listener, bound to loopback by default and put behind
-    the app's login proxy by the package's compose file.
+    posture and this is the one listener, bound to loopback by default. When
+    `HNG_WEB_PASSWORD` is set (the package passes Umbrel's per-install `APP_PASSWORD`)
+    every route requires HTTP Basic auth, so the page is guarded by itself and not only
+    by the app proxy in front of it; unset keeps a plain local `hng web` open.
     """
     import logging
     import signal
 
-    from .status_page import StatusServer, parse_listen
+    from .status_page import ENV_WEB_PASSWORD, StatusServer, credentials_from_env, parse_listen
 
     configure_logging(verbose=getattr(args, "verbose", False))
     cfg = load_config(args.config)
@@ -782,6 +784,10 @@ def cmd_web(args) -> int:
     except ValueError as exc:
         print(f"refusing to start: {exc}", file=sys.stderr)
         return 2
+    username, web_password = credentials_from_env()
+    if web_password is None and host not in ("127.0.0.1", "localhost", "::1"):
+        print(f"warning: hng web is listening on {host} without a password; "
+              f"set {ENV_WEB_PASSWORD} to require HTTP Basic auth", file=sys.stderr)
     hermes_home_text = str(getattr(args, "hermes_home", None)
                           or os.environ.get("HNG_HERMES_HOME") or "").strip()
     hermes_home = Path(os.path.expanduser(hermes_home_text)) if hermes_home_text else None
@@ -790,7 +796,8 @@ def cmd_web(args) -> int:
         return await health_frame(cfg, socket_path, quiet_minutes=args.quiet_minutes)
 
     server = StatusServer(provider, config_path=config_path, hermes_home=hermes_home,
-                          host=host, port=port)
+                          host=host, port=port, username=username,
+                          password=web_password)
 
     async def run() -> None:
         await server.start()
@@ -3135,7 +3142,8 @@ def main(argv: list[str] | None = None) -> int:
     p_health.set_defaults(func=cmd_health)
 
     p_web = sub.add_parser(
-        "web", help="status and setup page (HTTP) for the packaged app, behind its proxy")
+        "web", help="status and setup page (HTTP) for the packaged app; Basic auth when "
+                    "HNG_WEB_PASSWORD is set")
     p_web.add_argument("--listen", default="127.0.0.1:8099",
                        help="host:port to bind (default 127.0.0.1:8099)")
     p_web.add_argument("--socket", default=None, help="daemon socket override")

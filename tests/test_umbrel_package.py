@@ -31,6 +31,7 @@ from hermes_nostr_gateway.cli import normalise_groups
 from hermes_nostr_gateway.crypto import npub_encode, parse_secret, pubkey_from_secret
 from hermes_nostr_gateway.policy import Policy
 from hermes_nostr_gateway.server import socket_path_problem
+from hermes_nostr_gateway.status_page import DEFAULT_WEB_USERNAME
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "umbrel" / "hermes-nostr-gateway"
@@ -112,6 +113,15 @@ def test_the_manifest_version_is_the_project_version(manifest, version):
     assert manifest["version"] == version
 
 
+def test_the_manifest_shows_the_owner_the_pages_own_login(manifest):
+    """The page requires HTTP Basic auth (admin / APP_PASSWORD); deterministicPassword
+    makes Umbrel display that per-install password in the app's details."""
+    assert manifest["defaultUsername"] == DEFAULT_WEB_USERNAME
+    assert manifest["deterministicPassword"] is True
+    assert not manifest.get("defaultPassword"), (
+        "the password is the per-install APP_PASSWORD, never a literal in the manifest")
+
+
 def test_submission_is_empty_until_the_pull_request_exists(manifest):
     """It is filled at submission; the package README says when and with what."""
     submission = manifest["submission"]
@@ -151,6 +161,17 @@ def test_the_web_service_is_the_status_page_behind_the_proxy(services):
     assert web["command"] == ["web", "--listen", "0.0.0.0:8099"]
     assert web["environment"]["HNG_CONFIG"] == f"{VOLUME}/config.yaml"
     assert web["environment"]["HNG_HERMES_HOME"] == HERMES_MOUNT
+
+
+def test_the_web_service_authenticates_itself_with_the_app_password(services, manifest):
+    """The page's Basic auth is the guard on Umbrel's shared network: app_proxy's login
+    only covers browser traffic through the host gateway, not container-to-container."""
+    web = services["web"]
+    assert web["environment"]["HNG_WEB_USERNAME"] == manifest["defaultUsername"]
+    assert web["environment"]["HNG_WEB_PASSWORD"] == "${APP_PASSWORD}", (
+        "the page enforces the per-install APP_PASSWORD itself")
+    assert "HNG_WEB_PASSWORD" not in services["gateway"]["environment"], (
+        "only the browser face serves HTTP; the daemon keeps its socket-only posture")
 
 
 def test_state_is_a_volume_and_the_hermes_folder_is_the_dependency_export(services):

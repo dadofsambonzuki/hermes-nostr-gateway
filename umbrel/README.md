@@ -24,7 +24,10 @@ is a separate service — is in [`docs/umbrel.md`](../docs/umbrel.md).
   (`hooks/pre-start`).
 * `web` runs `hng web` and is what `app_proxy` opens: the status and setup page. It shows
   the gateway's npub, relay and plane health, whether Hermes Agent has the Nostr plugin,
-  and the one editable setting — the operator npubs (`groups.operator`).
+  and the one editable setting — the operator npubs (`groups.operator`). It also enforces
+  its own HTTP Basic login on every route — username `admin`, password the per-install
+  `APP_PASSWORD` Umbrel shows in the app's details (`deterministicPassword: true`) — so it
+  is guarded independently of `app_proxy` on Umbrel's shared Docker network.
 * Hermes Agent's data folder (`/opt/data` in its container) is mounted at `/hermes-agent`
   and the socket is written where the Nostr plugin looks by default:
   `~/.local/state/hermes-nostr-gateway/gateway.sock`. Both containers run as 1000:1000,
@@ -116,7 +119,9 @@ list survived.
 >   from the repository's `Dockerfile` for linux/amd64 and linux/arm64.
 > - **How it opens:** `app_proxy` → `web` (`hng web`), a status and setup page: health
 >   verdict, the gateway's npub, Hermes plugin state, relay/plane tables, and a form for
->   the operator npubs.
+>   the operator npubs. The page also requires HTTP Basic auth (`admin` and the per-install
+>   `APP_PASSWORD` Umbrel displays, via `deterministicPassword: true`), so it is guarded
+>   independently of `app_proxy` on the shared Docker network.
 > - **Dependency contract:** the gateway mounts `${APP_HERMES_AGENT_DATA_DIR}` (exported
 >   by the `hermes-agent/exports.sh` change) at `/hermes-agent` and writes its control
 >   socket to `~/.local/state/hermes-nostr-gateway/gateway.sock` inside Hermes's home, the

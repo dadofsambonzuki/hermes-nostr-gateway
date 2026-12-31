@@ -62,16 +62,20 @@ daemon deliberately has no HTTP listener, so the package runs a second service f
 same image:
 
 ```
-app_proxy → web   (hng web --listen 0.0.0.0:8099, behind Umbrel's login proxy)
+app_proxy → web   (hng web --listen 0.0.0.0:8099; HTTP Basic auth from APP_PASSWORD)
              gateway (hng serve)
 ```
 
-`hng web` (`src/hermes_nostr_gateway/status_page.py`) serves one page and one JSON route:
+`hng web` (`src/hermes_nostr_gateway/status_page.py`) serves one page and one JSON route.
+When `HNG_WEB_PASSWORD` is set — the package always sets it, from Umbrel's per-install
+`APP_PASSWORD` — every route requires HTTP Basic auth first, with the manifest's
+`defaultUsername` (`admin`) and that password (which `deterministicPassword: true` makes
+Umbrel show the owner):
 
 * `GET /` — the same `health` frame `hng health --json` prints (verdict, summary, per-plane
   and per-relay verdicts), the gateway's own npub, whether Hermes has the Nostr plugin, and
   the operator npubs;
-* `GET /health.json` — that frame for a script or monitor;
+* `GET /health.json` — that frame for a script or monitor (same credentials);
 * `POST /setup` — the one write: the operator npubs, saved into `groups.operator` in the
   shipped config.
 
@@ -80,9 +84,20 @@ adapter on a local socket, and adding a TCP listener to it would widen the thing
 the identity key and the relays. `hng web` builds no Gateway and starts no relay worker; it
 asks the daemon's socket for its health frame (falling back to the store's history labelled
 `daemon: false`), reads the config, and writes only `groups.operator`. It never renders the
-identity secret or the rest of the config, and its form is behind Umbrel's login plus a
-per-process CSRF token. The daemon still reads policy at startup, so a save is followed by
-"restart the app" rather than pretending to hot-reload.
+identity secret or the rest of the config.
+
+**The page authenticates itself, and why it has to.** Umbrel's app gateway login only
+covers browser traffic through the host gateway: umbreld puts every installed app on the
+shared `umbrel_main_network`, so any peer app container can reach
+`hermes-nostr-gateway_web_1:8099` directly. The setting this page edits is the gateway's
+own trust boundary — only the operator npubs it lists may send instructions to the agent —
+and a per-process CSRF token is not a credential (`GET /` hands it to whoever asks). So the
+package passes Umbrel's per-install `APP_PASSWORD` as `HNG_WEB_PASSWORD` and `hng web`
+enforces HTTP Basic auth (constant-time compare; 401 with `WWW-Authenticate` before any
+route) on top of the CSRF token, following the App Store standard's "treat the shared
+Docker network as untrusted". With `HNG_WEB_PASSWORD` unset — a plain local `hng web`,
+bound to loopback by default — the page is open as before. The daemon still reads policy at
+startup, so a save is followed by "restart the app" rather than pretending to hot-reload.
 
 ## Identity: generated once, in the data volume
 

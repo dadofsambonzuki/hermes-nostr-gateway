@@ -10,6 +10,7 @@ health cannot be read.
 from __future__ import annotations
 
 import asyncio
+import base64
 import http.client
 import json
 import urllib.parse
@@ -23,6 +24,7 @@ from hermes_nostr_gateway.crypto import npub_encode
 from hermes_nostr_gateway.health import OK, Verdict, health_report
 from hermes_nostr_gateway.status_page import (
     StatusServer,
+    credentials_from_env,
     gateway_npub,
     operator_npubs,
     parse_listen,
@@ -95,6 +97,15 @@ def test_parse_listen_defaults_to_loopback_and_reads_host_port():
 def test_parse_listen_refuses_a_bad_value(value):
     with pytest.raises(ValueError):
         parse_listen(value)
+
+
+def test_credentials_from_env_defaults_to_admin_and_no_password():
+    assert credentials_from_env({}) == ("admin", None)
+    assert credentials_from_env({"HNG_WEB_PASSWORD": ""}) == ("admin", None)
+    assert credentials_from_env({"HNG_WEB_USERNAME": "ops"}) == ("ops", None)
+    assert credentials_from_env({"HNG_WEB_PASSWORD": "s3cret"}) == ("admin", "s3cret")
+    assert credentials_from_env({"HNG_WEB_PASSWORD": "s3cret",
+                                 "HNG_WEB_USERNAME": " ops "}) == ("ops", "s3cret")
 
 
 # -- the one write ------------------------------------------------------------
@@ -222,9 +233,11 @@ def fetch(port: int, path: str, method: str = "GET",
         connection.close()
 
 
-async def serve(health, config_path: Path, hermes_home: Path | None = None):
+async def serve(health, config_path: Path, hermes_home: Path | None = None, *,
+                username: str = "admin", password: str | None = None):
     server = StatusServer(health, config_path=config_path, hermes_home=hermes_home,
-                          host="127.0.0.1", port=0)
+                          host="127.0.0.1", port=0, username=username,
+                          password=password)
     await server.start()
     return server, server.address[1]
 
@@ -232,6 +245,11 @@ async def serve(health, config_path: Path, hermes_home: Path | None = None):
 def form(**fields: str) -> tuple[bytes, dict[str, str]]:
     return (urllib.parse.urlencode(fields).encode("utf-8"),
             {"Content-Type": "application/x-www-form-urlencoded"})
+
+
+def basic_auth(user: str, secret_value: str) -> dict[str, str]:
+    token = base64.b64encode(f"{user}:{secret_value}".encode("utf-8")).decode("ascii")
+    return {"Authorization": f"Basic {token}"}
 
 
 @pytest.mark.asyncio
@@ -305,6 +323,116 @@ async def test_the_setup_form_is_csrf_gated_and_the_only_write(config):
 
 
 @pytest.mark.asyncio
+async def test_a_configured_password_makes_every_route_require_basic_auth(config):
+    """A peer container on Umbrel's shared network can reach this port without app_proxy;
+    without the password it must not see the CSRF token or edit the operator list."""
+    secret_value = "correct-horse-battery-staple"
+
+    async def provider():
+        return health_frame()
+
+    server, port = await serve(provider, config, password=secret_value)
+    try:
+        for path, method in (("/", "GET"), ("/health.json", "GET"), ("/", "HEAD"),
+                             ("/favicon.ico", "GET"), ("/", "DELETE")):
+            status, headers, body = await asyncio.to_thread(fetch, port, path, method)
+            assert status == 401, (path, method)
+            assert headers["www-authenticate"].startswith("Basic ")
+            assert 'realm="Hermes Nostr Gateway"' in headers["www-authenticate"]
+            if method == "HEAD":
+                assert body == b""
+            assert server.csrf.encode() not in body
+
+        # POST /setup is refused without credentials even with the right CSRF token.
+        body, headers = form(csrf=server.csrf, operator=npub_encode(OPERATOR))
+        status, _headers, _body = await asyncio.to_thread(
+            fetch, port, "/setup", "POST", body, headers)
+        assert status == 401
+        assert operator_npubs(config) == [], "a peer container cannot edit the operator list"
+
+        # Every wrong credential shape is refused the same way.
+        wrong = [
+            basic_auth("admin", "wrong"),
+            basic_auth("mallory", secret_value),
+            {"Authorization": "Bearer " + base64.b64encode(secret_value.encode()).decode()},
+            {"Authorization": "Basic " + base64.b64encode(b"admin").decode()},
+            {"Authorization": "Basic not-base64!!"},
+            {},
+        ]
+        for headers in wrong:
+            status, _headers, _body = await asyncio.to_thread(
+                fetch, port, "/", "GET", None, headers)
+            assert status == 401, headers
+
+        # The manifest's username and the password open the page, the health frame and
+        # the one write; the CSRF token is still required on top of the login.
+        good = basic_auth("admin", secret_value)
+        status, _headers, page = await asyncio.to_thread(
+            fetch, port, "/", "GET", None, good)
+        assert status == 200
+        assert f'name="csrf" value="{server.csrf}"'.encode() in page
+
+        status, _headers, body = await asyncio.to_thread(
+            fetch, port, "/health.json", "GET", None, good)
+        assert status == 200 and json.loads(body)["verdict"] == "ok"
+
+        body, headers = form(operator=npub_encode(OPERATOR))
+        headers.update(good)
+        status, _headers, _body = await asyncio.to_thread(
+            fetch, port, "/setup", "POST", body, headers)
+        assert status == 403
+        assert operator_npubs(config) == [], "the CSRF gate still applies behind the login"
+
+        body, headers = form(csrf=server.csrf, operator=npub_encode(OPERATOR))
+        headers.update(good)
+        status, headers, _body = await asyncio.to_thread(
+            fetch, port, "/setup", "POST", body, headers)
+        assert status == 303 and headers["location"] == "/?saved=1"
+        assert operator_npubs(config) == [npub_encode(OPERATOR)]
+
+        status, _headers, page = await asyncio.to_thread(
+            fetch, port, "/?saved=1", "GET", None, good)
+        assert status == 200 and b"Saved." in page
+
+        status, headers, body = await asyncio.to_thread(
+            fetch, port, "/", "HEAD", None, good)
+        assert status == 200 and body == b""
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_configured_username_is_the_only_one_accepted(config):
+    async def provider():
+        return health_frame()
+
+    server, port = await serve(provider, config, username="ops", password="pw")
+    try:
+        status, _headers, _body = await asyncio.to_thread(
+            fetch, port, "/", "GET", None, basic_auth("admin", "pw"))
+        assert status == 401
+        status, _headers, _body = await asyncio.to_thread(
+            fetch, port, "/", "GET", None, basic_auth("ops", "pw"))
+        assert status == 200
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_without_a_password_the_local_page_stays_open(config):
+    async def provider():
+        return health_frame()
+
+    server, port = await serve(provider, config)
+    try:
+        assert server.password is None
+        status, _headers, _body = await asyncio.to_thread(fetch, port, "/")
+        assert status == 200
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
 async def test_a_provider_failure_is_a_page_not_a_crash(config):
     async def provider():
         raise RuntimeError("config or identity unreadable")
@@ -363,3 +491,39 @@ def test_hng_web_is_a_subcommand():
 def test_hng_web_refuses_a_bad_listen_before_binding(config, capsys):
     assert cli.main(["--config", str(config), "web", "--listen", "nope"]) == 2
     assert "listen must be host:port" in capsys.readouterr().err
+
+
+def test_cmd_web_reads_the_password_and_username_from_the_environment(config, monkeypatch):
+    captured = {}
+
+    class FakeServer:
+        def __init__(self, provider, **kwargs):
+            captured.update(kwargs)
+
+    from hermes_nostr_gateway import status_page
+
+    monkeypatch.setenv("HNG_WEB_PASSWORD", "s3cret")
+    monkeypatch.setenv("HNG_WEB_USERNAME", "ops")
+    monkeypatch.setattr(status_page, "StatusServer", FakeServer)
+    monkeypatch.setattr(cli.asyncio, "run", lambda coro: coro.close())
+    assert cli.main(["--config", str(config), "web"]) == 0
+    assert captured["username"] == "ops"
+    assert captured["password"] == "s3cret"
+
+
+def test_cmd_web_warns_when_listening_off_loopback_without_a_password(config, monkeypatch,
+                                                                      capsys):
+    captured = {}
+
+    class FakeServer:
+        def __init__(self, provider, **kwargs):
+            captured.update(kwargs)
+
+    from hermes_nostr_gateway import status_page
+
+    monkeypatch.delenv("HNG_WEB_PASSWORD", raising=False)
+    monkeypatch.setattr(status_page, "StatusServer", FakeServer)
+    monkeypatch.setattr(cli.asyncio, "run", lambda coro: coro.close())
+    assert cli.main(["--config", str(config), "web", "--listen", "0.0.0.0:8099"]) == 0
+    assert captured["password"] is None
+    assert "without a password" in capsys.readouterr().err

@@ -34,8 +34,8 @@ support: https://github.com/dadofsambonzuki/hermes-nostr-gateway/issues
 port: 8137
 gallery: []
 path: ""
-defaultUsername: ""
-defaultPassword: ""
+defaultUsername: "admin"
+deterministicPassword: true
 submitter: Nathan Day
 # Set to the pull request URL when the submission PR is opened (see umbrel/README.md).
 submission: ""

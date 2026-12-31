@@ -2201,10 +2201,24 @@ browser and an Umbrel owner has no shell; the daemon has no network listener by 
 `hng web` (`status_page.py`) runs as its own compose service from the same image behind
 app_proxy: it renders the same health frame `hng health --json` prints (falling back to the
 store's history labelled `daemon: false`), the gateway's npub, the plugin state, and the
-operator npubs; its only write is `groups.operator` in the shipped config, behind Umbrel's
-login plus a per-process CSRF token. It builds no Gateway and starts no relay worker. Why
-not a route on the daemon: an HTTP listener on the process that holds the identity key and
-the relays would widen the thing the socket-only posture exists to keep narrow.
+operator npubs; its only write is `groups.operator` in the shipped config, behind its own
+HTTP Basic login plus a per-process CSRF token. It builds no Gateway and starts no relay
+worker. Why not a route on the daemon: an HTTP listener on the process that holds the
+identity key and the relays would widen the thing the socket-only posture exists to keep
+narrow.
+
+**The page guards itself, not only through the proxy.** umbreld puts every app on the shared
+`umbrel_main_network`, and app_proxy's login covers browser traffic on the host route only:
+any peer app container can reach `hermes-nostr-gateway_web_1:8099` directly. The setting the
+page edits *is* the gateway's trust boundary — the operator group is what gets
+`authority: instructions` — and a CSRF token is not a credential (`GET /` returns it to
+anyone). The manifest therefore declares `defaultUsername: "admin"` and
+`deterministicPassword: true` (Umbrel shows the owner the per-install `APP_PASSWORD`),
+compose passes `${APP_PASSWORD}` as `HNG_WEB_PASSWORD`, and `hng web` requires HTTP Basic
+auth — constant-time compare, 401 with `WWW-Authenticate` before any route renders or writes
+— whenever that variable is set; the CSRF gate stays on top. Unset, a plain local `hng web`
+on loopback behaves as before. That follows the App Store standard: the shared Docker
+network is untrusted, and "no host-published port" is not the protection for an admin API.
 
 **Identity is generated once, as a key — not derived.** `hooks/pre-start` writes a 32-byte
 Nostr key to `${APP_DATA_DIR}/data/gateway/identity/secret.json` on first start and leaves

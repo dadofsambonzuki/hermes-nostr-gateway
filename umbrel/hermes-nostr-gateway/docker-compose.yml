@@ -24,7 +24,10 @@ services:
 
   # The browser face: `hng web`, the status and setup page behind app_proxy. It shares
   # the daemon's config (for the operator list) and reads Hermes's folder read-only to
-  # say whether the Nostr plugin is installed.
+  # say whether the Nostr plugin is installed. It authenticates every request itself
+  # (HTTP Basic, admin / APP_PASSWORD — the manifest's deterministicPassword shows the
+  # owner that per-install value): Umbrel's shared Docker network is untrusted, and any
+  # peer app container can reach this port without passing through app_proxy's login.
   web:
     image: ghcr.io/dadofsambonzuki/hermes-nostr-gateway:0.1.0
     user: "1000:1000"
@@ -32,6 +35,8 @@ services:
     environment:
       HNG_CONFIG: /var/lib/hermes-nostr-gateway/config.yaml
       HNG_HERMES_HOME: /hermes-agent
+      HNG_WEB_USERNAME: "admin"
+      HNG_WEB_PASSWORD: ${APP_PASSWORD}
     volumes:
       - ${APP_DATA_DIR}/data/gateway:/var/lib/hermes-nostr-gateway
       - ${APP_HERMES_AGENT_DATA_DIR}:/hermes-agent:ro

@@ -15,20 +15,30 @@ into, so this is the one HTTP surface: a small server a package puts behind its 
 
 Nothing secret is readable through it: the identity key, the rest of the config and the
 store are never rendered, and ``/health.json`` carries only what ``hng health --json``
-prints. The form sits behind the package's login proxy and carries a per-process CSRF
+prints.
+
+When ``HNG_WEB_PASSWORD`` is set, every route requires HTTP Basic auth first
+(``HNG_WEB_USERNAME``, default ``admin``), compared in constant time. The packaged app
+always sets it from Umbrel's per-install ``APP_PASSWORD``: the shared Docker network is
+untrusted, so a peer app container can reach this port directly even though Umbrel's app
+gateway login guards the browser route — and the setting this page edits is the gateway's
+own trust boundary. With the variable unset (a local ``hng web``, loopback by default)
+the page is open as before. On top of the login, the form carries a per-process CSRF
 token, so a cross-site post cannot be the thing that edits the operator list.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import html
 import json
 import logging
 import os
 import secrets
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import yaml
@@ -39,6 +49,10 @@ from .health import human_age
 log = logging.getLogger("hng.status_page")
 
 DEFAULT_LISTEN = "127.0.0.1:8099"
+DEFAULT_WEB_USERNAME = "admin"
+ENV_WEB_USERNAME = "HNG_WEB_USERNAME"
+ENV_WEB_PASSWORD = "HNG_WEB_PASSWORD"
+_BASIC_CHALLENGE = 'Basic realm="Hermes Nostr Gateway", charset="UTF-8"'
 
 #: A request line plus headers bigger than this is refused without parsing further.
 _MAX_HEAD = 16 * 1024
@@ -50,6 +64,7 @@ _REASONS = {
     200: "OK",
     303: "See Other",
     400: "Bad Request",
+    401: "Unauthorized",
     403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
@@ -74,6 +89,20 @@ def parse_listen(value: str = "") -> tuple[str, int]:
     if not (0 <= port <= 65535):
         raise ValueError(f"listen port is outside 0..65535: {text!r}")
     return host.strip("[]"), port
+
+
+def credentials_from_env(env: Mapping[str, str] | None = None) -> tuple[str, str | None]:
+    """The Basic-auth credentials `hng web` enforces: ``(username, password or None)``.
+
+    ``HNG_WEB_PASSWORD`` turns authentication on (the package passes Umbrel's per-install
+    ``APP_PASSWORD``); ``HNG_WEB_USERNAME`` is the username and defaults to ``admin``, the
+    manifest's ``defaultUsername``. An unset or empty password returns ``None``, leaving
+    a plain local ``hng web`` open as before.
+    """
+    source = os.environ if env is None else env
+    username = str(source.get(ENV_WEB_USERNAME) or "").strip() or DEFAULT_WEB_USERNAME
+    password = str(source.get(ENV_WEB_PASSWORD) or "")
+    return username, (password or None)
 
 
 # ── the one setting the page edits ──────────────────────────────────────────
@@ -420,12 +449,15 @@ class StatusServer:
 
     def __init__(self, health: HealthProvider, *, config_path: Path,
                  hermes_home: Path | None = None,
-                 host: str = "127.0.0.1", port: int = 8099):
+                 host: str = "127.0.0.1", port: int = 8099,
+                 username: str = DEFAULT_WEB_USERNAME, password: str | None = None):
         self.health = health
         self.config_path = Path(config_path)
         self.hermes_home = Path(hermes_home) if hermes_home else None
         self.host = str(host or "127.0.0.1")
         self.port = int(port)
+        self.username = str(username or DEFAULT_WEB_USERNAME)
+        self.password = str(password) if password else None
         self.csrf = secrets.token_urlsafe(24)
         self._server: asyncio.AbstractServer | None = None
         self._bound_port: int | None = None
@@ -476,6 +508,31 @@ class StatusServer:
             config_path=str(self.config_path),
         ).encode("utf-8")
 
+    def _authorized(self, header: str) -> bool:
+        """Whether a request may proceed: open when no password is set, else Basic auth.
+
+        Both halves are compared in constant time and both comparisons always run, so a
+        wrong username and a wrong password take the same time and a caller cannot learn
+        which one matched.
+        """
+        if self.password is None:
+            return True
+        scheme, _sep, payload = str(header or "").partition(" ")
+        if scheme.lower() != "basic":
+            return False
+        try:
+            decoded = base64.b64decode(payload.strip(), validate=True).decode("utf-8")
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            return False
+        user, sep, given = decoded.partition(":")
+        if not sep:
+            return False
+        user_ok = secrets.compare_digest(user.encode("utf-8"),
+                                         self.username.encode("utf-8"))
+        password_ok = secrets.compare_digest(given.encode("utf-8"),
+                                             self.password.encode("utf-8"))
+        return user_ok and password_ok
+
     async def _handle(self, reader: asyncio.StreamReader,
                       writer: asyncio.StreamWriter) -> None:
         head_only = False
@@ -490,6 +547,7 @@ class StatusServer:
             head_only = method == "HEAD"
             total = len(line)
             content_length = ""
+            authorization = ""
             while True:
                 header = await asyncio.wait_for(reader.readline(), _READ_TIMEOUT_S)
                 total += len(header)
@@ -498,10 +556,19 @@ class StatusServer:
                 if header in (b"\r\n", b"\n", b""):
                     break
                 name, _sep, value = header.decode("latin-1").partition(":")
-                if name.strip().lower() == "content-length":
+                key = name.strip().lower()
+                if key == "content-length":
                     content_length = value.strip()
+                elif key == "authorization":
+                    authorization = value.strip()
             if not version.startswith("HTTP/"):
                 return await self._respond(writer, 400, head_only=head_only)
+            # Before any route: a caller without the credentials learns nothing — not the
+            # page, not the health frame, not the CSRF token.
+            if not self._authorized(authorization):
+                return await self._respond(writer, 401, b"Authentication required\n",
+                                           head_only=head_only,
+                                           headers={"WWW-Authenticate": _BASIC_CHALLENGE})
             try:
                 split = urlsplit(target)
                 path = unquote(split.path or "/")

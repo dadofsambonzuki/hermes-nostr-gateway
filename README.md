@@ -568,7 +568,8 @@ when the host user that owns those files is not 1000. The entrypoint is `hng`, s
 
 `umbrel/hermes-nostr-gateway/` is the official Umbrel App Store package, depending on the
 `hermes-agent` app: the daemon and `hng web` (the status and setup page behind Umbrel's
-`app_proxy`) from the same image, with the control socket placed inside Hermes's own data
+`app_proxy`, with its own HTTP Basic login from the per-install app password) from the same
+image, with the control socket placed inside Hermes's own data
 folder where its Nostr plugin looks by default. The design is in
 [`docs/umbrel.md`](docs/umbrel.md) and the submission runbook — including the image and
 arm64 wheel the store PR still needs — in [`umbrel/README.md`](umbrel/README.md).
