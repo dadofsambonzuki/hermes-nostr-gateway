@@ -34,7 +34,7 @@ import subprocess
 import tarfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Mapping
@@ -577,6 +577,40 @@ class PreviewManager:
             finally:
                 handle.close()
 
+    @contextmanager
+    def _preview_lock(self, pr_id: str) -> Iterator[bool]:
+        """An advisory lock for one preview row: a build and its teardown never overlap.
+
+        `_slot` bounds how many builds one repository runs at once; this bounds one row.
+        Without it a sync pass retiring a merged PR deletes the snapshot while a build is
+        still reading it (an npm extraction dying on ENOENT mid-tree, a missing package.json
+        after `npm ci`), and a second build of the same PR could run under a second slot.
+        A crashed process releases the lock, so a stale `building` row is never stuck here.
+        """
+        locks = self.root / ".locks"
+        try:
+            locks.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise PreviewError(f"cannot create preview lock directory {locks}: {exc}") from exc
+        lock_path = locks / f"{safe_slug(self.config.name)}-pr-{preview_id(pr_id)}.lock"
+        try:
+            stream = open(lock_path, "a+", encoding="utf-8")
+        except OSError as exc:
+            raise PreviewError(f"cannot open preview lock {lock_path}: {exc}") from exc
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            stream.close()
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            finally:
+                stream.close()
+
     # -- build ------------------------------------------------------------
 
     def build(self, pr_id: str, *, tip: str, branch: str = "", nevent: str = "",
@@ -609,8 +643,14 @@ class PreviewManager:
         if not _OID.match(tip):
             return self._fail(pr_id, tip, base, "the PR tip is not a full 40-character"
                                                " commit id", now, announce=announce)
-        with self._slot() as acquired:
-            if not acquired:
+        with ExitStack() as locks:
+            if not locks.enter_context(self._preview_lock(pr_id)):
+                # A build of this same PR is in flight in another process: leave its row
+                # and snapshot alone rather than overwriting them with a deferred state.
+                return BuildResult(ok=False, status=PENDING, pr_id=pr_id, tip=tip,
+                                   deferred=True,
+                                   error="a preview build for this PR is already running")
+            if not locks.enter_context(self._slot()):
                 self.store.preview_save(
                     self.repo_key, pr_id, now=now, status=PENDING, url="", url_path="",
                     rel_path="", error=None, reason="another preview build is running",
@@ -734,17 +774,29 @@ class PreviewManager:
     # -- retire / expire --------------------------------------------------
 
     def retire(self, pr_id: str, reason: str = "retired") -> dict[str, Any] | None:
-        """Remove a preview's files and mark it removed; the URL stops being served."""
-        row = self.store.preview_get(self.repo_key, str(pr_id))
+        """Remove a preview's files and mark it removed; the URL stops being served.
+
+        Returns None when there is no row, or when a build of the same preview holds its
+        lock: a pass must not delete the snapshot a build is reading. The next pass retries.
+        A row already removed with no URL is a no-op that touches no files, so a sweep that
+        keeps seeing a merged PR cannot keep deleting whatever is under the path.
+        """
+        pr_id = str(pr_id)
+        row = self.store.preview_get(self.repo_key, pr_id)
         if row is None:
             return None
-        preview_dir = self.preview_dir(str(pr_id))
-        _remove_tree(preview_dir)
         if str(row.get("status") or "") == REMOVED and not row.get("url"):
             return row
-        return self.store.preview_save(
-            self.repo_key, str(pr_id), now=int(self._now()), status=REMOVED, reason=reason,
-            url="", url_path="", rel_path="", error=None, log_tail=None, size_bytes=0)
+        preview_dir = self.preview_dir(pr_id)
+        with self._preview_lock(pr_id) as acquired:
+            if not acquired:
+                log.info("previews: %s is building; retirement of %s waits for the next pass",
+                         self.config.name, pr_id[:8])
+                return None
+            _remove_tree(preview_dir)
+            return self.store.preview_save(
+                self.repo_key, pr_id, now=int(self._now()), status=REMOVED, reason=reason,
+                url="", url_path="", rel_path="", error=None, log_tail=None, size_bytes=0)
 
     def clean(self, pr_id: str) -> dict[str, Any] | None:
         """The CLI's `clean`: remove the directory and mark the row removed."""
@@ -765,11 +817,16 @@ class PreviewManager:
                 expired.append(row)
                 continue
             preview_dir = self.preview_dir(str(row.get("pr_id") or ""))
-            _remove_tree(preview_dir)
-            expired.append(self.store.preview_save(
-                self.repo_key, str(row["pr_id"]), now=stamp, status=EXPIRED,
-                reason=f"older than {self.config.retention_hours}h", url="", url_path="",
-                rel_path="", log_tail=None, size_bytes=0))
+            with self._preview_lock(str(row["pr_id"])) as acquired:
+                if not acquired:
+                    log.info("previews: %s is building; expiry of %s waits for a later pass",
+                             self.config.name, str(row["pr_id"])[:8])
+                    continue
+                _remove_tree(preview_dir)
+                expired.append(self.store.preview_save(
+                    self.repo_key, str(row["pr_id"]), now=stamp, status=EXPIRED,
+                    reason=f"older than {self.config.retention_hours}h", url="", url_path="",
+                    rel_path="", log_tail=None, size_bytes=0))
         return expired
 
     def inspect(self, pr_id: str) -> dict[str, Any] | None:
