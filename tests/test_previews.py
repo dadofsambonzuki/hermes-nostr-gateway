@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -300,6 +301,95 @@ def test_retire_and_expire_remove_files_and_stop_advertising(tmp_path, repo, sto
 
     retired = manager.retire(PR_ID, "merged")
     assert retired["status"] == "removed" and retired["url"] == ""
+    assert manager.retire(PR_ID, "merged")["status"] == "removed"
+
+
+def test_retire_and_expire_wait_for_a_build_of_the_same_preview(tmp_path, repo, store):
+    """The pass must not delete the snapshot a build in another process is reading.
+
+    That race was the observed preview-build failure: a pass retiring the merged PR
+    removed the work directory mid-`npm ci`, which surfaced as tar ENOENT warnings and a
+    missing package.json rather than as a refusal.
+    """
+    clock = [1_000_000]
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(retention_hours=2), root=tmp_path / "previews",
+        now=lambda: clock[0])
+    assert manager.build(PR_ID, tip=repo.tip, branch="pr/widget", announce=False).ok
+    preview_dir = Path(store.preview_get("repo-key", PR_ID)["dir"])
+
+    with manager._preview_lock(PR_ID) as acquired:
+        assert acquired
+        assert manager.retire(PR_ID, "merged") is None
+        assert manager.expire(now=clock[0] + 7201) == []
+        assert preview_dir.is_dir(), "a teardown must not touch a preview being built"
+        assert store.preview_get("repo-key", PR_ID)["status"] == "ready"
+
+    expired = manager.expire(now=clock[0] + 7201)
+    assert [row["status"] for row in expired] == ["expired"]
+    assert not preview_dir.exists()
+    assert manager.retire(PR_ID, "merged")["status"] == "removed"
+
+
+def test_retire_of_an_already_removed_preview_touches_no_files(tmp_path, repo, store):
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(), root=tmp_path / "previews")
+    assert manager.build(PR_ID, tip=repo.tip, branch="pr/widget", announce=False).ok
+    preview_dir = Path(store.preview_get("repo-key", PR_ID)["dir"])
+    assert manager.retire(PR_ID, "merged")["status"] == "removed"
+
+    # The sweep re-sees a merged PR on every pass. A row already removed is a no-op, not
+    # a second delete of whatever was put back under the same path.
+    preview_dir.mkdir(parents=True)
+    sentinel = preview_dir / "work"
+    sentinel.mkdir()
+    (sentinel / "package.json").write_text("{}")
+    again = manager.retire(PR_ID, "merged")
+    assert again["status"] == "removed"
+    assert (sentinel / "package.json").exists()
+
+
+def test_second_build_of_the_same_preview_defers_without_clobbering_the_row(
+        tmp_path, repo, store):
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(concurrency=2), root=tmp_path / "previews")
+    assert manager.build(PR_ID, tip=repo.tip, branch="pr/widget", announce=False).ok
+    tip2 = repo.commit_push({"app.txt": "v2\n"})
+
+    with manager._preview_lock(PR_ID) as acquired:
+        assert acquired
+        result = manager.build(PR_ID, tip=tip2, branch="pr/widget", announce=False)
+    assert result.deferred and result.status == "pending"
+    assert "already running" in result.error
+    row = store.preview_get("repo-key", PR_ID)
+    assert row["status"] == "ready" and row["tip"] == repo.tip
+
+
+def test_a_retire_during_a_build_leaves_the_build_running(tmp_path, repo, store):
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(
+            command="sleep 1 && mkdir -p dist && cp app.txt dist/index.html",
+            timeout_s=20),
+        root=tmp_path / "previews")
+    results: list[previews.BuildResult] = []
+    worker = threading.Thread(target=lambda: results.append(
+        manager.build(PR_ID, tip=repo.tip, branch="pr/widget", announce=False)))
+    worker.start()
+    preview_dir = manager.preview_dir(PR_ID)
+    deadline = time.monotonic() + 10
+    while not (preview_dir / "work").is_dir() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert (preview_dir / "work").is_dir(), "the build never created its snapshot"
+
+    assert manager.retire(PR_ID, "merged") is None
+    worker.join(timeout=30)
+    assert not worker.is_alive()
+    assert results and results[0].ok, results[0].error if results else "no result"
+    assert (preview_dir / "out" / "index.html").read_text() == "v1\n"
     assert manager.retire(PR_ID, "merged")["status"] == "removed"
 
 

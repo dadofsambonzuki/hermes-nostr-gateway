@@ -2531,9 +2531,17 @@ def _cmd_preview_clean(cfg: dict[str, Any], args) -> int:
         pr_id = str(link.get("source_id") or "")
         manager = _preview_manager(cfg, store, target, preview_cfg, ngit_cfg)
         row = manager.clean(pr_id)
+        busy = row is None and store.preview_get(target.key, pr_id) is not None
     finally:
         store.close()
     if row is None:
+        if busy:
+            if args.json:
+                print(json.dumps({"removed": None, "busy": True}))
+            else:
+                print(f"preview: PR {pr_id[:8]} has a build in progress; clean it when the"
+                      " build finishes", file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps({"removed": None}))
         else:
