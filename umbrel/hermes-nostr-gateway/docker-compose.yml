@@ -1,0 +1,38 @@
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      APP_HOST: hermes-nostr-gateway_web_1
+      APP_PORT: 8099
+
+  # The daemon: one identity, one socket, no network listener. Its state lives under
+  # ${APP_DATA_DIR}/data/gateway, and its control socket sits inside the Hermes Agent
+  # app's data folder, where the Nostr plugin looks by default
+  # (~/.local/state/hermes-nostr-gateway/gateway.sock with HOME=/opt/data) — so no
+  # path ever has to be typed into Hermes.
+  gateway:
+    image: ghcr.io/dadofsambonzuki/hermes-nostr-gateway:0.1.0
+    user: "1000:1000"
+    restart: on-failure
+    stop_grace_period: 30s
+    environment:
+      HNG_CONFIG: /var/lib/hermes-nostr-gateway/config.yaml
+    volumes:
+      - ${APP_DATA_DIR}/data/gateway:/var/lib/hermes-nostr-gateway
+      - ${APP_HERMES_AGENT_DATA_DIR}:/hermes-agent
+
+  # The browser face: `hng web`, the status and setup page behind app_proxy. It shares
+  # the daemon's config (for the operator list) and reads Hermes's folder read-only to
+  # say whether the Nostr plugin is installed.
+  web:
+    image: ghcr.io/dadofsambonzuki/hermes-nostr-gateway:0.1.0
+    user: "1000:1000"
+    restart: on-failure
+    environment:
+      HNG_CONFIG: /var/lib/hermes-nostr-gateway/config.yaml
+      HNG_HERMES_HOME: /hermes-agent
+    volumes:
+      - ${APP_DATA_DIR}/data/gateway:/var/lib/hermes-nostr-gateway
+      - ${APP_HERMES_AGENT_DATA_DIR}:/hermes-agent:ro
+    command: ["web", "--listen", "0.0.0.0:8099"]

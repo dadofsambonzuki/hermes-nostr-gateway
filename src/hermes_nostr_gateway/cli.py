@@ -22,6 +22,7 @@ from .crypto import CryptoError, SdkCrypto, npub_encode, parse_secret, pubkey_fr
 from .fetch import fetch_many_blocking, stream_events
 from .health import (
     BAD,
+    DEFAULT_PENDING_STALE_MINUTES,
     counts_text,
     default_planes,
     health_report,
@@ -668,30 +669,31 @@ def cmd_status(args) -> int:
     return _status_exit(frame, verdicts, args)
 
 
-def cmd_health(args) -> int:
-    """One call, one frame: what the gateway did per plane and what is degraded.
+async def health_frame(cfg: dict[str, Any], socket_path: Path, *,
+                       quiet_minutes: int | None = None,
+                       pending_stale_minutes: int = DEFAULT_PENDING_STALE_MINUTES
+                       ) -> dict[str, Any]:
+    """The `health` frame: the daemon's own answer, or the store labelled as history.
 
-    The overnight narrative is generated from this, so it must not need a second
-    command and must not be assembled from log lines. When the daemon is not running
-    the answer is still produced — from the store, labelled history, and degraded.
+    One implementation for `hng health` and the packaged app's status page, so the two
+    cannot disagree about what the gateway is doing. With no daemon the frame is still
+    produced — from the store, `daemon: false`, verdict `down`, and a note saying the
+    counters are history rather than live state.
     """
-    from .gateway import default_socket_path, relay_read_plan
+    from .gateway import relay_read_plan
     from .server import request
 
-    cfg = load_config(args.config)
     _crypto, store, _policy, plane = build(cfg)
     relays, _ = relay_read_plan(cfg)
-    socket_path = Path(os.path.expanduser(
-        os.path.expanduser(str(args.socket or cfg.get("socket") or default_socket_path()))))
 
     frame: dict[str, Any] | None = None
     problem: str | None = None
     try:
-        reply = asyncio.run(request(socket_path, {
+        reply = await request(socket_path, {
             "op": "health",
-            "quiet_minutes": args.quiet_minutes,
-            "pending_stale_minutes": args.pending_stale_minutes,
-        }))
+            "quiet_minutes": quiet_minutes,
+            "pending_stale_minutes": pending_stale_minutes,
+        })
         if reply.get("type") == "health":
             frame = reply
         elif reply.get("code") == "unsupported":
@@ -710,7 +712,7 @@ def cmd_health(args) -> int:
                 iris=(cfg.get("iris") or {}).get("enabled") is True),
             plane_rows=store.plane_report(),
             verdicts=relay_verdicts(None, relays=relays, now=now,
-                                    quiet_minutes=args.quiet_minutes),
+                                    quiet_minutes=quiet_minutes),
             wraps=store.wrap_report_by_plane(),
             outbox=store.outbox_report(
                 wrap_ttl_seconds(cfg.get("retry")),
@@ -720,11 +722,24 @@ def cmd_health(args) -> int:
             identity=plane.me,
             socket_path=str(socket_path),
             now=now,
-            pending_stale_minutes=args.pending_stale_minutes,
+            pending_stale_minutes=pending_stale_minutes,
             notes=["plane counters are from the store: with no daemon they are "
                    "history, not live state"],
         )
+    return frame
 
+
+def cmd_health(args) -> int:
+    """One call, one frame: what the gateway did per plane and what is degraded.
+
+    The overnight narrative is generated from this, so it must not need a second
+    command and must not be assembled from log lines. When the daemon is not running
+    the answer is still produced — from the store, labelled history, and degraded.
+    """
+    cfg = load_config(args.config)
+    socket_path = _expanded_socket(cfg, getattr(args, "socket", None))
+    frame = asyncio.run(health_frame(cfg, socket_path, quiet_minutes=args.quiet_minutes,
+                                     pending_stale_minutes=args.pending_stale_minutes))
     if args.json:
         print(json.dumps(frame, indent=2))
     else:
@@ -732,6 +747,66 @@ def cmd_health(args) -> int:
             print(line)
     if args.check and frame.get("verdict") != "ok":
         return 1
+    return 0
+
+
+def _expanded_socket(cfg: dict[str, Any], override: str | None) -> Path:
+    """The daemon socket the config names, expanded the way the daemon expands it."""
+    from .gateway import default_socket_path
+
+    return Path(os.path.expanduser(
+        os.path.expanduser(str(override or cfg.get("socket") or default_socket_path()))))
+
+
+def cmd_web(args) -> int:
+    """The packaged app's status and setup page over HTTP (see status_page.py).
+
+    A separate process from the daemon on purpose: the daemon keeps its socket-only
+    posture and this is the one listener, bound to loopback by default and put behind
+    the app's login proxy by the package's compose file.
+    """
+    import logging
+    import signal
+
+    from .status_page import StatusServer, parse_listen
+
+    configure_logging(verbose=getattr(args, "verbose", False))
+    cfg = load_config(args.config)
+    config_path = resolve_config_path(args.config)
+    if config_path is None:
+        print("no config found: pass --config or create config.yaml", file=sys.stderr)
+        return 2
+    socket_path = _expanded_socket(cfg, args.socket)
+    try:
+        host, port = parse_listen(args.listen)
+    except ValueError as exc:
+        print(f"refusing to start: {exc}", file=sys.stderr)
+        return 2
+    hermes_home_text = str(getattr(args, "hermes_home", None)
+                          or os.environ.get("HNG_HERMES_HOME") or "").strip()
+    hermes_home = Path(os.path.expanduser(hermes_home_text)) if hermes_home_text else None
+
+    async def provider() -> dict[str, Any]:
+        return await health_frame(cfg, socket_path, quiet_minutes=args.quiet_minutes)
+
+    server = StatusServer(provider, config_path=config_path, hermes_home=hermes_home,
+                          host=host, port=port)
+
+    async def run() -> None:
+        await server.start()
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except NotImplementedError:
+                pass
+        await stop.wait()
+        logging.getLogger("hng").info("stop requested; shutting down")
+        await server.stop()
+        logging.shutdown()
+
+    asyncio.run(run())
     return 0
 
 
@@ -3058,6 +3133,19 @@ def main(argv: list[str] | None = None) -> int:
     p_health.add_argument("--check", action="store_true",
                           help="exit 1 when degraded or when the daemon is not running")
     p_health.set_defaults(func=cmd_health)
+
+    p_web = sub.add_parser(
+        "web", help="status and setup page (HTTP) for the packaged app, behind its proxy")
+    p_web.add_argument("--listen", default="127.0.0.1:8099",
+                       help="host:port to bind (default 127.0.0.1:8099)")
+    p_web.add_argument("--socket", default=None, help="daemon socket override")
+    p_web.add_argument("--quiet-minutes", type=int, default=30,
+                       help="silence window before a relay reads quiet (default 30)")
+    p_web.add_argument("--hermes-home", default=None,
+                       help="Hermes home to look for the Nostr plugin in "
+                            "(default: $HNG_HERMES_HOME; unset = do not check)")
+    p_web.add_argument("-v", "--verbose", action="store_true", help="DEBUG logging")
+    p_web.set_defaults(func=cmd_web)
 
     p_serve = sub.add_parser("serve", help="run the gateway daemon (socket + relays)")
     p_serve.add_argument("--socket", default=None, help="socket path override")

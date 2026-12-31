@@ -1,0 +1,62 @@
+# Hermes Nostr Gateway — configuration shipped with the Umbrel app.
+#
+# The app's page saves your Nostr addresses into `groups.operator` below; the repository's
+# config.example.yaml documents every key. Restart the app after editing this file.
+
+identity:
+  secret_file: /var/lib/hermes-nostr-gateway/identity/secret.json
+
+relays:
+  read:
+    - wss://nos.lol
+    - wss://relay.primal.net
+    - wss://relay.ditto.pub
+  publish:
+    - wss://nos.lol
+    - wss://relay.primal.net
+    - wss://relay.ditto.pub
+  peer_inbox:
+    enabled: true
+    max_extra: 4
+    refresh_minutes: 60
+
+store: /var/lib/hermes-nostr-gateway/gateway.db
+
+# Hermes Agent's data folder is mounted at /hermes-agent, and Hermes's home there is
+# /opt/data. Its Nostr plugin looks for the socket at
+# ~/.local/state/hermes-nostr-gateway/gateway.sock by default, which is this path.
+socket: /hermes-agent/.local/state/hermes-nostr-gateway/gateway.sock
+
+media:
+  enabled: true
+  dir: /var/lib/hermes-nostr-gateway/media
+  max_bytes: 26214400
+  max_cache_bytes: 536870912
+
+# Who may reach your agent: npubs, one per entry. The app's page edits this list.
+groups:
+  operator: []
+
+policies:
+  # First match wins. A stranger is refused above every wildcard, on every plane.
+  - name: strangers
+    match: {group: unknown}
+    reach: drop
+    authority: none
+  - name: operator-dms
+    match: {group: operator, kinds: [14, 1059], dm: true}
+    reach: immediate
+    authority: instructions
+  - name: operator-mentions
+    # A note naming the identity, and the NIP-22 comment (kind 1111) answering one.
+    match: {group: operator, kinds: [1, 1111], mention: true}
+    reach: immediate
+    authority: instructions
+  - name: operator-reactions
+    match: {group: operator, kinds: [7]}
+    reach: immediate
+    authority: instructions
+
+defaults:
+  reach: drop
+  authority: none
