@@ -1,9 +1,10 @@
 # PR preview environments
 
 A preview is a disposable build of one PR tip into a static directory, served at a
-deterministic but unguessable URL, and announced on the PR's kanban card. The lifecycle
-belongs to the ngit bridge: an eligible PR is built, a revision rebuilds it at a new URL, a
-close or merge tears it down, and an old preview expires after a retention window.
+deterministic but unguessable URL, and announced on the PR's kanban card and, once per PR,
+as a comment on the PR itself. The lifecycle belongs to the ngit bridge: an eligible PR is
+built, a revision rebuilds it in place at the same URL, a close or merge tears it down, and
+an old preview expires after a retention window.
 
 The first slice is **static build output** (a Vite/React `dist/`, a static site, anything
 whose build command leaves a directory to serve). Dynamic backends can be added later without
@@ -54,27 +55,32 @@ http(s)) is logged and skipped rather than half-applied.
 
 ## URL and access
 
-The URL for a PR at one tip is:
+The URL for a PR is stable for its life, with no tip in the path:
 
 ```text
-<public_url>/p/<pr-short>/<tip-short>/<token>/
+<public_url>/p/<pr-short>/<token>/
 ```
 
-`pr-short` is the first eight characters of the PR root event id and `tip-short` the first
-eight of the commit. The token is 24 bytes from the OS random source (text-safe base64), and
-stays with the PR across revisions; the **tip in the path** makes a revision a new URL, so an
-old link cannot silently start serving new code. With `access: none` the token segment is
-omitted; that is only for content the operator has decided is public.
+`pr-short` is the first eight characters of the PR root event id. The token is 24 bytes from
+the OS random source (text-safe base64), and stays with the PR across revisions. The URL
+deliberately carries **no tip**: a Nostr comment cannot be edited, so the link is posted
+once on the PR and a revision silently rebuilds what the same URL serves rather than minting
+a new URL the old comment could never name. The current tip is recorded on the `previews`
+row (`tip`), not in the link. The token is re-minted only when the previous preview was
+`removed` or `expired`; that changes the URL, and the new URL gets a new PR comment because
+the previously announced URL is now dead. With `access: none` the token segment is omitted;
+that is only for content the operator has decided is public.
 
 Previews are **private by default**:
 
-- the token path is a capability URL; an unknown token, an old tip, a failed or retired
-  preview and a missing file all get the same bare `404`;
+- the token path is a capability URL; an unknown token, a failed or retired preview, a link
+  whose token was rotated, and a missing file all get the same bare `404`;
 - `hng preview serve` listens on loopback (`127.0.0.1:8477`); a reverse proxy or tunnel is
   what puts it on a real hostname;
-- the link is posted **on the PR's kanban card** (the private record a reviewer already
-  reads), not as a PR comment and never in a channel notice — a Nostr PR thread is public,
-  and a preview link is not;
+- the link is posted on the PR's kanban card and, once per PR, as a NIP-22 kind-1111 comment
+  on the PR root, signed by the gateway identity (the preview is an output, not a permission
+  decision, so it needs no separate bot key or allowlist entry). The comment is never edited:
+  the stable URL is what lets it stay valid across rebuilds;
 - responses carry `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and
   `X-Content-Type-Options: nosniff`.
 
@@ -96,15 +102,20 @@ so a merge's `merged` state is visible:
 - **Open or revised** — a link whose current tip has no `ready` preview for that tip — is
   built. The first pass after enabling previews builds the currently open eligible PRs,
   bounded by `builds_per_pass`; the rest follow on later passes.
-- **Revision** — the link's tip moves, so the preview rebuilds at a new URL path. While
-  building, the record is not `ready`, so the old URL stops serving immediately; on success
-  the new URL is posted on the card.
+- **Revision** — the link's tip moves, so the preview rebuilds in place at the same stable
+  URL path. While building, the record is not `ready`, so the URL stops serving immediately;
+  on success the same URL serves the new build and the card gets its per-tip comment. The PR
+  comment is posted once per URL, not per tip; it is posted again only if there was no
+  earlier announcement or the previously announced URL differs (the token was rotated after
+  expiry). The announced URL is recorded on the row (`pr_announced`).
 - **Failure** — the old output is removed before the new tip is attempted, the record becomes
   `failed` with `url`/`url_path` cleared, and the card gets a comment with the error and the
-  tail of the build log. No URL is advertised. The same failing tip is not retried
+  tail of the build log. No URL is advertised and **nothing is commented on the PR** — a
+  failed build on every push would be noise. The same failing tip is not retried
   automatically; a new revision or `hng preview build <pr>` retries it.
 - **Merge or close** — the preview's directory is removed and the row becomes `removed`
-  (`reason`: `merged`/`closed`, or `declined`/`skipped` for a PR that never ran).
+  (`reason`: `merged`/`closed`, or `declined`/`skipped` for a PR that never ran). The link
+  404s; the PR comment stays, because a Nostr event cannot be retracted by teardown.
 - **Expiry** — a `ready`/`failed` row whose last build is older than `retention_hours` is
   removed and marked `expired`; it is not rebuilt for the same tip (a new revision or a manual
   build brings it back).
@@ -200,17 +211,19 @@ failure exits 1 and prints the error and log tail.
 
 `repo`, `pr_id`, `repo_name`, `branch`, `tip`, `status` (`pending`, `building`, `ready`,
 `failed`, `removed`, `expired`), `token`, `url`/`url_path`/`rel_path` (written only while
-`ready`), `dir`, `task_id`, `board`, `nevent`, `subject`, `error`, `reason`, `log_tail`,
-`size_bytes`, `announced` (the last `tip:status` commented on the card), `created_at`,
+`ready`; the path is `<pr-short>/<token>` with no tip), `dir`, `task_id`, `board`, `nevent`,
+`subject`, `error`, `reason`, `log_tail`, `size_bytes`, `announced` (the last `tip:status`
+commented on the card), `pr_announced` (the URL last commented on the PR root), `created_at`,
 `updated_at`, `built_at`.
 
 ## Open questions, answered
 
-- **URL shape:** path-based, `<public_url>/p/<pr>/<tip>/<token>/`; a per-PR subdomain would
-  need DNS/wildcard/cert plumbing for no benefit at this scale.
-- **Access control:** an unguessable per-PR token in the path, loopback listener, and
-  card-only posting. Network-level restrictions belong at the reverse proxy; a signed cookie
-  or basic auth would add an account system the gateway does not otherwise have.
+- **URL shape:** path-based, `<public_url>/p/<pr>/<token>/` with no tip so the link is stable
+  and its PR comment never has to be edited; a per-PR subdomain would need DNS/wildcard/cert
+  plumbing for no benefit at this scale.
+- **Access control:** an unguessable per-PR token in the path, loopback listener, and card
+  and PR-comment posting. Network-level restrictions belong at the reverse proxy; a signed
+  cookie or basic auth would add an account system the gateway does not otherwise have.
 - **Review gate:** previews follow the existing author trust gate — trusted author,
   maintainer, `review-required` vouch, or `hng ngit answer --yes`. Maintainers get the link
   on the review card immediately; a stranger's PR builds nothing until authorised.

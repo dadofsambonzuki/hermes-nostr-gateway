@@ -69,7 +69,7 @@ ngit:
       build:
         command: npm ci && npm run build
         output: dist
-      public_url: https://preview.example/mastery  # /p/<pr>/<tip>/<token>/ is appended
+      public_url: https://preview.example/mastery  # /p/<pr>/<token>/ is appended
 ```
 
 Trusted authors are the control pane's (`control.trusted_npubs` unioned with
@@ -618,15 +618,15 @@ same branch and a revision all land on that one card; none of them makes a secon
 
 A repository with an `ngit.previews` entry also gets a preview environment for its open,
 trusted PRs: a named build command and static output directory, built on a disposable
-`git archive` snapshot of the PR tip inside a bubblewrap sandbox, served at
-`<public_url>/p/<pr>/<tip>/<token>/`, and linked on the PR's kanban card. Submodule contents
-are resolved into the snapshot (from the checkout's module store, or fetched over a network
-transport) and a build with no non-empty `index.html` fails loudly instead of reporting
-`ready`. Revisions rebuild at a new tip URL; a failed build clears its output and posts the
-log tail without advertising a URL; closes and merges remove the preview; old previews
-expire after `retention_hours`. The pass builds at most `builds_per_pass` previews per
-repository per run (the rest stay due for the next pass), and reports them under `previews`
-in `hng ngit sync --json`.
+`git archive` snapshot of the PR tip inside a bubblewrap sandbox (submodule contents are
+resolved into the snapshot), served at the stable `<public_url>/p/<pr>/<token>/`, linked on
+the PR's kanban card, and — once per PR — as a kind-1111 comment on the PR itself. A build
+with no non-empty `index.html` fails loudly instead of reporting `ready`. Revisions rebuild
+in place at the same URL; a failed build clears its output and posts the log tail without
+advertising a URL (card only, never a PR comment); closes and merges remove the preview and
+the link 404s while the PR comment stays; old previews expire after `retention_hours`. The
+pass builds at most `builds_per_pass` previews per repository per run (the rest stay due for
+the next pass), and reports them under `previews` in `hng ngit sync --json`.
 
 Previews follow the same author gate as review cards (a trusted author or maintainer, a
 trusted `review-required` label, or `hng ngit answer --yes`); a held stranger's PR builds

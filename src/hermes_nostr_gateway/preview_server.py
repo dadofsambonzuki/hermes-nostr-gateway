@@ -6,8 +6,8 @@ to be read. The server listens on loopback by default; a reverse proxy puts it o
 preview hostname.
 
 A request is served only when its path starts with a `ready` preview's stored URL path (the
-PR, tip and capability token in `url_path`, or the same path without the public prefix for a
-proxy that strips it). Everything else -- an unknown token, an old tip, a failed or retired
+PR and its capability token in `url_path`, with no tip, or the same path without the public
+prefix for a proxy that strips it). Everything else -- an unknown token, a failed or retired
 preview, a missing file, a path that escapes the output directory -- is the same 404 with no
 detail, so a probe cannot tell a guessed token from a missing asset. A page with no file and
 no extension falls back to `index.html` for static SPA routes.

@@ -1705,7 +1705,8 @@ def _ngit_pass(cfg: dict[str, Any], args, *, reader: bool = False):
 
         preview_manager = previews_mod.PreviewManager(
             store=store, repo_key=target.key, repo_path=target.repo, config=preview_cfg,
-            root=previews_mod.previews_root(ngit_cfg.previews_root), board=board)
+            root=previews_mod.previews_root(ngit_cfg.previews_root), board=board,
+            pr_comment=_preview_commenter(cfg, target, ngit_cfg, relays=relays))
     sync = ngit_pass.Sync(
         store=store, board=board, control=ControlConfig.from_config(cfg.get("control")),
         config=ngit_cfg, target=target,
@@ -2394,6 +2395,38 @@ def _preview_link(store, repo_key: str, ref: str) -> dict[str, Any]:
     return link
 
 
+def _preview_commenter(cfg: dict[str, Any], target, ngit_cfg, *, relays=()):
+    """The PR-comment publisher for preview announcements, or None when there is no way to send.
+
+    Signed by the gateway's own identity: a preview link is an output, not a permission
+    decision, so there is no separate Preview Bot key and no allowlist entry for it. A
+    deployment with no identity or no relays posts nothing on the PR and the preview still
+    lands on the card.
+    """
+    from . import ngit as bridge
+    from . import previews
+
+    if not target.address:
+        return None
+    identity = cfg.get("identity") if isinstance(cfg.get("identity"), dict) else {}
+    if not any(identity.get(key) for key in ("secret_credential", "secret_env", "secret_file")):
+        return None
+    urls = tuple(relays or ())
+    if not urls:
+        try:
+            hints = tuple(bridge.Ngit(target.repo).repository().relays or ())
+        except Exception:  # noqa: BLE001 - no announcement hints is not a failure
+            hints = ()
+        urls = tuple(dict.fromkeys((*hints, *read_relays(cfg))))[:8]
+    if not urls:
+        return None
+    try:
+        secret = secret_from(cfg)
+    except SystemExit:
+        return None
+    return previews.PrCommentPublisher(urls, secret=secret)
+
+
 def _preview_manager(cfg: dict[str, Any], store, target, preview_cfg, ngit_cfg):
     from . import ngit as bridge
     from . import previews
@@ -2435,10 +2468,13 @@ def _cmd_preview_build(cfg: dict[str, Any], args) -> int:
         pr_id = str(link.get("source_id") or "")
         tip = str(detail.get("tip") or detail.get("commit") or "")
         manager = _preview_manager(cfg, store, target, preview_cfg, ngit_cfg)
+        if not args.no_announce:
+            manager.pr_comment = _preview_commenter(cfg, target, ngit_cfg)
         result = manager.build(
             pr_id, tip=tip, branch=str(detail.get("branch") or ""),
             nevent=str(detail.get("nevent") or ""), subject=str(detail.get("subject") or ""),
             task_id=str(link.get("task_id") or ""), board=str(link.get("board") or ""),
+            author=as_hex(str(detail.get("author") or "")),
             announce=not args.no_announce, force=True)
         record = store.preview_get(target.key, pr_id)
     finally:

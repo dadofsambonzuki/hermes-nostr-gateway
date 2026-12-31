@@ -289,7 +289,10 @@ CREATE TABLE IF NOT EXISTS ngit_outbox (
 -- PR previews: one row per (repository, PR root). A preview belongs to a PR for its life;
 -- `status` is pending/building/ready/failed/removed/expired, and only `ready` is served.
 -- `url` and its path parts are written only while ready, so a failed or retired preview
--- never advertises a link. `token` is the per-PR capability that makes the URL unguessable.
+-- never advertises a link. `token` is the per-PR capability that makes the URL unguessable;
+-- the URL path is `<pr-short>/<token>` with no tip, so a revision serves the same link.
+-- `announced` is the last `tip:status` commented on the card; `pr_announced` is the URL
+-- last commented on the PR root (once per URL, because a Nostr comment cannot be edited).
 CREATE TABLE IF NOT EXISTS previews (
     repo        TEXT NOT NULL,
     pr_id       TEXT NOT NULL,
@@ -311,6 +314,7 @@ CREATE TABLE IF NOT EXISTS previews (
     log_tail    TEXT,
     size_bytes  INTEGER NOT NULL DEFAULT 0,
     announced   TEXT,
+    pr_announced TEXT,
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL,
     built_at    INTEGER,
@@ -859,6 +863,14 @@ class Store:
             self.db.execute(
                 "ALTER TABLE advertised ADD COLUMN refused TEXT NOT NULL DEFAULT '{}'"
             )
+
+        preview_cols = {
+            row["name"] for row in self.db.execute("PRAGMA table_info(previews)")
+        }
+        if "pr_announced" not in preview_cols:
+            # A row written before the PR comment existed has announced nothing on the PR;
+            # the next successful build posts the stable link.
+            self.db.execute("ALTER TABLE previews ADD COLUMN pr_announced TEXT")
 
         self.db.execute(
             "INSERT OR IGNORE INTO delivery_cursor (identity) VALUES (?)", (self.identity,)
@@ -2582,7 +2594,7 @@ class Store:
     PREVIEW_FIELDS = (
         "repo_name", "branch", "tip", "status", "token", "url", "url_path", "rel_path",
         "dir", "task_id", "board", "nevent", "subject", "error", "reason", "log_tail",
-        "size_bytes", "announced", "created_at", "updated_at", "built_at",
+        "size_bytes", "announced", "pr_announced", "created_at", "updated_at", "built_at",
     )
 
     def preview_get(self, repo: str, pr_id: str) -> dict[str, Any] | None:

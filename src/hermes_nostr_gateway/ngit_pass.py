@@ -1727,7 +1727,8 @@ class Sync:
                         nevent=str(note.get("nevent") or ""),
                         subject=str(note.get("subject") or ""),
                         task_id=str(link.get("task_id") or ""),
-                        board=str(link.get("board") or ""), announce=True)
+                        board=str(link.get("board") or ""),
+                        author=as_hex(str(note.get("author") or "")), announce=True)
                 except Exception as exc:  # noqa: BLE001 - a build must not kill the pass
                     p["failed"] += 1
                     report.notes.append(

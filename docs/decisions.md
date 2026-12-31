@@ -7,7 +7,7 @@ scope, gates and PR. A decision earned by a blocked card lands here once it is m
 Each entry says what was decided and *why*, because the reason is the part that stops the same
 argument coming back.
 
-## Previews are a static build, a capability URL and a card note
+## Previews are a static build, a stable capability URL and a PR comment
 
 A PR preview is static build output served from a dedicated directory, not a running copy of
 the app: the stacked-PR case that motivated the feature (try a Vite/React change before
@@ -15,19 +15,24 @@ merging) needs only `dist/`, and a static directory has no service port, process
 or per-language runner to isolate. Dynamic previews can layer on the same record and URL
 shape later.
 
-The URL is `<public_url>/p/<pr>/<tip>/<token>/` — the PR and tip make it deterministic and
-make a revision a new URL, and the token is a capability an unguessable path needs. The link
-is posted on the PR's kanban card, never as a PR comment or channel notice: a Nostr thread is
-public and a private installation's preview URL is not. The server listens on loopback with a
-reverse proxy in front; that is where a hostname and any extra network gate live.
+The URL is `<public_url>/p/<pr>/<token>/` — the PR and its token, with **no tip** in the
+path, so the link is stable for the PR's life. Nostr events cannot be edited, so the link is
+posted once as a kind-1111 comment on the PR (signed by the gateway identity, no separate bot
+role: it is an output, not a permission decision) and a revision rebuilds what the same URL
+serves instead of minting a URL the old comment could never name. The token is the
+unguessable capability the path needs and stays with the PR across revisions; it is re-minted
+only after a removed or expired preview, and the changed URL gets a new comment. The link is
+also posted on the PR's kanban card, per tip. The server listens on loopback with a reverse
+proxy in front; that is where a hostname and any extra network gate live.
 
 The build gets a `git archive` snapshot and an explicit environment, and runs inside
 bubblewrap with `/home` and `/tmp` as empty tmpfs mounts — the gateway identity, review key,
 config, state DB and live checkout do not exist in its namespace. A build failure removes
-the old output before the new tip is attempted and clears the URL, because a link that
-outlives the code it named is worse than no link. Failed tips are not retried automatically;
-a revision or `hng preview build` is the retry, so a broken PR cannot spend every pass's
-build budget or repost the same error every ten minutes.
+the old output before the new tip is attempted and clears the URL, because a failed rebuild
+should 404 rather than keep serving the previous tip; failures stay on the card and are
+never commented on the PR. Failed tips are not retried automatically; a revision or
+`hng preview build` is the retry, so a broken PR cannot spend every pass's build budget or
+repost the same error every ten minutes.
 
 Why not a foreground dev server or a per-project runner: every project would re-invent the
 build environment, credential isolation and cleanup, and one of them would get the secret

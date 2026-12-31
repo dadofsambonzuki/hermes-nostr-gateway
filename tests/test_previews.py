@@ -20,17 +20,28 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+import nostr_sdk as sdk
 import pytest
 import yaml
 
 from git_sandbox import git as sandbox_git
 from git_sandbox import make_clone
-from hermes_nostr_gateway import cli, ngit, ngit_config, ngit_fold, ngit_labels, previews
+from hermes_nostr_gateway import (
+    cli,
+    ngit,
+    ngit_config,
+    ngit_fold,
+    ngit_labels,
+    ngit_verdict,
+    previews,
+)
 from hermes_nostr_gateway.ngit_config import PreviewConfig
 from hermes_nostr_gateway.preview_server import PreviewServer, safe_request_path
 from hermes_nostr_gateway.store import Store
 from test_ngit import (
     BOARD,
+    REVIEW_HEX,
+    SELF_HEX,
     STRANGER_HEX,
     TRUSTED_HEX,
     Harness,
@@ -61,6 +72,18 @@ class FakeBoard:
     def comment(self, task_id: str, author: str, body: str) -> int:
         self.comments.append((task_id, author, body))
         return len(self.comments)
+
+
+class FakePrComments:
+    """The PR-root comment publisher: records what would be published and can refuse."""
+
+    def __init__(self, deliver: bool = True):
+        self.calls: list[tuple[str, str, str]] = []
+        self.deliver = deliver
+
+    def __call__(self, pr_id: str, body: str, *, author: str = "") -> bool:
+        self.calls.append((pr_id, body, author))
+        return self.deliver
 
 
 class Repo:
@@ -170,20 +193,82 @@ def test_config_defaults_and_disable_switch():
     assert ngit_config.preview_for(cfg, off_target) is None
 
 
-def test_preview_url_shape_is_pr_tip_and_token():
+def test_preview_url_shape_is_pr_and_token_with_no_tip():
     cfg = make_preview_config()
-    url, path, rel = previews.preview_urls(cfg, PR_ID, "c" * 40, "tok-123")
-    assert url == f"{PUBLIC}/p/abababab/cccccccc/tok-123/"
-    assert path == "/mastery/p/abababab/cccccccc/tok-123/"
-    assert rel == "p/abababab/cccccccc/tok-123"
+    url, path, rel = previews.preview_urls(cfg, PR_ID, "tok-123")
+    assert url == f"{PUBLIC}/p/abababab/tok-123/"
+    assert path == "/mastery/p/abababab/tok-123/"
+    assert rel == "p/abababab/tok-123"
+    # The tip is not in the URL: the link is stable for the PR's life.
+    assert "c" * 8 not in url
     public = make_preview_config(access="none")
-    url_none, _path, rel_none = previews.preview_urls(public, PR_ID, "c" * 40, "tok-123")
-    assert url_none == f"{PUBLIC}/p/abababab/cccccccc/"
-    assert rel_none == "p/abababab/cccccccc"
-    assert previews.short_url(url) == f"{PUBLIC}/p/abababab/cccccccc/<token>/"
+    url_none, _path, rel_none = previews.preview_urls(public, PR_ID, "tok-123")
+    assert url_none == f"{PUBLIC}/p/abababab/"
+    assert rel_none == "p/abababab"
+    assert previews.short_url(url) == f"{PUBLIC}/p/abababab/<token>/"
     assert previews.parse_listen("127.0.0.1:8477") == ("127.0.0.1", 8477)
     with pytest.raises(previews.PreviewError):
         previews.parse_listen("no-port")
+
+
+def test_pr_comment_publisher_signs_a_kind_1111_comment_on_the_pr_root():
+    keys = sdk.Keys.generate()
+    sent: list[tuple[dict, tuple[str, ...], str | None]] = []
+
+    def fake_publish(event, relays, secret=None):
+        sent.append((dict(event), tuple(relays), secret))
+        return {relay: (True, None) for relay in relays}
+
+    publisher = previews.PrCommentPublisher(
+        ["wss://relay.example"], secret=keys.secret_key().to_hex(),
+        publish=fake_publish, now=lambda: 1_800_000_000)
+    body = f"preview ready: {PUBLIC}/p/abababab/tok-123/\nPR abababab tip cccccccc · 0.1 MB"
+
+    assert publisher(PR_ID, body, author=TRUSTED_HEX)
+
+    event, relays, _secret = sent[0]
+    assert event["kind"] == 1111
+    assert event["content"] == body
+    assert event["pubkey"] == keys.public_key().to_hex(), "signed by the gateway identity"
+    assert ["E", PR_ID] in event["tags"] and ["K", "1618"] in event["tags"]
+    assert ["P", TRUSTED_HEX] in event["tags"] and ["p", TRUSTED_HEX] in event["tags"]
+    assert relays == ("wss://relay.example",)
+    assert sdk.Event.from_json(json.dumps(event)).verify()
+
+
+def test_preview_comment_does_not_unseat_an_approval_as_newest_verdict():
+    tip = "c" * 40
+    approval = {
+        "kind": 1111, "id": "a" * 64, "pubkey": REVIEW_HEX, "created_at": 1000,
+        "content": f"## Verdict: approve\n\nLooks good.\n\nTip: {tip}", "tags": [],
+    }
+    record = {"pr_id": PR_ID, "url": f"{PUBLIC}/p/abababab/tok-123/", "tip": tip,
+              "size_bytes": 2048}
+    preview_comment = {
+        "kind": 1111, "id": "b" * 64, "pubkey": SELF_HEX, "created_at": 2000,
+        "content": previews._pr_comment_message(record), "tags": [],
+    }
+
+    found = ngit_labels.newest_verdict([approval, preview_comment],
+                                       [REVIEW_HEX, SELF_HEX])
+    assert found is not None and found.label == ngit_labels.APPROVED
+    assert found.event_id == approval["id"], "the newer prose comment is skipped"
+
+    view = {
+        "author": TRUSTED_HEX, "tip": tip,
+        "comments": [
+            {"id": approval["id"], "author": REVIEW_HEX, "body": approval["content"],
+             "created_at": 1000},
+            {"id": preview_comment["id"], "author": SELF_HEX,
+             "body": preview_comment["content"], "created_at": 2000},
+        ],
+        "ci": {"runs": [{"commit": tip, "conclusion": "success"}]},
+    }
+    authorship = ngit_verdict.check_authorship(
+        view, reviewers=[REVIEW_HEX, SELF_HEX], tip=tip)
+    assert authorship.verdict is not None and authorship.verdict.event_id == approval["id"]
+    assert authorship.label == ngit_labels.APPROVED
+    assert authorship.ok, authorship.why
 
 
 # -- building -----------------------------------------------------------------
@@ -204,9 +289,10 @@ def test_build_fetches_the_pr_tip_and_builds_into_a_private_preview(tmp_path, re
     assert row["status"] == "ready"
     assert row["tip"] == repo.tip
     assert row["token"] and len(row["token"]) >= 32
-    assert row["url"] == f"{PUBLIC}/p/abababab/{repo.tip[:8]}/{row['token']}/"
-    assert row["url_path"] == f"/mastery/p/abababab/{repo.tip[:8]}/{row['token']}/"
-    assert row["rel_path"] == f"p/abababab/{repo.tip[:8]}/{row['token']}"
+    assert row["url"] == f"{PUBLIC}/p/abababab/{row['token']}/"
+    assert row["url_path"] == f"/mastery/p/abababab/{row['token']}/"
+    assert row["rel_path"] == f"p/abababab/{row['token']}"
+    assert repo.tip[:8] not in row["url"], "the tip is not in the stable URL"
     assert repo.has_commit(repo.tip), "the build fetched the tip from origin"
     out = Path(row["dir"]) / "out"
     assert (out / "index.html").read_text() == "v1\n"
@@ -223,7 +309,7 @@ def test_build_fetches_the_pr_tip_and_builds_into_a_private_preview(tmp_path, re
     assert len(board.comments) == 1
 
 
-def test_revision_rebuilds_at_a_new_tip_url_and_keeps_the_token(tmp_path, repo, store):
+def test_revision_rebuilds_at_the_same_stable_url_and_keeps_the_token(tmp_path, repo, store):
     board = FakeBoard()
     manager = previews.PreviewManager(
         store=store, repo_key="repo-key", repo_path=repo.repo,
@@ -236,22 +322,103 @@ def test_revision_rebuilds_at_a_new_tip_url_and_keeps_the_token(tmp_path, repo, 
 
     assert second.ok
     assert repo.tip[:8] != tip2[:8]
-    assert second.url == f"{PUBLIC}/p/abababab/{tip2[:8]}/{token}/"
-    assert first.url != second.url
+    assert second.url == f"{PUBLIC}/p/abababab/{token}/"
+    assert first.url == second.url, "a revision serves the same stable URL"
     row = store.preview_get("repo-key", PR_ID)
     assert row["token"] == token and row["tip"] == tip2
+    assert row["url"] == second.url and row["tip"] == tip2
     assert (Path(row["dir"]) / "out" / "index.html").read_text() == "v2\n"
     assert len(board.comments) == 2 and second.url in board.comments[1][2]
 
 
+def test_build_comments_the_stable_link_on_the_pr_once(tmp_path, repo, store):
+    board = FakeBoard()
+    pr_comments = FakePrComments()
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(), root=tmp_path / "previews", board=board,
+        pr_comment=pr_comments)
+    first = manager.build(PR_ID, tip=repo.tip, branch="pr/widget", task_id=TASK_ID,
+                          author=TRUSTED_HEX)
+
+    assert first.ok
+    row = store.preview_get("repo-key", PR_ID)
+    url = f"{PUBLIC}/p/abababab/{row['token']}/"
+    assert row["url"] == url and row["pr_announced"] == url
+    assert len(pr_comments.calls) == 1
+    pr_id, body, author = pr_comments.calls[0]
+    assert pr_id == PR_ID and author == TRUSTED_HEX
+    assert body.splitlines()[0] == f"preview ready: {url}"
+    assert repo.tip[:8] in body and "MB" in body
+    assert len(board.comments) == 1, "the card comment stays as it was"
+
+    # A second commit rebuilds the same stable URL: the card gets its per-tip comment, the
+    # PR gets no second comment because its link still names the same URL.
+    tip2 = repo.commit_push({"app.txt": "v2\n", "asset.css": "body{color:red}\n"})
+    second = manager.build(PR_ID, tip=tip2, branch="pr/widget", task_id=TASK_ID,
+                           author=TRUSTED_HEX)
+    assert second.ok and second.url == url
+    assert len(pr_comments.calls) == 1
+    assert len(board.comments) == 2
+    row = store.preview_get("repo-key", PR_ID)
+    assert row["tip"] == tip2 and row["pr_announced"] == url
+
+
+def test_token_rotation_after_expiry_comments_the_new_url(tmp_path, repo, store):
+    clock = [1_000_000]
+    pr_comments = FakePrComments()
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(retention_hours=1), root=tmp_path / "previews",
+        pr_comment=pr_comments, now=lambda: clock[0])
+    manager.build(PR_ID, tip=repo.tip, branch="pr/widget", task_id=TASK_ID)
+    first = store.preview_get("repo-key", PR_ID)
+    url1, token1 = first["url"], first["token"]
+    assert first["pr_announced"] == url1 and len(pr_comments.calls) == 1
+
+    manager.expire(now=clock[0] + 3601)
+    tip2 = repo.commit_push({"app.txt": "v2\n", "asset.css": "body{}\n"})
+    result = manager.build(PR_ID, tip=tip2, branch="pr/widget", task_id=TASK_ID)
+
+    assert result.ok
+    row = store.preview_get("repo-key", PR_ID)
+    assert row["token"] != token1
+    assert row["url"] != url1 and row["url"] == f"{PUBLIC}/p/abababab/{row['token']}/"
+    assert len(pr_comments.calls) == 2
+    assert row["url"] in pr_comments.calls[1][1]
+    assert row["pr_announced"] == row["url"]
+
+
+def test_pr_announcement_is_recorded_only_when_a_relay_takes_it(tmp_path, repo, store):
+    pr_comments = FakePrComments(deliver=False)
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(), root=tmp_path / "previews",
+        pr_comment=pr_comments)
+    manager.build(PR_ID, tip=repo.tip, branch="pr/widget", task_id=TASK_ID)
+    row = store.preview_get("repo-key", PR_ID)
+    assert row["status"] == "ready"
+    assert row["pr_announced"] is None, "a refused comment is not recorded as announced"
+
+    # With no earlier announcement, the next successful build tries again.
+    pr_comments.deliver = True
+    tip2 = repo.commit_push({"app.txt": "v2\n", "asset.css": "body{}\n"})
+    manager.build(PR_ID, tip=tip2, branch="pr/widget", task_id=TASK_ID)
+    row = store.preview_get("repo-key", PR_ID)
+    assert len(pr_comments.calls) == 2
+    assert row["pr_announced"] == row["url"]
+
+
 def test_failed_build_clears_output_and_advertises_no_url(tmp_path, repo, store):
     board = FakeBoard()
+    pr_comments = FakePrComments()
     manager = previews.PreviewManager(
         store=store, repo_key="repo-key", repo_path=repo.repo,
         config=make_preview_config(command=BUILD_FAILS_ON_FAIL),
-        root=tmp_path / "previews", board=board)
+        root=tmp_path / "previews", board=board, pr_comment=pr_comments)
     good = manager.build(PR_ID, tip=repo.tip, branch="pr/widget", task_id=TASK_ID)
     assert good.ok
+    assert len(pr_comments.calls) == 1
     old_dir = Path(store.preview_get("repo-key", PR_ID)["dir"])
 
     failing = repo.commit_push({"app.txt": "fail\n"})
@@ -267,12 +434,14 @@ def test_failed_build_clears_output_and_advertises_no_url(tmp_path, repo, store)
     failure_body = board.comments[-1][2]
     assert "failed" in failure_body and "boom from build" in failure_body
     assert "https://" not in failure_body, "a failed build advertises no preview URL"
+    assert len(pr_comments.calls) == 1, "failures stay on the card only"
 
     # The same failing tip is not announced again (and the pass does not retry it).
     before = len(board.comments)
     again = manager.build(PR_ID, tip=failing, branch="pr/widget", task_id=TASK_ID)
     assert not again.ok
     assert len(board.comments) == before
+    assert len(pr_comments.calls) == 1
 
 
 # -- snapshots and the entry page ---------------------------------------------
@@ -836,7 +1005,7 @@ async def test_preview_server_serves_only_ready_previews_at_the_capability_path(
     built = manager.build(PR_ID, tip=repo.tip, branch="pr/widget", announce=False)
     assert built.ok
     row = store.preview_get("repo-key", PR_ID)
-    prefix = f"/mastery/p/abababab/{repo.tip[:8]}/{row['token']}"
+    prefix = f"/mastery/p/abababab/{row['token']}"
     server, port = await serve(store)
     try:
         status, headers, body = await asyncio.to_thread(fetch, port, prefix + "/")
@@ -860,16 +1029,17 @@ async def test_preview_server_serves_only_ready_previews_at_the_capability_path(
         assert status == 404
 
         # A proxy that strips the public path still matches the relative path.
-        stripped = f"/p/abababab/{repo.tip[:8]}/{row['token']}/"
+        stripped = f"/p/abababab/{row['token']}/"
         status, _headers, body = await asyncio.to_thread(fetch, port, stripped)
         assert status == 200 and body == b"v1\n"
 
-        # Wrong token, wrong tip, traversal: no detail, no file.
+        # Wrong token, a tip-in-the-path URL from before the stable shape, traversal: no
+        # detail, no file.
         wrong = prefix.replace(row["token"], "x" * len(row["token"]))
         status, _headers, body = await asyncio.to_thread(fetch, port, wrong + "/")
         assert status == 404
-        old_tip = prefix.replace(repo.tip[:8], "0" * 8)
-        status, _headers, _body = await asyncio.to_thread(fetch, port, old_tip + "/")
+        old_tip = f"/mastery/p/abababab/{repo.tip[:8]}/{row['token']}/"
+        status, _headers, _body = await asyncio.to_thread(fetch, port, old_tip)
         assert status == 404
         status, _headers, _body = await asyncio.to_thread(
             fetch, port, prefix + "/%2e%2e/%2e%2e/secret.txt")
@@ -893,36 +1063,38 @@ async def test_preview_server_serves_only_ready_previews_at_the_capability_path(
 
 
 @pytest.mark.asyncio
-async def test_old_tip_and_failed_previews_stop_serving(tmp_path, repo, store):
+async def test_rebuild_serves_the_new_build_at_the_same_url_and_failures_stop_serving(
+        tmp_path, repo, store):
     manager = previews.PreviewManager(
         store=store, repo_key="repo-key", repo_path=repo.repo,
         config=make_preview_config(command=BUILD_FAILS_ON_FAIL),
         root=tmp_path / "previews")
     manager.build(PR_ID, tip=repo.tip, branch="pr/widget", announce=False)
     row = store.preview_get("repo-key", PR_ID)
-    first_prefix = f"/mastery/p/abababab/{repo.tip[:8]}/{row['token']}"
+    stable = f"/mastery/p/abababab/{row['token']}"
     server, port = await serve(store)
     try:
-        status, _h, _b = await asyncio.to_thread(fetch, port, first_prefix + "/")
+        status, _h, _b = await asyncio.to_thread(fetch, port, stable + "/")
         assert status == 200
 
         tip2 = repo.commit_push({"app.txt": "v2\n", "asset.css": "body{}\n"})
         second = manager.build(PR_ID, tip=tip2, branch="pr/widget", announce=False)
         assert second.ok
-        row = store.preview_get("repo-key", PR_ID)
-        second_prefix = f"/mastery/p/abababab/{tip2[:8]}/{row['token']}"
-        status, _h, _b = await asyncio.to_thread(fetch, port, first_prefix + "/")
-        assert status == 404, "the previous tip's URL is no longer served"
-        status, _h, body = await asyncio.to_thread(fetch, port, second_prefix + "/")
+        # The same stable URL now serves the new build; the old tip-in-path URL was never
+        # a route under the stable shape.
+        status, _h, body = await asyncio.to_thread(fetch, port, stable + "/")
         assert status == 200 and body == b"v2\n"
+        old_shape = f"/mastery/p/abababab/{repo.tip[:8]}/{row['token']}/"
+        status, _h, _b = await asyncio.to_thread(fetch, port, old_shape)
+        assert status == 404
 
         failing = repo.commit_push({"app.txt": "fail\n"})
         failed = manager.build(PR_ID, tip=failing, branch="pr/widget", announce=False)
         assert not failed.ok
-        status, _h, _b = await asyncio.to_thread(fetch, port, second_prefix + "/")
-        assert status == 404, "a failed rebuild takes the old preview offline"
+        status, _h, _b = await asyncio.to_thread(fetch, port, stable + "/")
+        assert status == 404, "a failed rebuild takes the preview offline"
         manager.retire(PR_ID, "merged")
-        status, _h, _b = await asyncio.to_thread(fetch, port, second_prefix + "/")
+        status, _h, _b = await asyncio.to_thread(fetch, port, stable + "/")
         assert status == 404
     finally:
         await server.stop()
@@ -935,15 +1107,39 @@ async def test_access_none_omits_the_token_only_when_configured(tmp_path, repo, 
         config=make_preview_config(access="none"), root=tmp_path / "previews")
     result = manager.build(PR_ID, tip=repo.tip, branch="pr/widget", announce=False)
     assert result.ok
-    assert result.url == f"{PUBLIC}/p/abababab/{repo.tip[:8]}/"
+    assert result.url == f"{PUBLIC}/p/abababab/"
     server, port = await serve(store)
     try:
         status, _h, body = await asyncio.to_thread(
-            fetch, port, f"/mastery/p/abababab/{repo.tip[:8]}/")
+            fetch, port, "/mastery/p/abababab/")
         assert status == 200 and body == b"v1\n"
         status, _h, _b = await asyncio.to_thread(
-            fetch, port, f"/mastery/p/abababab/{repo.tip[:8]}/../")
+            fetch, port, "/mastery/p/abababab/../")
         assert status in (400, 404)
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_merged_prs_link_404s_and_the_pr_comment_stays(tmp_path, repo, store):
+    pr_comments = FakePrComments()
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(), root=tmp_path / "previews",
+        pr_comment=pr_comments)
+    built = manager.build(PR_ID, tip=repo.tip, branch="pr/widget", task_id=TASK_ID)
+    assert built.ok and len(pr_comments.calls) == 1
+    row = store.preview_get("repo-key", PR_ID)
+    path = f"/mastery/p/abababab/{row['token']}/"
+    server, port = await serve(store)
+    try:
+        status, _h, body = await asyncio.to_thread(fetch, port, path)
+        assert status == 200 and body == b"v1\n"
+        manager.retire(PR_ID, "merged")
+        status, _h, _b = await asyncio.to_thread(fetch, port, path)
+        assert status == 404, "a merged PR's link 404s"
+        assert len(pr_comments.calls) == 1, "the PR comment stays"
+        assert store.preview_get("repo-key", PR_ID)["pr_announced"] == row["url"]
     finally:
         await server.stop()
 
@@ -959,13 +1155,14 @@ def test_safe_request_path_rejects_traversal_and_control_characters():
 # -- lifecycle through the ngit pass -----------------------------------------
 
 
-def _sync_previews(tmp_path: Path, home: Path, store: Store, repo: Repo, **config_overrides):
+def _sync_previews(tmp_path: Path, home: Path, store: Store, repo: Repo,
+                   pr_comment=None, **config_overrides):
     harness = Harness(home, store)
     harness.target = replace(harness.target, repo=repo.repo)
     manager = previews.PreviewManager(
         store=store, repo_key=harness.target.key, repo_path=repo.repo,
         config=make_preview_config(**config_overrides), root=tmp_path / "previews",
-        board=harness.board, now=lambda: harness.now())
+        board=harness.board, pr_comment=pr_comment, now=lambda: harness.now())
     harness.previews = manager
     return harness, manager
 
@@ -979,7 +1176,7 @@ def test_sync_opens_reviews_and_previews_a_trusted_pr(tmp_path, home, store, rep
 
     row = store.preview_get(harness.target.key, pr.id)
     assert row is not None and row["status"] == "ready"
-    assert row["url"] == f"{PUBLIC}/p/a1a1a1a1/{repo.tip[:8]}/{row['token']}/"
+    assert row["url"] == f"{PUBLIC}/p/a1a1a1a1/{row['token']}/"
     assert report.previews["built"] == 1
     assert any("preview ready for PR a1a1a1a1" in note for note in report.notes)
     assert any(line.startswith("previews: 1 built") for line in report.lines())
@@ -995,12 +1192,18 @@ def test_sync_opens_reviews_and_previews_a_trusted_pr(tmp_path, home, store, rep
 
 
 def test_sync_revision_rebuilds_and_merge_retires_the_preview(tmp_path, home, store, repo):
-    harness, _manager = _sync_previews(tmp_path, home, store, repo)
+    pr_comments = FakePrComments()
+    harness, _manager = _sync_previews(tmp_path, home, store, repo,
+                                       pr_comment=pr_comments)
     pr = make_pr("a1", commit=repo.tip, branch="pr/widget")
     harness.prs_data = ([pr], [])
     harness.sync()
     first = store.preview_get(harness.target.key, pr.id)
     assert first["status"] == "ready"
+    assert first["pr_announced"] == first["url"]
+    assert len(pr_comments.calls) == 1
+    assert pr_comments.calls[0][0] == pr.id and pr_comments.calls[0][2] == TRUSTED_HEX
+    assert pr_comments.calls[0][1].startswith(f"preview ready: {first['url']}\n")
 
     tip2 = repo.commit_push({"app.txt": "v2\n", "asset.css": "body{color:red}\n"})
     revision = ngit_fold.Revision(pr_id=pr.id, event_id=event_id("b2"), commit=tip2,
@@ -1010,12 +1213,15 @@ def test_sync_revision_rebuilds_and_merge_retires_the_preview(tmp_path, home, st
 
     second = store.preview_get(harness.target.key, pr.id)
     assert second["status"] == "ready" and second["tip"] == tip2
-    assert second["url"] == f"{PUBLIC}/p/a1a1a1a1/{tip2[:8]}/{second['token']}/"
-    assert second["url"] != first["url"] and second["token"] == first["token"]
+    assert second["url"] == f"{PUBLIC}/p/a1a1a1a1/{second['token']}/"
+    assert second["url"] == first["url"] and second["token"] == first["token"]
     assert (Path(second["dir"]) / "out" / "index.html").read_text() == "v2\n"
     assert report.previews["built"] == 1
+    # The card comment stays per tip (both name the same stable URL); the PR comment is
+    # one per PR because its URL did not change.
     assert sum(1 for line in harness.comments(second["task_id"])
-               if second["url"] in str(line.get("body"))) == 1
+               if second["url"] in str(line.get("body"))) == 2
+    assert len(pr_comments.calls) == 1
 
     merge = ngit_fold.Merge(pr_id=pr.id, event_id=event_id("c3"),
                             commit="e" * 40, author=TRUSTED_HEX, created_at=3000)
@@ -1027,6 +1233,8 @@ def test_sync_revision_rebuilds_and_merge_retires_the_preview(tmp_path, home, st
     assert retired["url"] == ""
     assert not Path(retired["dir"]).exists()
     assert report.previews["removed"] == 1
+    assert len(pr_comments.calls) == 1, "the PR comment stays; nothing retracts it"
+    assert retired["pr_announced"] == first["url"]
 
 
 def test_sync_close_retires_the_preview(tmp_path, home, store, repo):

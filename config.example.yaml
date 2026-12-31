@@ -469,7 +469,7 @@ defaults:
 #         command: npm ci && npm run build
 #         output: dist           # the static directory to serve, relative to the snapshot
 #       public_url: https://preview.example/mastery
-#                                # preview URL is <public_url>/p/<pr>/<tip>/<token>/
+#                                # preview URL is <public_url>/p/<pr>/<token>/ (stable)
 #       access: token            # `token` (default, unguessable capability URL) or `none`
 #       sandbox: bwrap           # build inside bubblewrap (default) or `none` (opt-out)
 #       timeout_s: 120           # build timeout; keep builds_per_pass * timeout_s under the

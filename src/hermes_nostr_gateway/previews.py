@@ -1,14 +1,14 @@
 """PR preview environments for ngit repositories: build a tip, serve it privately.
 
-A preview is a disposable build of one PR tip into a static directory, served under a
-deterministic path naming the PR, the tip and an unguessable capability token:
+A preview is a disposable build of one PR tip into a static directory, served at a stable
+per-PR path naming the PR and an unguessable capability token -- no tip:
 
-    <public_url>/p/<pr-short>/<tip-short>/<token>/
+    <public_url>/p/<pr-short>/<token>/
 
 The lifecycle belongs to the ngit bridge (`ngit_pass` calls `PreviewManager`): an eligible
-PR whose tip has no successful build is built, a new revision rebuilds (a new tip means a
-new URL path), a close or merge retires it, and an old preview expires after
-`retention_hours`. Only a `ready` row is served: a failed build clears its output and
+PR whose tip has no successful build is built, a new revision rebuilds in place at the same
+URL (the directory is swapped), a close or merge retires it, and an old preview expires
+after `retention_hours`. Only a `ready` row is served: a failed build clears its output and
 advertises no URL.
 
 Isolation is not optional. The build runs on a `git archive` snapshot (submodule contents
@@ -16,9 +16,11 @@ resolved into it) in a dedicated directory, never in the live checkout; its envi
 an explicit allowlist rather than the gateway's (no identity, no review key, no config); and
 by default it runs inside a bubblewrap mount namespace in which the home directory, the
 gateway tree and the store do not exist. A build that leaves no non-empty `index.html` is a
-failure, not a `ready` preview. Nothing here publishes to a channel or a PR comment: the
-link is posted on the PR's kanban card, which is the private record a reviewer already
-reads.
+failure, not a `ready` preview. A successful build is announced on the PR's kanban card and
+-- once per PR, on the first ready build -- as a NIP-22 kind-1111 comment on the PR root
+signed by the gateway identity. The URL carries no tip so that comment, which a Nostr event
+cannot edit, stays the PR's permanent link while a revision rebuilds what the link serves.
+Failures stay on the card.
 """
 
 from __future__ import annotations
@@ -40,7 +42,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from .ngit_config import PreviewConfig
@@ -133,16 +135,17 @@ def preview_id(pr_id: str) -> str:
     return text[:8]
 
 
-def preview_urls(config: PreviewConfig, pr_id: str, tip: str, token: str) -> tuple[str, str, str]:
-    """(full URL, URL path, proxy-stripped path) for one preview tip.
+def preview_urls(config: PreviewConfig, pr_id: str, token: str) -> tuple[str, str, str]:
+    """(full URL, URL path, proxy-stripped path) for one PR's preview.
 
-    The tip is in the path as well as the PR: a revision gets a new URL instead of silently
-    changing what the old link serves. The token is the unguessable part; `access: none`
-    omits it only when the operator has said the content is public.
+    The path is the PR and its token, with no tip: the link is stable for the PR's life so
+    the comment posted on the PR never has to be edited -- a Nostr event is immutable -- and a
+    revision silently rebuilds what the same URL serves instead. The token is the unguessable
+    part; `access: none` omits it only when the operator has said the content is public. The
+    tip stays in the row as the record of what is built.
     """
     short = preview_id(pr_id)
-    tip_short = str(tip or "")[:8] or "unknown"
-    rel = f"p/{short}/{tip_short}"
+    rel = f"p/{short}"
     if config.access == "token":
         rel += f"/{token}"
     base = config.public_url.rstrip("/")
@@ -858,12 +861,64 @@ def _remove_tree(path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
+class PrCommentPublisher:
+    """Publish a NIP-22 kind-1111 comment on a PR root, signed by the gateway identity.
+
+    A preview announcement is an output, not a permission decision, so it signs with the
+    gateway's own key -- no separate Preview Bot role and no allowlist entry. The relay set
+    is the one the bridge reads PRs from, so a reader that can see the PR can see its link.
+    """
+
+    def __init__(self, relays: Sequence[str], *, secret: str = "",
+                 publish: Callable[..., dict[str, tuple[bool, str | None]]] | None = None,
+                 sign: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+                 now: Callable[[], float] = time.time):
+        self.relays = tuple(str(relay).strip() for relay in relays if str(relay or "").strip())
+        self._secret = str(secret or "")
+        self._publish = publish
+        self._sign = sign
+        self._now = now
+
+    def _signed(self, event: dict[str, Any]) -> dict[str, Any]:
+        if self._sign is not None:
+            return self._sign(event)
+        import nostr_sdk as sdk
+
+        from .crypto import parse_secret, sign_event
+
+        keys = sdk.Keys.parse(parse_secret(self._secret))
+        return sign_event(event, keys)
+
+    def __call__(self, pr_id: str, body: str, *, author: str = "") -> bool:
+        """Sign one comment, send it to every relay, and say whether any accepted it."""
+        if not self.relays:
+            return False
+        try:
+            from .control import as_hex
+            from .ngit_verdict import comment_event
+
+            unsigned = comment_event(pr_id=pr_id, body=body, created_at=int(self._now()),
+                                     author=as_hex(str(author or "")))
+            signed = self._signed(unsigned)
+            publish = self._publish
+            if publish is None:
+                from .publisher import publish as publish_events
+
+                publish = publish_events
+            results = publish(signed, list(self.relays), secret=self._secret) or {}
+        except Exception as exc:  # noqa: BLE001 - announcing must not fail a preview build
+            log.warning("previews: could not comment on PR %s: %s", str(pr_id)[:8], exc)
+            return False
+        return any(bool(good) for good, _why in results.values())
+
+
 class PreviewManager:
     """One repository's preview lifecycle: build, retire, expire, inspect."""
 
     def __init__(self, *, store: Store, repo_key: str, repo_path: Path, config: PreviewConfig,
                  root: Path, board: Any | None = None,
                  board_factory: Callable[[str], Any | None] | None = None,
+                 pr_comment: Callable[..., bool] | None = None,
                  now: Callable[[], float] = time.time):
         self.store = store
         self.repo_key = str(repo_key)
@@ -872,6 +927,9 @@ class PreviewManager:
         self.root = Path(root)
         self.board = board
         self.board_factory = board_factory
+        #: Publishes the stable link as a kind-1111 comment on the PR root. Optional so a
+        #: deployment without relays, and tests that only care about the build, skip it.
+        self.pr_comment = pr_comment
         self._now = now
 
     # -- paths and urls ---------------------------------------------------
@@ -949,7 +1007,7 @@ class PreviewManager:
     # -- build ------------------------------------------------------------
 
     def build(self, pr_id: str, *, tip: str, branch: str = "", nevent: str = "",
-              subject: str = "", task_id: str = "", board: str = "",
+              subject: str = "", task_id: str = "", board: str = "", author: str = "",
               announce: bool = True, force: bool = False) -> BuildResult:
         """Build one PR tip into its preview directory and report what happened."""
         pr_id = str(pr_id or "").strip().lower()
@@ -1033,7 +1091,7 @@ class PreviewManager:
                 out_dest = preview_dir / "out"
                 _remove_tree(out_dest)
                 shutil.move(str(out_src), str(out_dest))
-                url, url_path, rel_path = preview_urls(self.config, pr_id, tip, token)
+                url, url_path, rel_path = preview_urls(self.config, pr_id, token)
                 record = self.store.preview_save(
                     self.repo_key, pr_id, now=int(self._now()), status=READY, url=url,
                     url_path=url_path, rel_path=rel_path, error=None, reason=None,
@@ -1041,6 +1099,7 @@ class PreviewManager:
                 duration = time.monotonic() - started
                 if announce:
                     self._announce(record, _success_message(record, duration))
+                    self._announce_pr(record, author=author)
                 return BuildResult(ok=True, status=READY, pr_id=pr_id, tip=tip, url=url,
                                    log_tail=tail, size_bytes=size, duration_s=duration)
             except Exception as exc:  # noqa: BLE001 - any failure becomes a recorded failure
@@ -1106,6 +1165,32 @@ class PreviewManager:
         self.store.preview_save(
             self.repo_key, str(record.get("pr_id") or ""),
             announced=key, now=int(self._now()))
+        return True
+
+    def _announce_pr(self, record: Mapping[str, Any], *, author: str = "") -> bool:
+        """Post the stable preview link on the PR once per URL.
+
+        The card comment is per tip; this one is per PR, because the URL is stable and a
+        Nostr comment cannot be edited. A second comment goes out only when the URL changed
+        (the token is re-minted after the preview was removed or expired), and a failed
+        build never reaches the PR at all. The announced URL is recorded on the row so a
+        per-tip rebuild that produces the same link stays quiet.
+        """
+        if self.pr_comment is None:
+            return False
+        url = str(record.get("url") or "")
+        if not url or str(record.get("pr_announced") or "") == url:
+            return False
+        pr_id = str(record.get("pr_id") or "")
+        try:
+            posted = bool(self.pr_comment(pr_id, _pr_comment_message(record), author=author))
+        except Exception as exc:  # noqa: BLE001 - the announcement must not fail the build
+            log.warning("previews: could not comment on PR %s: %s", pr_id[:8], exc)
+            return False
+        if not posted:
+            return False
+        self.store.preview_save(
+            self.repo_key, pr_id, pr_announced=url, now=int(self._now()))
         return True
 
     # -- retire / expire --------------------------------------------------
@@ -1189,6 +1274,16 @@ def _write_log(path: Path, output: str) -> None:
         log.warning("previews: could not write build log %s: %s", path, exc)
 
 
+def _pr_comment_message(record: Mapping[str, Any]) -> str:
+    """What the PR comment says: the stable link, plus the tip and size of the build that
+    created the comment. A rebuild does not edit it; the URL serves the new build."""
+    mb = int(record.get("size_bytes") or 0) / (1024 * 1024)
+    return (
+        f"preview ready: {record.get('url')}\n"
+        f"PR {preview_id(str(record.get('pr_id') or ''))} tip "
+        f"{str(record.get('tip') or '')[:8]} · {mb:.1f} MB")
+
+
 def _success_message(record: Mapping[str, Any], duration: float) -> str:
     mb = int(record.get("size_bytes") or 0) / (1024 * 1024)
     return (
@@ -1223,8 +1318,8 @@ def short_url(url: str) -> str:
     parts = [part for part in parsed.path.split("/") if part]
     if "p" in parts:
         index = parts.index("p")
-        if len(parts) - index - 1 >= 3:
-            # `/p/<pr>/<tip>/<token>`: the final segment is the capability token.
+        if len(parts) - index - 1 >= 2:
+            # `/p/<pr>/<token>`: the final segment is the capability token.
             parts[-1] = "<token>"
     return parsed._replace(path="/" + "/".join(parts) + "/").geturl()
 
