@@ -11,12 +11,14 @@ new URL path), a close or merge retires it, and an old preview expires after
 `retention_hours`. Only a `ready` row is served: a failed build clears its output and
 advertises no URL.
 
-Isolation is not optional. The build runs on a `git archive` snapshot in a dedicated
-directory, never in the live checkout; its environment is an explicit allowlist rather than
-the gateway's (no identity, no review key, no config); and by default it runs inside a
-bubblewrap mount namespace in which the home directory, the gateway tree and the store do
-not exist. Nothing here publishes to a channel or a PR comment: the link is posted on the
-PR's kanban card, which is the private record a reviewer already reads.
+Isolation is not optional. The build runs on a `git archive` snapshot (submodule contents
+resolved into it) in a dedicated directory, never in the live checkout; its environment is
+an explicit allowlist rather than the gateway's (no identity, no review key, no config); and
+by default it runs inside a bubblewrap mount namespace in which the home directory, the
+gateway tree and the store do not exist. A build that leaves no non-empty `index.html` is a
+failure, not a `ready` preview. Nothing here publishes to a channel or a PR comment: the
+link is posted on the PR's kanban card, which is the private record a reviewer already
+reads.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ import shutil
 import signal
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
 from contextlib import ExitStack, contextmanager
@@ -66,6 +69,13 @@ _STATUSES = (PENDING, BUILDING, READY, FAILED, REMOVED, EXPIRED)
 
 _OID = re.compile(r"^[0-9a-f]{40}$")
 _SLUG_BAD = re.compile(r"[^A-Za-z0-9._-]+")
+
+#: Submodule transports a snapshot may fetch over. `.gitmodules` comes from the PR and
+#: snapshot extraction runs on the host outside the build sandbox, so only network git
+#: transports are fetched: a `file://` URL, absolute path or remote helper (`ext::`) would
+#: copy another repository on this host into the build.
+_SUBMODULE_SCHEMES = ("https", "http", "ssh", "git")
+_SUBMODULE_MAX_DEPTH = 5
 
 
 class PreviewError(RuntimeError):
@@ -143,18 +153,28 @@ def preview_urls(config: PreviewConfig, pr_id: str, tip: str, token: str) -> tup
 # -- getting the tip's files --------------------------------------------------
 
 
-def _git(repo: Path, args: list[str], *, timeout: float = 120.0) -> subprocess.CompletedProcess[bytes]:
+def _run_git(args: list[str], *, timeout: float = 120.0,
+             env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
     try:
-        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
-                              timeout=timeout)
+        return subprocess.run(["git", *args], capture_output=True, timeout=timeout, env=env)
     except FileNotFoundError as exc:
         raise PreviewError("git could not be run: it is not on PATH") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise PreviewError(f"git {args[0] if args else ''} could not run: {exc}") from exc
 
 
+def _git(repo: Path, args: list[str], *, timeout: float = 120.0) -> subprocess.CompletedProcess[bytes]:
+    return _run_git(["-C", str(repo), *args], timeout=timeout)
+
+
 def _has_commit(repo: Path, tip: str) -> bool:
     done = _git(repo, ["cat-file", "-e", f"{tip}^{{commit}}"], timeout=30)
+    return done.returncode == 0
+
+
+def _has_commit_in(git_dir: Path, sha: str) -> bool:
+    done = _run_git(["--git-dir", str(git_dir), "cat-file", "-e", f"{sha}^{{commit}}"],
+                    timeout=30)
     return done.returncode == 0
 
 
@@ -199,21 +219,19 @@ def fetch_commit(repo: Path, tip: str, branch: str = "", *, timeout: float = 120
         f" ({why})")
 
 
-def extract_snapshot(repo: Path, tip: str, dest: Path, *, max_bytes: int) -> int:
-    """Extract the committed tree of `tip` into an empty `dest`; return bytes written.
+def _archive_into(git_args: list[str], tree_ish: str, dest: Path, *, total: int,
+                  max_bytes: int, what: str) -> int:
+    """Stream `git archive <tree_ish>` into `dest`; return the new snapshot byte total.
 
-    `git archive` reads the object graph and never touches the working tree or hooks. Only
-    regular files and directories plus relative, non-escaping symlinks are extracted: a PR
-    cannot plant an entry that writes outside the snapshot before the build even starts.
+    Only regular files and directories plus relative, non-escaping symlinks are extracted: a
+    PR cannot plant an entry that writes outside the snapshot before the build even starts.
     """
-    dest.mkdir(parents=True, exist_ok=True)
     try:
         proc = subprocess.Popen(
-            ["git", "-C", str(repo), "archive", "--format=tar", tip],
+            ["git", *git_args, "archive", "--format=tar", tree_ish],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as exc:
-        raise PreviewError(f"git archive could not start: {exc}") from exc
-    total = 0
+        raise PreviewError(f"{what} could not start: {exc}") from exc
     err = b""
     try:
         assert proc.stdout is not None
@@ -237,7 +255,7 @@ def extract_snapshot(repo: Path, tip: str, dest: Path, *, max_bytes: int) -> int
                         if (not link or link.startswith("/") or joined.startswith("../")
                                 or joined == ".."):
                             log.warning("previews: skipping an escaping symlink in %s: %s",
-                                        tip[:12], raw)
+                                        tree_ish[:12], raw)
                             continue
                         if target.exists() or target.is_symlink():
                             target.unlink()
@@ -258,7 +276,7 @@ def extract_snapshot(repo: Path, tip: str, dest: Path, *, max_bytes: int) -> int
                         output.flush()
                     os.chmod(target, mode)
         except tarfile.TarError as exc:
-            raise PreviewError(f"git archive {tip[:12]} produced no readable tar: {exc}") from exc
+            raise PreviewError(f"{what} produced no readable tar: {exc}") from exc
     finally:
         if proc.stdout is not None:
             try:
@@ -282,8 +300,279 @@ def extract_snapshot(repo: Path, tip: str, dest: Path, *, max_bytes: int) -> int
     if proc.returncode != 0:
         text = (err or b"").decode("utf-8", "replace").strip()
         raise PreviewError(
-            f"git archive {tip[:12]} failed ({proc.returncode}): {text[:200] or 'no output'}")
+            f"{what} failed ({proc.returncode}): {text[:200] or 'no output'}")
     return total
+
+
+def _parse_gitmodules(text: str) -> dict[str, dict[str, str]]:
+    """`path -> {name, url, branch}` from `git config --list` output for `.gitmodules`."""
+    by_name: dict[str, dict[str, str]] = {}
+    for line in str(text or "").splitlines():
+        key, sep, value = line.partition("=")
+        match = re.fullmatch(r"submodule\.(.+)\.(path|url|branch)", key.strip())
+        if not sep or not match:
+            continue
+        name, field = match.group(1), match.group(2)
+        by_name.setdefault(name, {"name": name})[field] = value.strip().strip('"')
+    return {entry["path"]: entry for entry in by_name.values() if entry.get("path")}
+
+
+def _gitmodules_at(git_args: list[str], tree_ish: str) -> dict[str, dict[str, str]]:
+    """The `.gitmodules` mapping in `tree_ish`; empty when the tree has no such blob."""
+    done = _run_git([*git_args, "config", "--blob", f"{tree_ish}:.gitmodules", "--list"],
+                    timeout=30)
+    if done.returncode != 0:
+        return {}
+    return _parse_gitmodules((done.stdout or b"").decode("utf-8", "replace"))
+
+
+def _submodule_entries(git_args: list[str], tree_ish: str) -> list[tuple[str, str]]:
+    """`(path, commit)` for every gitlink in the tree `tree_ish`."""
+    done = _run_git([*git_args, "ls-tree", "-r", "-z", tree_ish])
+    if done.returncode != 0:
+        text = (done.stderr or done.stdout or b"").decode("utf-8", "replace").strip()
+        raise PreviewError(
+            f"git ls-tree {tree_ish[:12]} failed ({done.returncode}): "
+            f"{text[:200] or 'no output'}")
+    entries: list[tuple[str, str]] = []
+    for record in (done.stdout or b"").split(b"\0"):
+        if not record:
+            continue
+        meta, tab, raw_path = record.partition(b"\t")
+        fields = meta.split()
+        if not tab or len(fields) != 3 or fields[0] != b"160000":
+            continue
+        entries.append((raw_path.decode("utf-8", "replace"),
+                        fields[2].decode("ascii", "replace")))
+    return entries
+
+
+def _resolve_submodule_url(base: str, url: str) -> str:
+    """Resolve a `.gitmodules` url, resolving `./` and `../` against the superproject's.
+
+    Follows git's rule: a url starting `../` removes the last path segment of `base` (so
+    `../sibling.git` names a repository beside the superproject's), `./` appends to it.
+    """
+    text = str(url or "").strip()
+    if not text or not text.startswith(("./", "../")):
+        return text
+    base = str(base or "").strip().rstrip("/")
+    if not base:
+        return ""
+    match = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*://)([^/]*)(.*)$", base)
+    if match:
+        prefix, authority, path = match.group(1), match.group(2), match.group(3)
+        while text.startswith(("./", "../")):
+            if text.startswith("../"):
+                text = text[3:]
+                if "/" in path:
+                    path = path.rsplit("/", 1)[0]
+            else:
+                text = text[2:]
+        return f"{prefix}{authority}{path}/{text}"
+    match = re.match(r"^([^/@:]+@[^/:]+):(.*)$", base)
+    if match:
+        prefix, path = match.group(1) + ":", match.group(2)
+        while text.startswith(("./", "../")):
+            if text.startswith("../"):
+                text = text[3:]
+                if "/" in path:
+                    path = path.rsplit("/", 1)[0]
+            else:
+                text = text[2:]
+        return f"{prefix}{path}/{text}" if path else f"{prefix}{text}"
+    return ""
+
+
+def _checked_submodule_url(url: str, *, path: str) -> str:
+    """Refuse fetching a submodule over anything but a network git transport.
+
+    Snapshot extraction runs on the host outside the build sandbox, so a `.gitmodules` url
+    pointing at a local path, a `file://` url or a remote helper (`ext::`) would copy
+    another repository on this host into the preview. Only git network transports are
+    fetched, and the fetch runs with terminal prompts disabled.
+    """
+    text = str(url or "").strip()
+    if not text or text.startswith("-"):
+        raise PreviewError(f"submodule {path!r} has no usable url to fetch from")
+    match = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://", text)
+    if match:
+        if match.group(1).lower() in _SUBMODULE_SCHEMES:
+            return text
+        raise PreviewError(
+            f"submodule {path!r} url {text!r} uses the {match.group(1)}:// transport; "
+            f"preview snapshots only fetch {', '.join(_SUBMODULE_SCHEMES)} remotes")
+    if re.fullmatch(r"[A-Za-z0-9._~-]+@[A-Za-z0-9._-]+:[^\s]+", text):
+        return text
+    raise PreviewError(
+        f"submodule {path!r} url {text!r} is not a network git remote; preview snapshots "
+        "do not read local paths or file:// urls")
+
+
+class _SnapshotExtractor:
+    """One tip's tree into a snapshot directory, including submodule contents.
+
+    `git archive` leaves a gitlink as an empty directory. Each submodule's pinned commit is
+    extracted from the checkout's own module object store when it is already there (no
+    network), and otherwise fetched from the url `.gitmodules` names — only when the
+    preview allows network and only over a network transport. A submodule that cannot be
+    resolved fails the snapshot loudly: a tree with a missing hugo theme builds into
+    zero-byte pages that still exit 0.
+    """
+
+    def __init__(self, repo: Path, dest: Path, *, max_bytes: int, network: bool):
+        self.repo = Path(repo)
+        self.dest = Path(dest)
+        self.max_bytes = int(max_bytes)
+        self.network = bool(network)
+        self.total = 0
+        self._temp: list[Path] = []
+
+    def run(self, tip: str) -> int:
+        self.dest.mkdir(parents=True, exist_ok=True)
+        try:
+            self.total = _archive_into(
+                ["-C", str(self.repo)], tip, self.dest, total=self.total,
+                max_bytes=self.max_bytes, what=f"git archive {tip[:12]}")
+            self._submodules(["-C", str(self.repo)], tip, depth=0,
+                             base_url=self._origin_url())
+            return self.total
+        finally:
+            for path in self._temp:
+                shutil.rmtree(path, ignore_errors=True)
+
+    def _origin_url(self) -> str:
+        done = _git(self.repo, ["config", "--get", "remote.origin.url"], timeout=30)
+        if done.returncode != 0:
+            return ""
+        return (done.stdout or b"").decode("utf-8", "replace").strip()
+
+    def _remote_url(self, git_args: list[str]) -> str:
+        done = _run_git([*git_args, "config", "--get", "remote.origin.url"], timeout=30)
+        if done.returncode != 0:
+            return ""
+        return (done.stdout or b"").decode("utf-8", "replace").strip()
+
+    def _common_git_dir(self) -> Path | None:
+        done = _git(self.repo, ["rev-parse", "--git-common-dir"], timeout=30)
+        if done.returncode != 0:
+            return None
+        text = (done.stdout or b"").decode("utf-8", "replace").strip()
+        if not text:
+            return None
+        candidate = Path(text)
+        if not candidate.is_absolute():
+            candidate = self.repo / candidate
+        return candidate.resolve()
+
+    def _local_module_dir(self, path: str, name: str, sha: str) -> Path | None:
+        """A local git dir holding `sha`: the checkout's submodule store, if initialised."""
+        candidates: list[Path] = []
+        checkout = self.repo / path
+        if (checkout / ".git").exists():
+            done = _run_git(["-C", str(checkout), "rev-parse", "--absolute-git-dir"],
+                            timeout=30)
+            if done.returncode == 0:
+                text = (done.stdout or b"").decode("utf-8", "replace").strip()
+                if text:
+                    candidates.append(Path(text))
+        common = self._common_git_dir()
+        if common is not None:
+            modules = (common / "modules").resolve()
+            for key in dict.fromkeys((name, path)):
+                if not key:
+                    continue
+                candidate = (modules / key).resolve()
+                if candidate.is_relative_to(modules):
+                    candidates.append(candidate)
+        for candidate in candidates:
+            if candidate.is_dir() and _has_commit_in(candidate, sha):
+                return candidate
+        return None
+
+    def _fetch_module(self, path: str, url: str, sha: str, branch: str) -> Path:
+        """Fetch `sha` from `url` into a throwaway bare repo; return its git dir."""
+        work = Path(tempfile.mkdtemp(prefix=".submodule-", dir=str(self.dest.parent)))
+        self._temp.append(work)
+        git_dir = work / "git"
+        _run_git(["init", "--quiet", "--bare", str(git_dir)], timeout=30)
+        env = dict(os.environ)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        attempts: list[str] = []
+        tries: list[tuple[str, list[str]]] = [
+            (f"commit {sha[:12]}", ["fetch", "--no-tags", "--quiet", "--depth", "1", url, sha]),
+        ]
+        if branch:
+            tries.append((f"branch {branch}", [
+                "fetch", "--no-tags", "--quiet", "--depth", "1", url,
+                f"refs/heads/{branch}:refs/heads/{branch}"]))
+        tries.append(("all branches", [
+            "fetch", "--no-tags", "--quiet", url, "+refs/heads/*:refs/heads/*"]))
+        for label, args in tries:
+            try:
+                done = _run_git(["--git-dir", str(git_dir), *args], timeout=120.0, env=env)
+            except PreviewError as exc:
+                attempts.append(f"{label}: {exc}")
+                break
+            if done.returncode == 0 and _has_commit_in(git_dir, sha):
+                return git_dir
+            text = (done.stderr or done.stdout or b"").decode("utf-8", "replace").strip()
+            attempts.append(f"{label}: {text.splitlines()[-1] if text else 'failed'}")
+        raise PreviewError(
+            f"submodule {path!r} at {sha[:12]} could not be fetched from {url} "
+            f"({'; '.join(attempts[-2:]) or 'no attempt succeeded'})")
+
+    def _submodules(self, git_args: list[str], tree_ish: str, *, depth: int,
+                    base_url: str) -> None:
+        entries = _submodule_entries(git_args, tree_ish)
+        if not entries:
+            return
+        if depth >= _SUBMODULE_MAX_DEPTH:
+            names = ", ".join(path for path, _sha in entries)
+            raise PreviewError(
+                f"submodules nested more than {_SUBMODULE_MAX_DEPTH} deep: {names}")
+        modules = _gitmodules_at(git_args, tree_ish)
+        for path, sha in entries:
+            pure = PurePosixPath(path)
+            if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+                raise PreviewError(f"submodule path escapes the build directory: {path!r}")
+            info = modules.get(path, {})
+            name = str(info.get("name") or path)
+            url = _resolve_submodule_url(base_url, str(info.get("url") or ""))
+            module_dir = self._local_module_dir(path, name, sha)
+            if module_dir is None:
+                if not url:
+                    raise PreviewError(
+                        f"submodule {path!r} at {sha[:12]} has no url in .gitmodules and "
+                        "its commit is not in the checkout's module store")
+                if not self.network:
+                    raise PreviewError(
+                        f"submodule {path!r} at {sha[:12]} is not in the checkout's module "
+                        f"store and needs a fetch from {url}, but network is disabled for "
+                        "preview builds")
+                url = _checked_submodule_url(url, path=path)
+                module_dir = self._fetch_module(path, url, sha,
+                                                str(info.get("branch") or ""))
+            module_args = ["--git-dir", str(module_dir)]
+            target = self.dest.joinpath(*pure.parts)
+            target.mkdir(parents=True, exist_ok=True)
+            self.total = _archive_into(
+                module_args, sha, target, total=self.total, max_bytes=self.max_bytes,
+                what=f"submodule {path} ({sha[:12]})")
+            nested_base = self._remote_url(module_args) or url
+            self._submodules(module_args, sha, depth=depth + 1, base_url=nested_base)
+
+
+def extract_snapshot(repo: Path, tip: str, dest: Path, *, max_bytes: int,
+                     network: bool = True) -> int:
+    """Extract the committed tree of `tip` into an empty `dest`; return bytes written.
+
+    `git archive` reads the object graph and never touches the working tree or hooks, and
+    leaves each submodule entry as an empty directory: submodule contents are extracted
+    after it (from the checkout's module store when present, else fetched when `network`
+    allows). `network` is the same switch as the build sandbox's network.
+    """
+    return _SnapshotExtractor(repo, dest, max_bytes=max_bytes, network=network).run(tip)
 
 
 # -- running the build --------------------------------------------------------
@@ -512,6 +801,42 @@ def measure_output(out_dir: Path, *, max_bytes: int) -> int:
     return total
 
 
+def require_entry_page(out_dir: Path) -> int:
+    """Refuse output with no non-empty `index.html`; return its byte size.
+
+    A build tool that cannot find its layouts (a hugo theme kept as a submodule, a missing
+    entry template) can exit 0 and write zero-byte pages while `measure_output` still counts
+    the directory as megabytes. Reporting that as `ready` serves `200` with `content-length:
+    0`, so the root document must be a real page before a preview is advertised.
+    """
+    root = out_dir.resolve()
+    entry = root / "index.html"
+    if entry.is_symlink() and not entry.resolve().is_relative_to(root):
+        raise PreviewError("build output index.html is a symlink leaving the output directory")
+    if not entry.is_file():
+        raise PreviewError(
+            "build produced no index.html at the output root; refusing to report a preview "
+            "that would serve nothing")
+    size = entry.stat().st_size
+    if size <= 0:
+        html = empty = 0
+        for current, _dirs, files in os.walk(root, followlinks=False):
+            for name in files:
+                if not name.lower().endswith((".html", ".htm")):
+                    continue
+                path = Path(current) / name
+                if path.is_symlink() or not path.is_file():
+                    continue
+                html += 1
+                if path.stat().st_size == 0:
+                    empty += 1
+        detail = f"; {empty} of {html} HTML files are 0 bytes" if html else ""
+        raise PreviewError(
+            f"build produced an empty index.html (0 bytes{detail}); refusing to report a "
+            "preview that would serve a blank page")
+    return size
+
+
 def _remove_tree(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         try:
@@ -672,7 +997,8 @@ class PreviewManager:
                 work.mkdir(parents=True, exist_ok=False)
                 fetch_commit(self.repo_path, tip, branch)
                 extract_snapshot(self.repo_path, tip, work,
-                                 max_bytes=self.config.max_source_mb * 1024 * 1024)
+                                 max_bytes=self.config.max_source_mb * 1024 * 1024,
+                                 network=self.config.network)
                 argv, env = _sandbox_command(self.config, work)
                 code, output, timed_out = _run_command(
                     argv, cwd=work, env=env, timeout_s=self.config.timeout_s,
@@ -693,6 +1019,7 @@ class PreviewManager:
                         f"build finished but output directory {output_rel!r} does not exist")
                 size = measure_output(
                     out_src, max_bytes=self.config.max_output_mb * 1024 * 1024)
+                require_entry_page(out_src)
                 out_dest = preview_dir / "out"
                 _remove_tree(out_dest)
                 shutil.move(str(out_src), str(out_dest))

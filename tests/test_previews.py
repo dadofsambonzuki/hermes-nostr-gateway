@@ -275,6 +275,168 @@ def test_failed_build_clears_output_and_advertises_no_url(tmp_path, repo, store)
     assert len(board.comments) == before
 
 
+# -- snapshots and the entry page ---------------------------------------------
+
+
+THEME_BUILD = "mkdir -p dist && cp theme/layouts/index.html dist/index.html"
+
+
+def _theme_repo(tmp_path: Path, *, url: str | None = None) -> tuple[Repo, str]:
+    """A Repo whose PR tip adds a `theme` submodule backed by a real theme repository."""
+    repo = Repo(tmp_path)
+    git_dir = tmp_path / "git"
+    theme_origin = git_dir / "theme-origin.git"
+    sandbox_git(git_dir, "init", "--bare", "-b", "main", str(theme_origin))
+    theme_work = git_dir / "theme-work"
+    sandbox_git(git_dir, "clone", "-q", str(theme_origin), str(theme_work))
+    sandbox_git(theme_work, "checkout", "-qb", "main")
+    (theme_work / "layouts").mkdir()
+    (theme_work / "layouts" / "index.html").write_text("theme layout\n", encoding="utf-8")
+    sandbox_git(theme_work, "add", "layouts/index.html")
+    sandbox_git(theme_work, "commit", "-qm", "theme layout")
+    theme_sha = sandbox_git(theme_work, "rev-parse", "HEAD").stdout.strip()
+    sandbox_git(theme_work, "push", "-q", "origin", "HEAD:refs/heads/main")
+    theme_url = url or theme_origin.as_uri()
+    (repo.other / ".gitmodules").write_text(
+        f'[submodule "theme"]\n\tpath = theme\n\turl = {theme_url}\n', encoding="utf-8")
+    sandbox_git(repo.other, "add", ".gitmodules")
+    sandbox_git(repo.other, "update-index", "--add", "--cacheinfo",
+                f"160000,{theme_sha},theme")
+    sandbox_git(repo.other, "commit", "-qm", "add theme submodule")
+    tip = sandbox_git(repo.other, "rev-parse", "HEAD").stdout.strip()
+    sandbox_git(repo.other, "push", "-q", "origin", "HEAD:refs/heads/pr/widget")
+    return repo, tip
+
+
+def _init_module_store(repo: Repo, tip: str) -> None:
+    """Populate the live clone's module store the way an operator checkout has it."""
+    sandbox_git(repo.repo, "fetch", "-q", "origin", "pr/widget")
+    sandbox_git(repo.repo, "checkout", "-q", tip)
+    sandbox_git(repo.repo, "-c", "protocol.file.allow=always", "submodule", "update",
+                "--init")
+    sandbox_git(repo.repo, "checkout", "-q", "master")
+
+
+def test_snapshot_includes_a_submodule_from_the_checkouts_module_store(tmp_path, store):
+    repo, tip = _theme_repo(tmp_path)
+    _init_module_store(repo, tip)
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(command=THEME_BUILD), root=tmp_path / "previews")
+    result = manager.build(PR_ID, tip=tip, branch="pr/widget")
+    assert result.ok, result.error
+    row = store.preview_get("repo-key", PR_ID)
+    assert (Path(row["dir"]) / "out" / "index.html").read_text() == "theme layout\n"
+
+
+def test_snapshot_fetches_an_uninitialised_submodule_from_its_url(tmp_path, store,
+                                                                   monkeypatch):
+    repo, tip = _theme_repo(tmp_path)
+    # The submodule's origin in this test is a local bare repo and the snapshot policy
+    # refuses file:// remotes; allow the file transport just for the fetch mechanics.
+    monkeypatch.setattr(previews, "_SUBMODULE_SCHEMES",
+                        (*previews._SUBMODULE_SCHEMES, "file"))
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(command=THEME_BUILD), root=tmp_path / "previews")
+    result = manager.build(PR_ID, tip=tip, branch="pr/widget")
+    assert result.ok, result.error
+    row = store.preview_get("repo-key", PR_ID)
+    assert (Path(row["dir"]) / "out" / "index.html").read_text() == "theme layout\n"
+    assert not list(Path(row["dir"]).glob(".submodule-*")), "fetch scratch is cleaned up"
+
+
+def test_snapshot_refuses_a_local_file_submodule_url(tmp_path, store):
+    repo, tip = _theme_repo(tmp_path)
+    board = FakeBoard()
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(command=THEME_BUILD), root=tmp_path / "previews",
+        board=board)
+    result = manager.build(PR_ID, tip=tip, branch="pr/widget", task_id=TASK_ID)
+    assert not result.ok and result.status == "failed"
+    assert "submodule 'theme'" in result.error and "file://" in result.error
+    row = store.preview_get("repo-key", PR_ID)
+    assert row["status"] == "failed" and row["url"] == ""
+    assert not (Path(row["dir"]) / "out").exists()
+    body = board.comments[-1][2]
+    assert "submodule 'theme'" in body and "https://" not in body
+
+
+def test_snapshot_refuses_a_submodule_fetch_when_network_is_disabled(tmp_path, store):
+    repo, tip = _theme_repo(tmp_path)
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(command=THEME_BUILD, network=False),
+        root=tmp_path / "previews")
+    result = manager.build(PR_ID, tip=tip, branch="pr/widget")
+    assert not result.ok and result.status == "failed"
+    assert "submodule 'theme'" in result.error and "network is disabled" in result.error
+    row = store.preview_get("repo-key", PR_ID)
+    assert row["status"] == "failed" and row["url"] == ""
+
+
+def test_snapshot_fails_loudly_when_a_submodule_cannot_be_fetched(tmp_path, store):
+    repo, tip = _theme_repo(tmp_path, url="https://127.0.0.1:1/theme.git")
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(command=THEME_BUILD), root=tmp_path / "previews")
+    result = manager.build(PR_ID, tip=tip, branch="pr/widget")
+    assert not result.ok and result.status == "failed"
+    assert "submodule 'theme'" in result.error
+    assert "could not be fetched from https://127.0.0.1:1/theme.git" in result.error
+    row = store.preview_get("repo-key", PR_ID)
+    assert row["status"] == "failed" and row["url"] == ""
+
+
+def test_relative_submodule_urls_resolve_against_the_superprojects_remote():
+    base = "https://github.com/luizdepra/nathan-website.git"
+    assert previews._resolve_submodule_url(base, "../hugo-coder.git") == \
+        "https://github.com/luizdepra/hugo-coder.git"
+    assert previews._resolve_submodule_url(base, "./themes/coder") == \
+        "https://github.com/luizdepra/nathan-website.git/themes/coder"
+    assert previews._resolve_submodule_url("git@github.com:org/site.git", "../theme.git") == \
+        "git@github.com:org/theme.git"
+    assert previews._resolve_submodule_url(base, "https://example.invalid/x.git") == \
+        "https://example.invalid/x.git"
+    assert previews._resolve_submodule_url("", "../theme.git") == ""
+
+
+def test_build_with_an_empty_index_html_fails_instead_of_reporting_ready(
+        tmp_path, repo, store):
+    board = FakeBoard()
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(
+            command="mkdir -p dist/articles/a dist/series"
+                    " && : > dist/index.html && : > dist/articles/a/index.html"
+                    " && printf 'x' > dist/series/index.xml"
+                    " && head -c 200000 /dev/zero > dist/blob.bin"),
+        root=tmp_path / "previews", board=board)
+    result = manager.build(PR_ID, tip=repo.tip, branch="pr/widget", task_id=TASK_ID)
+    assert not result.ok and result.status == "failed"
+    assert "empty index.html" in result.error
+    assert "2 of 2 HTML files are 0 bytes" in result.error
+    row = store.preview_get("repo-key", PR_ID)
+    assert row["status"] == "failed" and row["url"] == ""
+    assert not (Path(row["dir"]) / "out").exists()
+    body = board.comments[-1][2]
+    assert "empty index.html" in body and "https://" not in body
+
+
+def test_build_without_an_index_html_fails_instead_of_reporting_ready(tmp_path, repo, store):
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(
+            command="mkdir -p dist/assets && printf 'body{}' > dist/assets/app.css"),
+        root=tmp_path / "previews")
+    result = manager.build(PR_ID, tip=repo.tip, branch="pr/widget")
+    assert not result.ok and result.status == "failed"
+    assert "no index.html at the output root" in result.error
+    row = store.preview_get("repo-key", PR_ID)
+    assert row["status"] == "failed" and row["url"] == ""
+
+
 def test_retire_and_expire_remove_files_and_stop_advertising(tmp_path, repo, store):
     clock = [1_000_000]
     board = FakeBoard()
@@ -474,7 +636,8 @@ def test_bwrap_build_cannot_see_home_gateway_files_or_inherited_secrets(
     home_sentinel.parent.mkdir(parents=True, exist_ok=True)
     home_sentinel.write_text("home-secret")
     command = (
-        "mkdir -p dist && if [ -e " + str(sentinel) + " ]; then echo LEAK-TMP > dist/leak; fi"
+        "mkdir -p dist && echo page > dist/index.html"
+        " && if [ -e " + str(sentinel) + " ]; then echo LEAK-TMP > dist/leak; fi"
         " && if [ -e " + str(home_sentinel) + " ]; then echo LEAK-HOME > dist/leak; fi"
         " && env | sort > dist/env.txt && printf '%s' \"${HNG_TEST_SECRET:-}\""
         " > dist/inherited.txt && printf '%s' \"${PUBLIC_FLAG:-}\" > dist/flag.txt"
@@ -506,7 +669,8 @@ def test_bwrap_build_cannot_see_home_gateway_files_or_inherited_secrets(
 
 def test_sandbox_none_still_scrubs_environment(tmp_path, repo, store, monkeypatch):
     monkeypatch.setenv("HNG_TEST_SECRET", "do-not-leak")
-    command = ("mkdir -p dist && printf '%s' \"${HNG_TEST_SECRET:-}\" > dist/secret.txt"
+    command = ("mkdir -p dist && echo page > dist/index.html"
+               " && printf '%s' \"${HNG_TEST_SECRET:-}\" > dist/secret.txt"
                " && printf '%s' \"${PUBLIC_FLAG:-}\" > dist/flag.txt")
     manager = previews.PreviewManager(
         store=store, repo_key="repo-key", repo_path=repo.repo,

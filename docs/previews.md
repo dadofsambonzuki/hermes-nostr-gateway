@@ -46,7 +46,7 @@ Per-entry keys, with defaults:
 | `max_log_bytes` | `65536` | captured stdout/stderr cap (the rest is drained and discarded) |
 | `retention_hours` | `168` | a preview older than this since its last build is expired and removed |
 | `concurrency` | `1` | build slots per repository, enforced with advisory lock files |
-| `network` | `true` | `false` adds `--unshare-net` to the bubblewrap sandbox |
+| `network` | `true` | `false` adds `--unshare-net` to the bubblewrap sandbox and forbids fetching a submodule commit that is not already in the checkout's module store |
 | `env` | none | explicit extra environment variables for the build; nothing is inherited |
 
 A malformed entry (no command, an absolute or `..` output path, a `public_url` without
@@ -127,9 +127,15 @@ longer build budget belongs with a longer unit timeout. A pass killed mid-build 
 A preview build is untrusted code (a PR tip), so it gets nothing it does not need:
 
 - **Snapshot, not checkout.** `git fetch origin <branch>` (only when the tip is not already an
-  object), `git archive <tip>` streamed into a fresh `work/` directory. The live checkout,
-  its hooks, its config and its working tree are never the build's `cwd`; escaping archive
-  paths are refused and symlinks that leave the snapshot are skipped.
+  object), `git archive <tip>` streamed into a fresh `work/` directory. `git archive` leaves a
+  submodule entry as an empty directory, so each submodule's pinned commit is extracted into
+  its place: from the checkout's `.git/modules` object store when that commit is already
+  there, otherwise fetched from the url `.gitmodules` names over `https`/`http`/`ssh`/`git`
+  (or an scp-style remote) when `network` allows. A `file://` url or local path is refused
+  because extraction runs on the host outside the sandbox; a submodule that cannot be
+  resolved fails the snapshot loudly rather than handing the build a tree with a missing
+  theme. The live checkout, its hooks, its config and its working tree are never the build's
+  `cwd`; escaping archive paths are refused and symlinks that leave the snapshot are skipped.
 - **Explicit environment.** Nothing is inherited from the gateway process: `PATH`, `LANG`/
   `LC_ALL`, `CI=true`, and disposable `HOME`/`TMPDIR`/`XDG_CACHE_HOME` under the build's own
   temp area, plus whatever the operator wrote under `env:`. No identity, review key, config
@@ -141,9 +147,10 @@ A preview build is untrusted code (a PR tip), so it gets nothing it does not nee
   checkout are not readable. `/etc/hermes-nostr-gateway` is not mounted. `network: false`
   adds `--unshare-net`.
 - **Bounded.** Hard timeout with process-group kill; log output capped and drained; snapshot
-  size capped; output size measured before it is moved into place; symlinks in the built
-  output that escape the output directory are refused; the snapshot is deleted after every
-  attempt (success or failure).
+  size capped; output size measured before it is moved into place; the output root must hold a
+  non-empty `index.html` (a build that writes no page, or only zero-byte pages, fails instead
+  of reporting `ready`); symlinks in the built output that escape the output directory are
+  refused; the snapshot is deleted after every attempt (success or failure).
 
 If `bwrap` is not installed, a build fails with an error naming the dependency rather than
 silently running with less isolation. `sandbox: none` is an explicit opt-out and should only
