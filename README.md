@@ -1,9 +1,24 @@
 # Hermes Nostr Gateway
 
-A Nostr transport hub for Hermes agents: every Nostr surface — DMs, public mentions, Concord
-communities, Marmot groups, Iris Chat conversations — arrives on one local socket as one event
-stream, and one policy decides what is worth waking an agent for. It also carries work the other
-way: a channel's repository is reconciled into kanban tasks and channel notices on a schedule.
+A Nostr hub for Hermes agents in three parts: comms on every Nostr surface, the ngit-kanban
+workflow that turns a repository into cards and merges, and the bot helpers that work that queue.
+
+## Three pillars
+
+**Comms.** Every Nostr surface — DMs, public mentions, Concord communities, Marmot groups, Iris
+Chat conversations — arrives on one local socket as one event stream, and one policy decides
+what is worth waking an agent for.
+
+**The ngit-kanban workflow.** A channel's NIP-34 repository is read to a cursor and reconciled
+into that channel's board and notices: an issue becomes a task, a PR becomes a review card, a
+verdict opens a fix card or finishes it, a merge closes it. **The card is the queue, the PR is
+the record.**
+
+**Bot helpers.** Two roles with identities of their own work that queue: the **review bot**
+writes the verdict on a PR's review card (the bridge publishes it on the PR as a signed kind-1111
+comment) and the **Deps Bot** scans the repositories daily and pushes one `pr/deps-*` proposal
+per vulnerable package, each with its review card. Neither merges — the merge is the operator's.
+See "Bots and roles".
 
 ## Two engines
 
@@ -262,6 +277,29 @@ two from becoming three state machines for one fact.
 [`docs/queue-and-prs.md`](docs/queue-and-prs.md) has what each card status means, the
 transitions between them, and — rule by rule — the script, hook or CLI check that enforces it,
 plus the part that is still convention.
+
+## Bots and roles
+
+Two jobs in the workflow are bot roles: each has its own key, separate from the gateway's
+identity, and the reviewer also has its own Hermes profile. The contract — keys outside every
+checkout at 0600, the profile named before the config does — is under "Bot identities and
+profiles" in [`docs/ngit-bridge.md`](docs/ngit-bridge.md).
+
+| role | what it owns | where it is configured |
+|---|---|---|
+| **review** | The verdict on a PR's review card: `approved` finishes the card, `changes-requested` opens a fix card; written once on the card and published on the PR as a kind-1111 comment signed by the review identity. It never merges. | `ngit.review_assignee: review`, `ngit.review_secret_file` |
+| **deps** | `hng deps run` on its daily timer: scan each repository, bump the minimum for each finding at or above `min_severity`, run the repo's gates, and push one `pr/deps-<ecosystem>-<package>` proposal per vulnerable package, each with its review card. | the `deps:` block, `deploy/nostr-deps.service` and `.timer` — [`docs/deps.md`](docs/deps.md) |
+
+Both end in the same queue the ngit bridge runs:
+
+```
+issue ──▶ card ──▶ branch ──▶ PR ──▶ review card ──▶ verdict ──▶ approved: card done (operator merges)
+                                                    └──────────▶ changes-requested: fix card ──▶ PR
+deps run ──▶ pr/deps-* PR ──▶ review card
+```
+
+A worker cannot merge and a reviewer only answers the card it was given; the merge is the
+operator's.
 
 ## Quick start
 
@@ -555,13 +593,15 @@ when the host user that owns those files is not 1000. The entrypoint is `hng`, s
 | [`docs/gateway-spec.md`](docs/gateway-spec.md) | planes, relay policy, socket API and trust model — the design |
 | [`docs/decisions.md`](docs/decisions.md) | calls already made, and why |
 | [`docs/queue-and-prs.md`](docs/queue-and-prs.md) | the card is the queue, the PR is the record: statuses, transitions, and what enforces each rule |
-| [`docs/ngit-bridge.md`](docs/ngit-bridge.md) | the bridge: issues as work, PRs signalled in a channel |
+| [`docs/ngit-bridge.md`](docs/ngit-bridge.md) | the bridge: issues as work, PRs signalled in a channel, the verdict and the roles |
+| [`docs/deps.md`](docs/deps.md) | the Deps Bot: daily scan, per-package proposals, gates, cards and the merge reconcile |
 | [`docs/previews.md`](docs/previews.md) | PR previews: static builds, capability URLs, isolation and the preview server |
 | [`docs/marmot-ownership.md`](docs/marmot-ownership.md) | the one-owner rule and the flip |
 | [`docs/publish.md`](docs/publish.md) | the write path and its retry guarantees |
 | [`docs/transport-pool.md`](docs/transport-pool.md) | the read path: one client, one subscription per filter |
 | [`docs/store-writes.md`](docs/store-writes.md) | WAL, batching, and the measured latency |
 | [`docs/digest-cursor.md`](docs/digest-cursor.md) | digest batching and the ack cursor |
+| [`docs/working-on-this-repo.md`](docs/working-on-this-repo.md) | opening, pushing and merging a PR here |
 
 Host-side operations — relay web-of-trust gates, key handling — are kept with the host's own
 infrastructure notes, not in this repository.
