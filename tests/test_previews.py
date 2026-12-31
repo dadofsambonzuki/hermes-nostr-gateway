@@ -308,12 +308,59 @@ def _theme_repo(tmp_path: Path, *, url: str | None = None) -> tuple[Repo, str]:
     return repo, tip
 
 
-def _init_module_store(repo: Repo, tip: str) -> None:
+def _nested_theme_repo(tmp_path: Path) -> tuple[Repo, str]:
+    """A Repo whose PR tip adds `themes/parent`, which itself has a `sub` submodule."""
+    repo = Repo(tmp_path)
+    git_dir = tmp_path / "git"
+
+    nested_origin = git_dir / "nested-origin.git"
+    sandbox_git(git_dir, "init", "--bare", "-b", "main", str(nested_origin))
+    nested_work = git_dir / "nested-work"
+    sandbox_git(git_dir, "clone", "-q", str(nested_origin), str(nested_work))
+    sandbox_git(nested_work, "checkout", "-qb", "main")
+    (nested_work / "child.txt").write_text("nested content\n", encoding="utf-8")
+    sandbox_git(nested_work, "add", "child.txt")
+    sandbox_git(nested_work, "commit", "-qm", "nested content")
+    nested_sha = sandbox_git(nested_work, "rev-parse", "HEAD").stdout.strip()
+    sandbox_git(nested_work, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    parent_origin = git_dir / "parent-origin.git"
+    sandbox_git(git_dir, "init", "--bare", "-b", "main", str(parent_origin))
+    parent_work = git_dir / "parent-work"
+    sandbox_git(git_dir, "clone", "-q", str(parent_origin), str(parent_work))
+    sandbox_git(parent_work, "checkout", "-qb", "main")
+    (parent_work / "layouts").mkdir()
+    (parent_work / "layouts" / "index.html").write_text("theme layout\n", encoding="utf-8")
+    (parent_work / ".gitmodules").write_text(
+        f'[submodule "sub"]\n\tpath = sub\n\turl = {nested_origin.as_uri()}\n',
+        encoding="utf-8")
+    sandbox_git(parent_work, "add", ".gitmodules", "layouts/index.html")
+    sandbox_git(parent_work, "update-index", "--add", "--cacheinfo",
+                f"160000,{nested_sha},sub")
+    sandbox_git(parent_work, "commit", "-qm", "parent layout with nested submodule")
+    parent_sha = sandbox_git(parent_work, "rev-parse", "HEAD").stdout.strip()
+    sandbox_git(parent_work, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    (repo.other / ".gitmodules").write_text(
+        f'[submodule "parent"]\n\tpath = themes/parent\n\turl = {parent_origin.as_uri()}\n',
+        encoding="utf-8")
+    sandbox_git(repo.other, "add", ".gitmodules")
+    sandbox_git(repo.other, "update-index", "--add", "--cacheinfo",
+                f"160000,{parent_sha},themes/parent")
+    sandbox_git(repo.other, "commit", "-qm", "add parent submodule with a nested submodule")
+    tip = sandbox_git(repo.other, "rev-parse", "HEAD").stdout.strip()
+    sandbox_git(repo.other, "push", "-q", "origin", "HEAD:refs/heads/pr/widget")
+    return repo, tip
+
+
+def _init_module_store(repo: Repo, tip: str, *, recursive: bool = False) -> None:
     """Populate the live clone's module store the way an operator checkout has it."""
     sandbox_git(repo.repo, "fetch", "-q", "origin", "pr/widget")
     sandbox_git(repo.repo, "checkout", "-q", tip)
-    sandbox_git(repo.repo, "-c", "protocol.file.allow=always", "submodule", "update",
-                "--init")
+    args = ["-c", "protocol.file.allow=always", "submodule", "update", "--init"]
+    if recursive:
+        args.append("--recursive")
+    sandbox_git(repo.repo, *args)
     sandbox_git(repo.repo, "checkout", "-q", "master")
 
 
@@ -387,6 +434,49 @@ def test_snapshot_fails_loudly_when_a_submodule_cannot_be_fetched(tmp_path, stor
     assert "could not be fetched from https://127.0.0.1:1/theme.git" in result.error
     row = store.preview_get("repo-key", PR_ID)
     assert row["status"] == "failed" and row["url"] == ""
+
+
+def test_snapshot_places_nested_submodule_content_under_its_parent_path(tmp_path, store):
+    repo, tip = _nested_theme_repo(tmp_path)
+    _init_module_store(repo, tip, recursive=True)
+    dest = tmp_path / "snapshot"
+    previews.extract_snapshot(repo.repo, tip, dest, max_bytes=8 * 1024 * 1024,
+                              network=False)
+    assert (dest / "themes" / "parent" / "layouts" / "index.html").read_text() == \
+        "theme layout\n"
+    assert (dest / "themes" / "parent" / "sub" / "child.txt").read_text() == \
+        "nested content\n"
+    assert not (dest / "sub").exists(), "nested content does not land at the snapshot root"
+    assert not (dest / "child.txt").exists()
+
+    manager = previews.PreviewManager(
+        store=store, repo_key="repo-key", repo_path=repo.repo,
+        config=make_preview_config(
+            command="mkdir -p dist && cp themes/parent/layouts/index.html dist/index.html"
+                    " && cp themes/parent/sub/child.txt dist/child.txt",
+            network=False),
+        root=tmp_path / "previews")
+    result = manager.build(PR_ID, tip=tip, branch="pr/widget")
+    assert result.ok, result.error
+    out = Path(store.preview_get("repo-key", PR_ID)["dir"]) / "out"
+    assert (out / "index.html").read_text() == "theme layout\n"
+    assert (out / "child.txt").read_text() == "nested content\n"
+
+
+def test_snapshot_fetches_a_nested_submodule_under_its_parent_path(tmp_path, store,
+                                                                  monkeypatch):
+    repo, tip = _nested_theme_repo(tmp_path)
+    sandbox_git(repo.repo, "fetch", "-q", "origin", "pr/widget")
+    monkeypatch.setattr(previews, "_SUBMODULE_SCHEMES",
+                        (*previews._SUBMODULE_SCHEMES, "file"))
+    dest = tmp_path / "snapshot"
+    previews.extract_snapshot(repo.repo, tip, dest, max_bytes=8 * 1024 * 1024,
+                              network=True)
+    assert (dest / "themes" / "parent" / "sub" / "child.txt").read_text() == \
+        "nested content\n"
+    assert not (dest / "sub").exists(), "nested content does not land at the snapshot root"
+    assert not (dest / "child.txt").exists()
+    assert not list(tmp_path.glob(".submodule-*")), "fetch scratch is cleaned up"
 
 
 def test_relative_submodule_urls_resolve_against_the_superprojects_remote():

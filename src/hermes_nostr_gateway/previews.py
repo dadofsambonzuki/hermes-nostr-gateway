@@ -435,7 +435,8 @@ class _SnapshotExtractor:
                 ["-C", str(self.repo)], tip, self.dest, total=self.total,
                 max_bytes=self.max_bytes, what=f"git archive {tip[:12]}")
             self._submodules(["-C", str(self.repo)], tip, depth=0,
-                             base_url=self._origin_url())
+                             base_url=self._origin_url(), prefix=PurePosixPath(),
+                             parent_git_dir=self._common_git_dir())
             return self.total
         finally:
             for path in self._temp:
@@ -465,10 +466,16 @@ class _SnapshotExtractor:
             candidate = self.repo / candidate
         return candidate.resolve()
 
-    def _local_module_dir(self, path: str, name: str, sha: str) -> Path | None:
-        """A local git dir holding `sha`: the checkout's submodule store, if initialised."""
+    def _local_module_dir(self, full: PurePosixPath, path: str, name: str, sha: str,
+                          parent_git_dir: Path | None) -> Path | None:
+        """A local git dir holding `sha`: the checkout's submodule store, if initialised.
+
+        `full` is the module's path from the superproject root (so a nested module's
+        checkout is found under its parent's checkout directory); its object store lives
+        in the parent module's git dir at `modules/<name|path>`, not the superproject's.
+        """
         candidates: list[Path] = []
-        checkout = self.repo / path
+        checkout = self.repo.joinpath(*full.parts)
         if (checkout / ".git").exists():
             done = _run_git(["-C", str(checkout), "rev-parse", "--absolute-git-dir"],
                             timeout=30)
@@ -476,9 +483,8 @@ class _SnapshotExtractor:
                 text = (done.stdout or b"").decode("utf-8", "replace").strip()
                 if text:
                     candidates.append(Path(text))
-        common = self._common_git_dir()
-        if common is not None:
-            modules = (common / "modules").resolve()
+        if parent_git_dir is not None:
+            modules = (parent_git_dir / "modules").resolve()
             for key in dict.fromkeys((name, path)):
                 if not key:
                     continue
@@ -523,7 +529,8 @@ class _SnapshotExtractor:
             f"({'; '.join(attempts[-2:]) or 'no attempt succeeded'})")
 
     def _submodules(self, git_args: list[str], tree_ish: str, *, depth: int,
-                    base_url: str) -> None:
+                    base_url: str, prefix: PurePosixPath,
+                    parent_git_dir: Path | None) -> None:
         entries = _submodule_entries(git_args, tree_ish)
         if not entries:
             return
@@ -536,31 +543,34 @@ class _SnapshotExtractor:
             pure = PurePosixPath(path)
             if pure.is_absolute() or ".." in pure.parts or not pure.parts:
                 raise PreviewError(f"submodule path escapes the build directory: {path!r}")
+            full = prefix / pure
+            label = full.as_posix()
             info = modules.get(path, {})
             name = str(info.get("name") or path)
             url = _resolve_submodule_url(base_url, str(info.get("url") or ""))
-            module_dir = self._local_module_dir(path, name, sha)
+            module_dir = self._local_module_dir(full, path, name, sha, parent_git_dir)
             if module_dir is None:
                 if not url:
                     raise PreviewError(
-                        f"submodule {path!r} at {sha[:12]} has no url in .gitmodules and "
+                        f"submodule {label!r} at {sha[:12]} has no url in .gitmodules and "
                         "its commit is not in the checkout's module store")
                 if not self.network:
                     raise PreviewError(
-                        f"submodule {path!r} at {sha[:12]} is not in the checkout's module "
+                        f"submodule {label!r} at {sha[:12]} is not in the checkout's module "
                         f"store and needs a fetch from {url}, but network is disabled for "
                         "preview builds")
-                url = _checked_submodule_url(url, path=path)
-                module_dir = self._fetch_module(path, url, sha,
+                url = _checked_submodule_url(url, path=label)
+                module_dir = self._fetch_module(label, url, sha,
                                                 str(info.get("branch") or ""))
             module_args = ["--git-dir", str(module_dir)]
-            target = self.dest.joinpath(*pure.parts)
+            target = self.dest.joinpath(*full.parts)
             target.mkdir(parents=True, exist_ok=True)
             self.total = _archive_into(
                 module_args, sha, target, total=self.total, max_bytes=self.max_bytes,
-                what=f"submodule {path} ({sha[:12]})")
+                what=f"submodule {label} ({sha[:12]})")
             nested_base = self._remote_url(module_args) or url
-            self._submodules(module_args, sha, depth=depth + 1, base_url=nested_base)
+            self._submodules(module_args, sha, depth=depth + 1, base_url=nested_base,
+                             prefix=full, parent_git_dir=module_dir)
 
 
 def extract_snapshot(repo: Path, tip: str, dest: Path, *, max_bytes: int,
