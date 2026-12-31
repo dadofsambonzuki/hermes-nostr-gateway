@@ -2240,3 +2240,28 @@ until a public multi-architecture image exists: the App Store lint wants a
 wheel the Dockerfile pins is published only for x86_64. `umbrel/README.md` lists the
 publish, pin, lint and PR steps and the two values (image digest, submission URL) that
 exist only at submission; `docs/umbrel.md` is the design.
+## A maintainer's merge comment is a verdict on its own
+
+The operator's comment on a PR alone should be enough to merge it: `Rebase and merge` on the
+PR root is the word, and making a maintainer restate it as `Verdict: approved` with a `Tip:`
+line is friction for the one person the rule exists to serve. `check_authorship` now reads
+three artefacts and the newest wins: a kind-1111 `Verdict:` comment, a kind-1985
+`approved`/`changes-requested` label, and a kind-1111 comment whose whole body (minus an
+optional `Tip:` line) is a bare approval or refusal phrase — `approved`, `approve`, `lgtm`,
+`merge`, `rebase and merge`, `merge it`, `ship it`, and the refusals `changes-requested`,
+`don't merge`, `not yet`. Case, whitespace and trailing punctuation are folded first.
+
+**It is still a signature about a revision.** The signer must be a permitted reviewer (a
+maintainer, `ngit.reviewers`, or the review role) and never the PR's author; a stranger's
+"merge" and the author's own are refused as before. A bare phrase carries no hash, so it
+follows the label's rule: it covers the head when it is at least as new as the event that
+named that head, or when the comment itself carries a `Tip:` line; a comment older than the
+tip event is stale and refused. A later `changes-requested` label or refusal comment overrules
+an earlier approval whichever artefact carries it, because the newest statement still wins.
+
+**Prose is not a verdict.** The whole body has to be the phrase, so a review's reasoning, a
+preview-ready notice, or a reply that opens "Rebase is needed..." stays ignored. A comment
+that states a refusal is a refusal and blocks; it never falls back to an earlier approval.
+The alternative — pattern-matching `merge` anywhere in a comment — was rejected: the bridge
+and maintainers post prose about merging on PR roots, and any of it would have become
+permission nobody gave.

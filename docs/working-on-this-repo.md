@@ -69,7 +69,10 @@ for pr in <leaf-first ids>; do scripts/merge_pr.sh "$pr" || echo "needs a person
 itself — the `Tip: <sha>` line the pass publishes with it — and refuses when it differs from the
 branch's current tip, which `merge_pr.sh` reads from origin, so a push after the approval is
 caught before the next bridge pass. An approval that names no tip, or one that names an earlier
-one, is refused. Re-review the new tip; do not merge it on the old word.
+one, is refused. Re-review the new tip; do not merge it on the old word. A maintainer's plain
+comment saying to merge (`Rebase and merge`, `LGTM`) is an approval on its own: it names a tip
+in a `Tip:` line or covers the head when it is at least as new as the event that named that
+head, and one older than the head is refused as stale.
 
 **PRs are not branches here.** The remote is an ngit remote: a fetch prunes `pr/*` refs back to
 `master`, so `git merge origin/pr/<something>` answers *"not something we can merge"* however

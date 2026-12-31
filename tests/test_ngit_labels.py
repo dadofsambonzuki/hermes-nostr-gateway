@@ -151,10 +151,35 @@ def test_a_verdict_line_is_read_in_the_spellings_reviewers_use(body, expected):
     assert found.body == body
 
 
+@pytest.mark.parametrize("body, expected", [
+    ("Rebase and merge", labels.APPROVED),
+    ("  LGTM!  ", labels.APPROVED),
+    ("Approved.", labels.APPROVED),
+    ("merge it", labels.APPROVED),
+    ("ship it", labels.APPROVED),
+    (f"Rebase and merge\n\nTip: {'a' * 40}", labels.APPROVED),
+    ("changes-requested", labels.CHANGES_REQUESTED),
+    ("Don't merge", labels.CHANGES_REQUESTED),
+    ("not yet", labels.CHANGES_REQUESTED),
+])
+def test_a_plain_merge_comment_is_a_verdict(body, expected):
+    """A bare approval or refusal from a reviewer says the word without `Verdict:` syntax."""
+    found = labels.newest_verdict([comment(body)])
+    assert found is not None and found.label == expected and found.readable
+    assert found.plain is True
+
+
+def test_a_verdict_line_is_not_marked_plain():
+    found = labels.newest_verdict([comment("Verdict: approved")])
+    assert found is not None and found.plain is False
+
+
 @pytest.mark.parametrize("body", [
     "",
     "Reviewed the diff and ran the gates. All green.",
     "This is not approved until the second hunk is fixed.",  # prose, not a verdict line
+    "Preview ready: https://preview.example/p/ab/token",
+    "Rebase is needed — it won't apply as it stands.",
 ])
 def test_a_comment_without_a_verdict_line_states_no_verdict(body):
     assert labels.newest_verdict([comment(body)]) is None

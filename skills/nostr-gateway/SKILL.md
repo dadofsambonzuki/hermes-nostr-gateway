@@ -235,6 +235,9 @@ re-granting access changes nothing.
   covers** (`Tip: <sha>`) and that tip is the PR's current head — the `c` tag of its newest
   kind-1619 revision, or of the kind-1618 root when there is no revision; a self-review, a
   stranger's approval, a changes request, or an approval of an earlier revision all stop it.
+  A maintainer's plain comment saying to merge (`Rebase and merge`) is an approving verdict on
+  its own when it names a `Tip:` or is at least as new as the event that named the head; an
+  older one is refused as stale.
   The tip is read from the PR's own events, never from `git ls-remote` (this remote advertises
   no `pr/*` refs); `--tip <sha>` is the deliberate override for checking one revision. It
   also refuses a PR whose commits carry no card trailer — none at all, or one that names

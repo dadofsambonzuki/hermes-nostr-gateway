@@ -33,15 +33,19 @@ it -- the refusal is correct, and a re-review of the tip that is there is the an
 
 The merge guard uses the other half of the same read: `check_authorship` takes
 `ngit pr view <pr> --json --comments` and the PR's label events, and answers with the same
-rules the label pass applies — the newest verdict, from either a comment or an `approved` /
-`changes-requested` label, must come from a key in `ngit.reviewers` or the repository's own
-maintainers (or the review identity derived from `review_secret_file`), it must approve rather
-than ask for changes, and it must cover the
+rules the label pass applies — the newest verdict, from a kind-1111 comment (a `Verdict:`
+line, or a bare `Rebase and merge` / `LGTM` / `don't merge` phrase from a permitted
+reviewer) or an `approved` / `changes-requested` label, must come from a key in
+`ngit.reviewers` or the repository's own maintainers (or the review identity derived from
+`review_secret_file`), it must approve rather than ask for changes, and it must cover the
 tip the merge would land. A review the author wrote about their own work is not a second
 signature, a stranger's approval is not a review role's, and an approval of an earlier
 revision is not an approval of this one. A label is checked exactly like a comment: the word
 without its signer is not a verdict, which is why the guard reads the event rather than the
-string `ngit pr view` renders.
+string `ngit pr view` renders. A plain phrase says yes or no without naming a revision, so
+it covers the tip it was written on when it is at least as new as the event that named that
+tip — the same revision rule a label follows; prose that is not approval or refusal never
+becomes a verdict.
 
 The tip is carried in the verdict itself: the pass appends a `Tip: <sha>` line to every
 verdict it publishes, so the merge route compares the revision the reviewer saw against the
@@ -775,19 +779,26 @@ def check_authorship(view: Mapping[str, Any], *, reviewers: Sequence[str] = (),
                      tip_at: int = 0) -> Authorship:
     """Whether `ngit pr view --json --comments` carries a verdict that permits a merge.
 
-    Two artefacts state a verdict, and the newest one wins: a kind-1111 comment
-    (`newest_verdict`) and a kind-1985 `approved`/`changes-requested` label
-    (`newest_label`). Both are read, because a person who sets the label in a client has said
-    the word where `ngit pr list` renders it, and making them repeat it as a comment is how
-    an approval gets lost. The label's signer is checked exactly like the comment's: it must
-    be a permitted reviewer, not the PR's author, and it must say `approved`.
+    Three artefacts state a verdict, and the newest one wins: a kind-1111 `Verdict:` comment
+    (`newest_verdict`), a kind-1985 `approved`/`changes-requested` label (`newest_label`),
+    and a kind-1111 comment from a permitted reviewer whose whole body is a bare approval or
+    refusal phrase ("Rebase and merge", "LGTM", "don't merge"). All three are read, because
+    a maintainer who comments "Rebase and merge" on a PR has said the word where the record
+    is, and making them repeat it in `Verdict:` syntax is how an approval gets lost. The
+    plain comment's signer is checked exactly like the `Verdict:` comment's and the label's:
+    it must be a permitted reviewer, not the PR's author, and it must say yes rather than no.
+    A comment that is neither approval nor refusal (a preview link, a review's reasoning) is
+    prose and stays ignored.
 
-    A comment's approval must name the tip it covers (`Tip:`); that is a statement about a
-    commit, and the merge route compares it with the branch head. A label's approval either
-    names a tip in its own content (the review bot writes one) or is as new as the current
-    tip event: a label is attached to the PR as it stands, so a maintainer who labels the
-    current revision has approved it without copying a hash. A label older than the tip event
-    approved an earlier one and is refused -- that is the revision `stale` is about.
+    A `Verdict:` comment's approval must name the tip it covers (`Tip:`); that is a statement
+    about a commit, and the merge route compares it with the branch head. A label's approval
+    either names a tip in its own content (the review bot writes one) or is as new as the
+    current tip event: a label is attached to the PR as it stands, so a maintainer who labels
+    the current revision has approved it without copying a hash. A bare phrase carries no
+    syntax to make it name a tip, so it follows the label's rule -- it names its tip in a
+    `Tip:` line or covers the head when it is at least as new as the event that named that
+    head; one older than the tip event approved an earlier revision and is refused. That is
+    the revision `stale` is about.
 
     `reviewers` is the resolved verdict allowlist -- the repository's maintainers, then
     `ngit.reviewers`, then the review role -- resolved by one function (`cli.review_allowlist`)
@@ -854,24 +865,32 @@ def check_authorship(view: Mapping[str, Any], *, reviewers: Sequence[str] = (),
             author=author, verdict=newest, event=newest.event_id, tip=tip,
             reviewers=len(allowed), source=source)
     covers = verdict_tip(newest.body)
-    if not covers and source == "label":
-        # A label is attached to the PR as it stands. One published after the event that
-        # named the current tip covers that tip; one published before it is an approval of
-        # an earlier revision, and the bridge marks it `stale`.
+    if not covers and (source == "label" or newest.plain):
+        # A label is attached to the PR as it stands, and a bare phrase says the word without
+        # naming a revision. One published after the event that named the current tip covers
+        # that tip; one published before it is an approval of an earlier revision, and the
+        # bridge marks it `stale`.
         if tip_at and newest.created_at and newest.created_at >= tip_at:
             covers = tip
-        elif (comment is not None and comment.label == newest.label
-              and as_hex(comment.author) == who):
+        elif (source == "label" and comment is not None
+              and comment.label == newest.label and as_hex(comment.author) == who):
             # The same signer's comment supplies the tip the label's own content omits.
             covers = verdict_tip(comment.body)
     if not covers:
-        why = (f"the approval from {_npub(newest.author)} does not name the tip it covers;"
-               " the merge cannot show it covers the current revision -- ask for a re-review")
         if source == "label":
             why = (f"the approval label from {_npub(newest.author)} names no tip and was"
                    " published before the PR's current revision, so the merge cannot show it"
                    " covers what would land -- label the new tip, or approve it by comment"
                    " naming the tip")
+        elif newest.plain:
+            why = (f"the approval from {_npub(newest.author)} names no tip and was published"
+                   " before the PR's current revision, so the merge cannot show it covers"
+                   " what would land -- comment on the new tip, or name the tip in a `Tip:`"
+                   " line")
+        else:
+            why = (f"the approval from {_npub(newest.author)} does not name the tip it covers;"
+                   " the merge cannot show it covers the current revision -- ask for a"
+                   " re-review")
         return Authorship(
             why=why, author=author, verdict=newest, event=newest.event_id, tip=tip,
             reviewers=len(allowed), source=source)
@@ -1306,8 +1325,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             print("  A merge needs an approving verdict from a permitted reviewer"
                   " (`ngit.reviewers`, or a maintainer of the repository) -- a comment naming"
-                  " the tip it covers, or an `approved` label on the revision being merged.",
-                  file=sys.stderr)
+                  " the tip it covers, a comment saying to merge on the current tip, or an"
+                  " `approved` label on the revision being merged.", file=sys.stderr)
     return 0 if found.ok else EXIT_REFUSED
 
 
