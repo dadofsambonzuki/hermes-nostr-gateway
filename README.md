@@ -228,6 +228,24 @@ was down, so a missed event costs latency rather than correctness. `ngit.watch: 
 the scheduled-pass-only behaviour, and `hng status` shows what the watcher is doing and what it has
 woken.
 
+### PR previews
+
+A preview is a static build of one PR tip — a Vite `dist/`, a static site — served at a capability
+URL, private by default. An eligible PR is built for its current tip and rebuilt in place when a
+new commit lands: the URL is `<public_url>/p/<pr-short>/<token>/` with no tip in the path, so a
+revision serves new code at the same link rather than minting one an old comment could never name.
+A merge or close removes the build and the link answers 404. The link is announced on the PR
+itself, once, as a kind-1111 comment, and on the PR's kanban card.
+
+The token is the gate: `access: token` (the default) puts an unguessable token in the path, and
+`access: none` is only for content the operator has decided is public. Each repository's build
+command, output directory, `public_url`, access mode and limits live under `ngit.previews` in
+`config.yaml` — [`docs/previews.md`](docs/previews.md) has the keys, the sandbox and the server.
+
+The CLI keeps `hng preview build <pr>`, `inspect <pr>`, `list`, `clean <pr>` and `serve` for the
+same state by hand: `build` is the manual retry, `serve` the loopback static server a reverse
+proxy fronts.
+
 ## Working the queue
 
 Work arrives on the host's kanban board, and a change that lands as a PR is tracked by one card
